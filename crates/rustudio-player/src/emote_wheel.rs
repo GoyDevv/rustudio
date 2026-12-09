@@ -44,6 +44,13 @@ pub fn is_open() -> bool {
     wheel().lock().map(|w| w.open).unwrap_or(false)
 }
 
+/// Closes the wheel when Play stops.
+pub fn close() {
+    if let Ok(mut w) = wheel().lock() {
+        w.open = false;
+    }
+}
+
 impl Game {
     /// Draws the wheel over the game view; number keys pick from it while
     /// it's open (they're taken out of `slots`, the hotbar's).
@@ -77,24 +84,21 @@ impl Game {
                 items.push((n as u32 + 1, label, name.to_string(), None));
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let want: Vec<u64> = items.iter().filter_map(|i| i.3).filter(|id| !w.asked.contains(id)).collect();
-            if !want.is_empty() {
-                w.asked.extend(want.iter().copied());
-                let tx = w.tx.clone();
-                std::thread::spawn(move || {
-                    let got = rustudio_account::characters::thumbnails(rustudio_account::characters::Thumb::Asset, &want)
-                        .unwrap_or_default();
-                    for (id, bytes) in got {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let img = img.thumbnail(150, 150).to_rgba8();
-                            let size = [img.width() as usize, img.height() as usize];
-                            let _ = tx.send((id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
-                        }
+        let want: Vec<u64> = items.iter().filter_map(|i| i.3).filter(|id| !w.asked.contains(id)).collect();
+        if !want.is_empty() {
+            w.asked.extend(want.iter().copied());
+            let tx = w.tx.clone();
+            std::thread::spawn(move || {
+                let got = rustudio_account::characters::thumbnails(rustudio_account::characters::Thumb::Asset, &want)
+                    .unwrap_or_default();
+                for (id, bytes) in got {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let img = img.thumbnail(150, 150).to_rgba8();
+                        let size = [img.width() as usize, img.height() as usize];
+                        let _ = tx.send((id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
                     }
-                });
-            }
+                }
+            });
         }
 
         let center = rect.center();
@@ -126,7 +130,7 @@ impl Game {
             let r = Rect::from_center_size(c, Vec2::splat(cell));
             let resp = ui.interact(r, ui.id().with(("emote", *slot)), egui::Sense::click());
             let hot = resp.hovered();
-            painter.rect_filled(r, cell * 0.22, if hot { theme::accent().gamma_multiply(0.85) } else { Color32::from_rgba_unmultiplied(40, 42, 50, 230) });
+            painter.rect_filled(r, cell * 0.22, if hot { theme::ACCENT.gamma_multiply(0.85) } else { Color32::from_rgba_unmultiplied(40, 42, 50, 230) });
             match id.and_then(|id| w.thumbs.get(&id)) {
                 Some(t) => {
                     painter.image(t.id(), r.shrink(cell * 0.1), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);

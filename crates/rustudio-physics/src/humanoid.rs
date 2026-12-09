@@ -132,28 +132,11 @@ pub const RAGDOLL_S: f32 = 5.0;
 /// RagdollSlowEnoughToNotTenth 10): Studio.
 pub const RAGDOLL_EARLY_S: f32 = 2.0;
 pub const RAGDOLL_SLOW: f32 = 1.0;
-/// Swimming:
-/// - desired velocity flattened to horizontal when 2·|d.y| < hypot(d.x, d.z),
-///   zeroed under 0.1 studs/s;
-/// - propulsion 35·m·(d − v) / scale when |v| + (|d| + 1)·1e−5 < |d|, clamped
-///   to scale³ × (±10000, [−10000, +1000], ±10000);
-/// - jump while deeply submerged adds (0, 500·m, 0) once and clears Jump;
-/// - orientation torque I·(−k_align·e_align − k_roll·e_roll − k_damp·ω):
-///   moving (|d|² ≥ 5): align +Y to d̂ (1000), +Z to +Y_world (500), damp 75;
-///   treading (|d|² < 5): align +Y to +Y_world (500), roll 0, damp 50.
+/// Swimming: 35 × m × (vDes − v), per-axis limits ±10000 /
+/// +1000 up (.rdata Studio, .data Studio).
 pub const SWIM_GAIN: f32 = 35.0;
 pub const SWIM_FORCE_MAX: f32 = 10_000.0;
 pub const SWIM_FORCE_UP_MAX: f32 = 1000.0;
-pub const SWIM_FLAT_RATIO: f32 = 2.0;
-pub const SWIM_MIN_SPEED: f32 = 0.1;
-pub const SWIM_JUMP_ACCEL: f32 = 500.0;
-pub const SWIM_ORIENT_MIN_SQ: f32 = 5.0;
-pub const SWIM_PITCH_P: f32 = 1000.0;
-pub const SWIM_ROLL_P: f32 = 500.0;
-pub const SWIM_DAMP: f32 = 75.0;
-pub const SWIM_IDLE_P: f32 = 500.0;
-pub const SWIM_IDLE_DAMP: f32 = 50.0;
-pub const SWIM_VEL_EPS: f32 = 1.0e-5;
 
 /// Unstick (Studio; FInts MinimumFreefallMoveDistanceInTenths 5,
 /// MaximumFreefallMoveTimeInTenths 1, UnstickForceDecayInTenths 9,
@@ -253,12 +236,8 @@ pub struct FrameIn {
     pub cos_max_slope: f32,
     /// The ladder sensor found a climbable part.
     pub ladder: bool,
-    /// In water (torso touching water or submerged: events 16 / 17).
+    /// In water (sensor / root flag 0x40).
     pub in_water: bool,
-    /// Deeply submerged (water voxel above torso; blocks Swimming → Jumping so Space swims upward instead).
-    pub submerged: bool,
-    /// Character Model scale (default 1.0).
-    pub scale: f32,
     /// The root part's world rotation and position, velocity, angular velocity.
     pub root_rot: Mat3,
     pub root_pos: Vec3,
@@ -287,15 +266,17 @@ pub struct Body {
     /// BodyForce, not solver constraints.
     pub fext: Vec3,
     pub text: Vec3,
-    /// The Humanoid's RootPart up (+Y), back (+Z), and height.
+    /// The Humanoid's RootPart up and position.
     pub hrp_up: Vec3,
-    pub hrp_back: Vec3,
     pub hrp_y: f32,
     /// Workspace.Gravity.
     pub gravity: f32,
     /// The character's contacts with other assemblies this step: (world
     /// point, normal pointing toward the character) (unstick's gather).
     pub contacts: Vec<(Vec3, Vec3)>,
+    /// Active velocity mover (`BodyVelocity` / `LinearVelocity`) with nonzero
+    /// horizontal `MaxForce` on the root assembly along world `[X, Z]`.
+    pub vel_mover_xz: [bool; 2],
 }
 
 /// One step's output: on the root assembly, and on the floor's assembly.
@@ -355,13 +336,6 @@ pub struct Humanoid {
     /// The targets (H..0x3c0), written by `targets` each frame.
     pub v_target: Vec3,
     pub w_target_y: f32,
-    // Swimming state.
-    /// Desired 3D swim velocity for this frame.
-    pub v_swim: Vec3,
-    /// Jump requested while deeply submerged in Swimming (fires once per press).
-    pub swim_jump: bool,
-    /// Parent Model scale (default 1.0).
-    pub scale: f32,
     // Unstick (Studio; Balancing ctor Studio starts them).
     /// S: root height when it last fell far enough.
     pub unstick_y: f32,
@@ -371,9 +345,6 @@ pub struct Humanoid {
     pub unstick_gs: f32,
     /// S..0x120: the average contact normal of the last gather.
     pub contact_n: Vec3,
-    /// Driven by a `ControllerManager` (`Humanoid.EvaluateStateMachine == false`)
-    /// rather than the legacy Humanoid state machine.
-    pub controller_manager: bool,
 }
 
 impl Default for Humanoid {
@@ -401,14 +372,10 @@ impl Default for Humanoid {
             w_air: Vec3::ZERO,
             v_target: Vec3::ZERO,
             w_target_y: 0.0,
-            v_swim: Vec3::ZERO,
-            swim_jump: false,
-            scale: 1.0,
             unstick_y: 0.0,
             unstick_t: 0.0,
             unstick_gs: 0.0,
             contact_n: Vec3::ZERO,
-            controller_manager: false,
         }
     }
 }
@@ -475,13 +442,8 @@ impl Humanoid {
         self.unstick_gs = 0.0;
         self.contact_n = Vec3::ZERO;
         self.jump_done = false;
-        self.v_swim = Vec3::ZERO;
-        self.swim_jump = false;
         self.bal_p = BAL_P;
         self.bal_d = BAL_D;
-        if matches!(to, State::Running | State::Swimming | State::GettingUp) {
-            self.no_tip = false;
-        }
         match to {
             State::Jumping => {
                 self.timer = JUMPING_S;
@@ -536,7 +498,7 @@ impl Humanoid {
                 if inp.anchored {
                     return false;
                 }
-                if inp.submerged && self.state == State::Swimming {
+                if inp.in_water && self.state == State::Swimming {
                     return false;
                 }
                 if self.state == State::Seated && !inp.has_seat && self.air > COYOTE_S {
@@ -601,7 +563,6 @@ impl Humanoid {
         }
         self.timer -= inp.dt;
         self.air += inp.dt;
-        self.scale = if inp.scale > EPS { inp.scale } else { 1.0 };
         self.targets(inp);
         // Studio: the first event of the row that holds and whose
         // target is enabled.
@@ -626,55 +587,6 @@ impl Humanoid {
         Some((from, to))
     }
 
-    /// Configure this controller from a Roblox `ControllerManager` and its
-    /// `ActiveController` (`GroundController`, `AirController`, `ClimbController`,
-    /// `SwimController`) when `Humanoid.EvaluateStateMachine == false`.
-    pub fn configure_controller(
-        &mut self,
-        state: State,
-        v_target: Vec3,
-        w_target_y: f32,
-        inp: &FrameIn,
-    ) {
-        self.controller_manager = true;
-        if inp.floor.is_some() {
-            self.air = 0.0;
-        }
-        self.timer -= inp.dt;
-        self.air += inp.dt;
-        self.scale = if inp.scale > EPS { inp.scale } else { 1.0 };
-        if self.state != state {
-            let from = self.state;
-            self.enter(state, from, inp);
-        }
-        self.v_target = v_target;
-        self.w_target_y = w_target_y;
-        match state {
-            State::Running => {
-                self.v_des.y -= self.nudge;
-                self.nudge = 0.0;
-                self.running_base(inp);
-                if inp.dt != 0.0 && self.floor_target_y.is_finite() {
-                    let e = ((self.floor_target_y - inp.root_pos.y) * NUDGE_GAIN).clamp(-NUDGE_MAX, NUDGE_MAX);
-                    if e.abs() > NUDGE_MIN {
-                        self.nudge = e / inp.dt;
-                        self.v_des.y += self.nudge;
-                    }
-                }
-            }
-            State::Climbing => self.running_base(inp),
-            State::Freefall => {
-                self.v_air = self.v_target;
-                self.w_air = Vec3::new(0.0, self.w_target_y, 0.0);
-                self.carry = Vec3::ZERO;
-            }
-            State::Swimming => {
-                self.v_swim = if self.v_target.length() < SWIM_MIN_SPEED { Vec3::ZERO } else { self.v_target };
-            }
-            _ => {}
-        }
-    }
-
     /// The state's update, vtable slot 7.
     fn update(&mut self, inp: &FrameIn) {
         match self.state {
@@ -693,14 +605,6 @@ impl Humanoid {
             }
             State::Landed | State::Climbing => self.running_base(inp),
             State::Freefall => self.freefall_update(inp),
-            State::Swimming => {
-                // Copy desired velocity, zero below 0.1 studs/s.
-                let v = self.v_target;
-                self.v_swim = if v.length() < SWIM_MIN_SPEED { Vec3::ZERO } else { v };
-                if inp.jump {
-                    self.swim_jump = true;
-                }
-            }
             State::Ragdoll => {
                 // Studio: the timer is run down (event 15 then leaves
                 // for GettingUp in the next frame) by Jump once 2 s are over
@@ -923,15 +827,10 @@ impl Humanoid {
             let alpha_y = ((w_des + self.floor_w - w).dot(up)) * YAW_GAIN;
             let torque = b.inertia * (up * alpha_y);
             let alpha_c = alpha_y.clamp(-YAW_ALPHA_MAX, YAW_ALPHA_MAX);
-            // Altitude PD. Under ControllerManager (`GroundController`), an
-            // upward jump impulse (`BasePart:ApplyImpulse` from AvatarAbilities'
-            // Jumping ability) arrives while GroundController is still active on
-            // the launch frame: never apply downward PD braking against upward
-            // lift-off velocity.
+            // Altitude PD.
             let mut fpd = 0.0;
             let mut steep = false;
-            let cm_liftoff = self.controller_manager && !climbing && (v.y - self.floor_v.y) > 1.0;
-            if let (Some(f), true) = (floor, self.floor_target_y < f32::INFINITY && !cm_liftoff) {
+            if let (Some(f), true) = (floor, self.floor_target_y < f32::INFINITY) {
                 let s = self.slide;
                 let slide = if s.length_squared() <= EPS || s.y >= SLIDE_Y_MAX {
                     0.0
@@ -960,6 +859,9 @@ impl Humanoid {
                                     a = (a2 - fy_m).max(0.0);
                                 }
                             }
+                        }
+                        if e < 0.0 && v.y > 0.0 {
+                            a = a.max(0.0);
                         }
                         fpd = if !solid {
                             (a.min(ACCEL_MAX) * m).max(m / PD_REF_MASS * PD_SOFT_MIN).min(m / PD_REF_MASS * PD_SOFT_MAX)
@@ -991,8 +893,16 @@ impl Humanoid {
                 ay = ay.max(ACCEL_Y_MIN).min(ACCEL_MAX);
             }
             // Horizontal.
-            let mut ax = (self.v_des.x + self.floor_v.x - v.x) * VEL_GAIN - b.fext.x / m;
-            let mut az = (self.v_des.z + self.floor_v.z - v.z) * VEL_GAIN - b.fext.z / m;
+            let mut ax = if b.vel_mover_xz[0] {
+                0.0
+            } else {
+                (self.v_des.x + self.floor_v.x - v.x) * VEL_GAIN - b.fext.x / m
+            };
+            let mut az = if b.vel_mover_xz[1] {
+                0.0
+            } else {
+                (self.v_des.z + self.floor_v.z - v.z) * VEL_GAIN - b.fext.z / m
+            };
             let a2 = ax * ax + az * az;
             if max_a * max_a < a2 {
                 let l = a2.sqrt();
@@ -1111,8 +1021,8 @@ impl Humanoid {
         let push = self.unstick(b);
         let nh = Vec3::new(self.contact_n.x, 0.0, self.contact_n.z);
         self.v_air -= nh * self.v_air.dot(nh);
-        let mut ax = (self.v_air.x - b.v.x) * VEL_GAIN;
-        let mut az = (self.v_air.z - b.v.z) * VEL_GAIN;
+        let mut ax = if b.vel_mover_xz[0] { 0.0 } else { (self.v_air.x - b.v.x) * VEL_GAIN };
+        let mut az = if b.vel_mover_xz[1] { 0.0 } else { (self.v_air.z - b.v.z) * VEL_GAIN };
         let cap = AIR_ACCEL * 1.0;
         let a2 = ax * ax + az * az;
         if cap * cap < a2 {
@@ -1164,53 +1074,15 @@ impl Humanoid {
         Force { force: self.jump_dir * -b.fext.y, torque: Vec3::ZERO, floor, dv: self.jump_dir * need }
     }
 
-    /// Swimming's force and orientation torque:
-    /// - flattens nearly-level desired moves to horizontal at full speed;
-    /// - applies 35·m·(d − v) / scale (clamped per axis) when |v| < |d|;
-    /// - applies (0, 500·m, 0) once when Jump is held while deeply submerged;
-    /// - aligns torso +Y along d̂ and +Z toward world +Y when swimming
-    ///   (|d|² ≥ 5), or stands torso +Y upright toward world +Y when treading.
+    /// Swimming's force: 35·m·(vDes − v), per-axis limits.
     fn swimming_force(&mut self, b: &Body) -> Force {
-        let mut d = self.v_swim;
-        let q = d.length();
-        let horiz = (d.x * d.x + d.z * d.z).sqrt();
-        if SWIM_FLAT_RATIO * d.y < horiz && -horiz < SWIM_FLAT_RATIO * d.y {
-            let inv = q / horiz;
-            d = Vec3::new(d.x * inv, 0.0, d.z * inv);
-        }
-
-        let s = self.scale.max(EPS);
-        let s3 = s * s * s;
-        let tol = (q.abs() + 1.0) * SWIM_VEL_EPS;
-        let mut force = Vec3::ZERO;
-        if b.v.length() + tol < q {
-            let raw = (d - b.v) * (b.mass * SWIM_GAIN / s);
-            force = Vec3::new(
-                raw.x.clamp(-SWIM_FORCE_MAX * s3, SWIM_FORCE_MAX * s3),
-                raw.y.clamp(-SWIM_FORCE_MAX * s3, SWIM_FORCE_UP_MAX * s3),
-                raw.z.clamp(-SWIM_FORCE_MAX * s3, SWIM_FORCE_MAX * s3),
-            );
-        }
-
-        if self.swim_jump {
-            force.y += b.mass * SWIM_JUMP_ACCEL;
-            self.swim_jump = false;
-        }
-
-        let u = b.hrp_up;
-        let z = b.hrp_back;
-        let e_roll = Vec3::new(z.z, 0.0, -z.x);
-        let d2 = d.length_squared();
-        let (e_align, k_align, k_roll, k_damp) = if d2 >= SWIM_ORIENT_MIN_SQ {
-            let d_hat = d / d2.sqrt();
-            (d_hat.cross(u), SWIM_PITCH_P, SWIM_ROLL_P, SWIM_DAMP)
-        } else {
-            (Vec3::new(u.z, 0.0, -u.x), SWIM_IDLE_P, 0.0, SWIM_IDLE_DAMP)
-        };
-        let alpha = -e_align * k_align - e_roll * k_roll - b.w * k_damp;
-        let torque = b.inertia * alpha;
-
-        Force { force, torque, floor: None, dv: Vec3::ZERO }
+        let f = (self.v_target - b.v) * (SWIM_GAIN * b.mass);
+        let f = Vec3::new(
+            f.x.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_MAX),
+            f.y.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_UP_MAX),
+            f.z.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_MAX),
+        );
+        Force { force: f, ..Default::default() }
     }
 }
 
@@ -1293,10 +1165,10 @@ mod tests {
             fext: Vec3::new(0.0, -M * 196.2, 0.0),
             text: Vec3::ZERO,
             hrp_up: Vec3::Y,
-            hrp_back: Vec3::Z,
             hrp_y: y,
             gravity: 196.2,
             contacts: Vec::new(),
+            vel_mover_xz: [false, false],
         }
     }
 
@@ -1427,201 +1299,38 @@ mod tests {
         assert!(v.x.abs() < 1e-4, "{v:?}");
     }
 
-    fn swim_frame(move_dir: Vec3, in_water: bool, submerged: bool, jump: bool) -> FrameIn {
-        FrameIn {
-            dt: 1.0 / 60.0,
-            move_dir,
-            move_mag: move_dir.length().min(1.0),
-            walk_speed: 16.0,
-            auto_rotate: true,
-            camera_relative: None,
-            jump,
-            jump_velocity: 50.0,
-            sit: false,
-            has_seat: false,
-            platform_stand: false,
-            dead: false,
-            anchored: false,
-            floor: None,
-            full_hip: 3.19,
-            cos_max_slope: 89f32.to_radians().cos(),
-            ladder: false,
-            in_water,
-            submerged,
-            scale: 1.0,
-            root_rot: Mat3::IDENTITY,
-            root_pos: Vec3::new(0.0, 10.0, 0.0),
-            root_v: Vec3::ZERO,
-            root_w: Vec3::ZERO,
-            torso_up: Some(Vec3::Y),
-        }
+    #[test]
+    fn altitude_pd_does_not_pull_down_during_upward_liftoff() {
+        let hip = 3.192423;
+        let mut hum = Humanoid { state: State::Running, floor_target_y: hip, ..Default::default() };
+        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false };
+        // Above floor_target_y (e < 0) and moving upward (v.y > 0): Altitude PD must not pull downward.
+        let f = hum.running_force(&body(Vec3::new(0.0, 40.0, 0.0), hip + 0.5), &inp, 1, H);
+        assert!(f.force.y >= 0.0, "upward lift-off must not be pulled downward: {:?}", f.force);
     }
 
     #[test]
-    fn swim_force_flattens_level_moves_and_respects_speed_guard() {
-        let mut hum = Humanoid { state: State::Swimming, ..Default::default() };
-        // Nearly-level move (2 * |y| < hypot(x, z)): flattened to horizontal at full speed 16.
-        let dir = Vec3::new(0.0, 0.3, -1.0).normalize();
-        hum.frame(&swim_frame(dir, true, true, false));
-        let f = hum.swimming_force(&body(Vec3::ZERO, 10.0));
-        assert!(f.force.y.abs() < 1e-3, "level move should flatten y: {:?}", f.force);
-        assert!((f.force.z - (-16.0 * SWIM_GAIN * M)).abs() < 1e-2, "full speed along -Z: {:?}", f.force);
+    fn vel_mover_xz_skips_horizontal_idle_braking() {
+        let hip = 3.19;
+        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false };
 
-        // Steep dive (2 * |y| >= hypot(x, z)): keeps 3D direction.
-        let dive = Vec3::new(0.0, -1.0, -1.0).normalize();
-        hum.frame(&swim_frame(dive, true, true, false));
-        let f = hum.swimming_force(&body(Vec3::ZERO, 10.0));
-        assert!(f.force.y < -5000.0 && f.force.z < -5000.0, "steep dive preserves 3D force: {:?}", f.force);
+        let mut hum = Humanoid { state: State::Running, floor_target_y: hip, ..Default::default() };
+        let b_normal = body(Vec3::new(0.0, 0.0, -50.0), hip);
+        let f_normal = hum.running_force(&b_normal, &inp, 1, H);
+        assert!(f_normal.force.z > 100.0, "idle ground braking should oppose -Z velocity: {:?}", f_normal.force);
 
-        // Steep ascent clamps upward Y force at SWIM_FORCE_UP_MAX (1000 * scale^3).
-        let climb = Vec3::new(0.0, 1.0, 0.0);
-        hum.frame(&swim_frame(climb, true, true, false));
-        let f = hum.swimming_force(&body(Vec3::ZERO, 10.0));
-        assert!((f.force.y - SWIM_FORCE_UP_MAX).abs() < 1e-3, "upward Y clamped at 1000: {:?}", f.force);
+        let mut b_dash = body(Vec3::new(50.0, 0.0, -50.0), hip);
+        b_dash.vel_mover_xz = [false, true];
+        let f_dash = hum.running_force(&b_dash, &inp, 1, H);
+        assert!(f_dash.force.z.abs() < 1e-4, "driven Z axis must skip idle braking: {:?}", f_dash.force);
+        assert!(f_dash.force.x < -100.0, "undriven X axis must keep idle braking: {:?}", f_dash.force);
 
-        // Idle (d = 0) or already moving faster than |d|: zero propulsion force.
-        hum.frame(&swim_frame(Vec3::ZERO, true, true, false));
-        let f_idle = hum.swimming_force(&body(Vec3::new(0.0, 5.0, -10.0), 10.0));
-        assert_eq!(f_idle.force, Vec3::ZERO, "idle swim must not brake free float/jump velocity");
-
-        hum.frame(&swim_frame(Vec3::NEG_Z, true, true, false));
-        let f_fast = hum.swimming_force(&body(Vec3::new(0.0, 53.0, 0.0), 10.0));
-        assert_eq!(f_fast.force, Vec3::ZERO, "speed above |d| must not apply swim propulsion");
-    }
-
-    #[test]
-    fn swim_jump_submerged_ascends_and_surface_transitions_to_jumping() {
-        let mut hum = Humanoid { state: State::Swimming, ..Default::default() };
-        // Deep underwater (submerged = true): Jump stays in Swimming and applies 500*m once.
-        let out = hum.frame(&swim_frame(Vec3::ZERO, true, true, true));
-        assert_eq!(out.changed, None);
-        assert_eq!(hum.state, State::Swimming);
-        let f1 = hum.swimming_force(&body(Vec3::ZERO, 10.0));
-        assert!((f1.force.y - M * SWIM_JUMP_ACCEL).abs() < 1e-2, "first step jump force: {:?}", f1.force);
-        let f2 = hum.swimming_force(&body(Vec3::ZERO, 10.0));
-        assert_eq!(f2.force.y, 0.0, "swim_jump must clear after firing once");
-
-        // At surface (in_water = true, submerged = false): Jump transitions Swimming -> Jumping with no_tip.
-        let out = hum.frame(&swim_frame(Vec3::ZERO, true, false, true));
-        assert_eq!(out.changed, Some((State::Swimming, State::Jumping)));
-        assert_eq!(hum.state, State::Jumping);
-        assert!(hum.no_tip, "Jumping out of Swimming must set no_tip");
-
-        // Leaving water without jumping transitions Swimming -> GettingUp -> Running and clears no_tip.
-        hum.force_state(State::Swimming, &swim_frame(Vec3::ZERO, true, false, false));
-        assert!(!hum.no_tip);
-        let out = hum.frame(&swim_frame(Vec3::ZERO, false, false, false));
-        assert_eq!(out.changed, Some((State::Swimming, State::GettingUp)));
-        let out = hum.frame(&swim_frame(Vec3::ZERO, false, false, false));
-        assert_eq!(out.changed, Some((State::GettingUp, State::Running)));
-    }
-
-    #[test]
-    fn swim_orientation_pitches_into_swim_direction_and_recovers_upright_when_idle() {
-        let mut hum = Humanoid { state: State::Swimming, ..Default::default() };
-        let inertia = Mat3::from_diagonal(Vec3::splat(10.0));
-        let inv_i = inertia.inverse();
-        let mut rot = Mat3::IDENTITY;
-        let mut w = Vec3::ZERO;
-
-        // Swim forward (-Z) for 0.5 s at 240 Hz: torso +Y should align with -Z and +Z (back) with +Y.
-        hum.frame(&swim_frame(Vec3::NEG_Z, true, true, false));
-        for _ in 0..120 {
-            let mut b = body(Vec3::ZERO, 10.0);
-            b.rot = rot;
-            b.hrp_up = rot.y_axis;
-            b.hrp_back = rot.z_axis;
-            b.w = w;
-            b.inertia = inertia;
-            let f = hum.swimming_force(&b);
-            w += inv_i * f.torque * H;
-            rot = rotation(w * H) * rot;
-        }
-        assert!(rot.y_axis.z < -0.98, "head (+Y) must pitch along -Z: {:?}", rot.y_axis);
-        assert!(rot.z_axis.y > 0.98, "back (+Z) must face world +Y: {:?}", rot.z_axis);
-        assert!(w.length() < 0.2, "angular velocity should settle: {w:?}");
-
-        // Release movement (treading water) for 0.5 s: torso +Y recovers upright toward +Y.
-        hum.frame(&swim_frame(Vec3::ZERO, true, true, false));
-        for _ in 0..120 {
-            let mut b = body(Vec3::ZERO, 10.0);
-            b.rot = rot;
-            b.hrp_up = rot.y_axis;
-            b.hrp_back = rot.z_axis;
-            b.w = w;
-            b.inertia = inertia;
-            let f = hum.swimming_force(&b);
-            w += inv_i * f.torque * H;
-            rot = rotation(w * H) * rot;
-        }
-        assert!(rot.y_axis.y > 0.98, "treading water must recover upright: {:?}", rot.y_axis);
-        assert!(w.length() < 0.2, "treading angular velocity should settle: {w:?}");
-    }
-
-    #[test]
-    fn controller_manager_ground_drives_horizontal_and_allows_jump_impulse() {
-        let mut hum = Humanoid::default();
-        let floor = Floor {
-            y: 0.0,
-            point: Vec3::ZERO,
-            normal: Vec3::Y,
-            v: Vec3::ZERO,
-            w: Vec3::ZERO,
-            mu: 0.3,
-            solid: true,
-        };
-        let inp = FrameIn {
-            dt: 1.0 / 60.0,
-            move_dir: Vec3::NEG_Z,
-            move_mag: 1.0,
-            walk_speed: 16.0,
-            auto_rotate: true,
-            camera_relative: None,
-            jump: false,
-            jump_velocity: 0.0,
-            sit: false,
-            has_seat: false,
-            platform_stand: false,
-            dead: false,
-            anchored: false,
-            floor: Some(floor),
-            full_hip: 3.0,
-            cos_max_slope: 89.0_f32.to_radians().cos(),
-            ladder: false,
-            in_water: false,
-            submerged: false,
-            scale: 1.0,
-            root_rot: Mat3::IDENTITY,
-            root_pos: Vec3::new(0.0, 3.0, 0.0),
-            root_v: Vec3::ZERO,
-            root_w: Vec3::ZERO,
-            torso_up: Some(Vec3::Y),
-        };
-        let step = StepIn {
-            floor: Some(floor),
-            full_hip: 3.0,
-            cos_max_slope: inp.cos_max_slope,
-            ladder: false,
-            jump_velocity: 0.0,
-            accel_scale: 1.0,
-            ceiling: false,
-        };
-        hum.configure_controller(State::Running, Vec3::new(0.0, 0.0, 16.0), 4.0, &inp);
-        let b_stand = body(Vec3::new(0.0, 3.0, 0.0), 10.0);
-        let f_walk = hum.force(&b_stand, &step, 1, H);
-        assert!(f_walk.force.z > 100.0, "GroundController should accelerate along MovingDirection: {:?}", f_walk.force);
-        assert!(f_walk.torque.y > 0.0, "GroundController should turn toward FacingDirection: {:?}", f_walk.torque);
-
-        // Upward jump impulse while GroundController is still active must not be braked downward.
-        let mut b_jump = body(Vec3::new(0.0, 2.8, 0.0), 10.0);
-        b_jump.v = Vec3::new(0.0, 50.0, 0.0);
-        let f_jump = hum.force(&b_jump, &step, 1, H);
-        assert!(f_jump.force.y >= -1e-3, "GroundController must not pull downward on upward jump impulse: {:?}", f_jump.force);
-
-        // AirController accelerates horizontally and turns in mid-air.
-        hum.configure_controller(State::Freefall, Vec3::new(16.0, 0.0, 0.0), -3.0, &inp);
-        let f_air = hum.force(&b_jump, &step, 1, H);
-        assert!(f_air.force.x > 100.0, "AirController should steer horizontally: {:?}", f_air.force);
-        assert!(f_air.torque.y < 0.0, "AirController should apply yaw torque: {:?}", f_air.torque);
+        let mut hum_air = Humanoid { state: State::Freefall, ..Default::default() };
+        let f_air_normal = hum_air.freefall_force(&b_normal, 1, H);
+        assert!(f_air_normal.force.z > 0.0, "freefall should oppose -Z velocity when undriven: {:?}", f_air_normal.force);
+        let mut b_air_dash = body(Vec3::new(0.0, 0.0, -50.0), hip + 4.0);
+        b_air_dash.vel_mover_xz = [false, true];
+        let f_air_dash = hum_air.freefall_force(&b_air_dash, 1, H);
+        assert!(f_air_dash.force.z.abs() < 1e-4, "driven Z axis must skip freefall braking: {:?}", f_air_dash.force);
     }
 }

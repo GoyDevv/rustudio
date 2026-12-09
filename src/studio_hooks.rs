@@ -106,12 +106,19 @@ impl Editor {
     }
 
     pub fn start_play(&mut self, mode: RunMode) {
+        self.start_play_with_clients(mode, 1);
+    }
+
+    pub fn start_play_with_clients(&mut self, mode: RunMode, client_count: u8) {
         if self.game.is_playing() {
             return;
         }
         if self.defer_play_until_loaded(mode) {
             return;
         }
+        // (View > Play Fills the Screen: every Play starts over the window;
+        // the Studio button's exit lasted the last one)
+        self.play_full_exit = false;
         // (a teleport's new session keeps the Output, as Studio's does)
         let teleport = self.game.teleport_to.as_ref().map(|t| t.place_id);
         let clear_output = teleport.is_none()
@@ -123,103 +130,32 @@ impl Editor {
         }
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
+        // The view's size before the game's scripts run (Camera.ViewportSize,
+        // GuiService:GetHardwareSafeViewport: Roblox's CoreScripts decide the
+        // phone layouts from it as they start — a 0x0 or the dock's 3D view
+        // made the PlayerList a small-touch modal that then opened over the
+        // game, taking the first tap). With View > Play Fills the Screen the
+        // game takes the whole window from its next frame; at zoom 1 (as
+        // play_full_frame sets it).
+        if self.ui.play_full {
+            if let Some(ctx) = self.plugins.repaint_context() {
+                let size = ctx.content_rect().size() * ctx.zoom_factor();
+                if size.x > 0.0 && size.y > 0.0 {
+                    self.game.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                }
+            }
+        }
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            self.game.textures.evict_all_loose();
-            self.game.assets.trim_memory();
-        }
-        self.flush_pending_asset_retries_for_play();
-        if mode == RunMode::Play && self.harness.plain() {
-            self.game
-                .account
-                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
-            #[cfg(not(target_arch = "wasm32"))]
-            if rustudio_core::default_scripts::studio_dir().is_none() {
-                rustudio_core::studio_content::spawn_background_install_if_missing();
-            }
-        }
-        self.release_anim_editor_for_play();
+        let client_count = client_count.clamp(1, 4);
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
             if threaded {
-                game.start_play_threaded(mode, host, clear_output, live_ids);
+                game.start_play_threaded_with_clients(mode, host, clear_output, live_ids, client_count);
             } else {
-                game.start_play(mode, host, clear_output, live_ids);
+                game.start_play_with_clients(mode, host, clear_output, live_ids, client_count);
             }
         });
-    }
-
-    pub fn start_play_multi(&mut self, client_count: usize) {
-        if self.game.is_playing() {
-            return;
-        }
-        if self.defer_play_until_loaded(RunMode::Play) {
-            return;
-        }
-        let clear_output = self.harness.plain()
-            && rustudio_core::rustudio_settings::studio_flag("Studio", "Clear Output On Start", true);
-        let live_ids = self.live_team_create_ids();
-        self.game.keep_game_settings = self.harness.keeps_game_settings();
-        self.game.allow_multi_window = !self.harness.run.no_ui;
-        let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            self.game.textures.evict_all_loose();
-            self.game.assets.trim_memory();
-        }
-        self.flush_pending_asset_retries_for_play();
-        if self.harness.plain() {
-            self.game
-                .account
-                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
-        }
-        self.release_anim_editor_for_play();
-        self.plugins.stop_edit_audio_vm_state();
-        let count = client_count.min(8);
-        let default_hq = self.ui.play_clients_default_hq;
-        self.with_game_host(|game, host| {
-            if threaded {
-                game.start_play_multi_threaded(count, host, clear_output, live_ids);
-            } else {
-                game.start_play_multi(count, host, clear_output, live_ids);
-            }
-            if let Some(s) = game.play.as_mut() {
-                s.default_full_quality = default_hq;
-                if default_hq {
-                    s.server_full_quality = true;
-                    for w in &mut s.client_windows {
-                        w.full_quality = true;
-                    }
-                }
-            }
-        });
-    }
-
-    pub fn add_play_client(&mut self) -> Option<usize> {
-        let mut added = None;
-        let default_hq = self.ui.play_clients_default_hq;
-        self.with_game_host(|game, host| {
-            if let Some(s) = game.play.as_mut() {
-                s.default_full_quality = default_hq;
-            }
-            added = game.add_play_client(host);
-            if let (Some(idx), Some(s)) = (added, game.play.as_mut()) {
-                if let Some(w) = s.client_windows.get_mut(idx) {
-                    w.full_quality = default_hq;
-                }
-            }
-        });
-        added
-    }
-
-    pub fn remove_play_client(&mut self, idx: usize) -> bool {
-        let mut removed = false;
-        self.with_game_host(|game, host| {
-            removed = game.remove_play_client(idx, host);
-        });
-        removed
     }
 
     pub(crate) fn start_plugin_playtest(&mut self, mode: RunMode, args: String, completion: PlaytestCompletion) {
@@ -233,7 +169,7 @@ impl Editor {
         }
         self.plugins.playtest = Some((args, completion));
         self.start_play(mode);
-        if !self.game.is_playing() {
+        if !self.game.is_playing() && !self.game.is_starting_play() {
             if let Some((_, completion)) = self.plugins.playtest.take() {
                 let _ = completion.set(Err("Could not start the playtest".into()));
             }
@@ -241,7 +177,7 @@ impl Editor {
     }
 
     fn finish_stopped_plugin_playtest(&mut self) {
-        if !self.game.is_playing() {
+        if !self.game.is_playing() && !self.game.is_starting_play() {
             if let Some((_, completion)) = self.plugins.playtest.take() {
                 let _ = completion.set(Ok("null".into()));
             }
@@ -250,29 +186,22 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
-        self.flush_pending_asset_retries_for_play();
-        self.release_anim_editor_for_play();
+        self.drag = None;
+        self.part_drag = None;
+        self.marquee = None;
+        self.editor_joystick.reset();
+        self.touch_look.reset();
         self.plugins.stop_edit_audio_vm_state();
+        self.ui.multi_client_split_view = false;
+        self.ui.multi_client_bar_rect = None;
         self.finish_stopped_plugin_playtest();
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            self.game.textures.evict_all_loose();
-            self.game.assets.trim_memory();
-        }
         self.restore_place_context();
     }
 
     /// After a teleported session: asset delivery answers for the open place again.
     fn restore_place_context(&self) {
-        if let Some(place) = self
-            .game
-            .doc
-            .cloud
-            .as_ref()
-            .map(|o| o.place_id)
-            .or_else(|| self.live_team_create_place())
-        {
-            rustudio_account::session::set_place_context(place);
+        if let Some(o) = self.game.doc.cloud.as_ref() {
+            rustudio_account::session::set_place_context(o.place_id);
         }
     }
 
@@ -291,8 +220,28 @@ impl Editor {
         self.with_game_host(|game, host| game.show_play_side(side, host));
     }
 
-    pub fn show_play_client(&mut self, client_idx: usize) {
-        self.with_game_host(|game, host| game.show_play_client(client_idx, host));
+    pub fn show_play_target(&mut self, target: rustudio_player::PlayViewTarget) {
+        self.with_game_host(|game, host| game.show_play_target(target, host));
+    }
+
+    pub fn add_play_client(&mut self) -> bool {
+        let mut added = false;
+        self.with_game_host(|game, host| {
+            added = game.add_play_client(host);
+        });
+        if added {
+            self.ui.multi_client_split_view = true;
+        }
+        added
+    }
+
+    pub fn poll_pending_play_start(&mut self, ctx: &egui::Context) {
+        self.with_game_host(|game, host| {
+            let _ = game.poll_pending_play_start(host);
+        });
+        if self.game.is_starting_play() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32) {

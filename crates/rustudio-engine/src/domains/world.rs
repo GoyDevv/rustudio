@@ -39,7 +39,7 @@ mod terrain;
 #[path = "world_misc.rs"]
 pub mod misc;
 #[path = "world_controls.rs"]
-pub mod controls;
+mod controls;
 #[path = "world_drag.rs"]
 pub mod drag;
 
@@ -61,7 +61,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ArePartsTouchingOthers", "WorldRoot"),
     ("IsRegion3Empty", "WorldRoot"),
     ("IsRegion3EmptyWithIgnoreList", "WorldRoot"),
-    ("StepPhysics", "WorldRoot"),
     ("GetStreamingEnabled", "Workspace"),
     ("GetNumAwakeParts", "Workspace"),
     ("GetPhysicsThrottling", "Workspace"),
@@ -348,12 +347,16 @@ pub(crate) mod util {
     pub fn v3p(d: &Document, r: Ref, name: &str) -> Option<Vec3> {
         rustudio_render::scene::vec3_of(d.prop(r, name))
     }
-    /// An attachment's world frame (walking nested Attachment / Bone chains
-    /// up to its hosting BasePart, applying Bone.Transform). None when it
-    /// isn't under a BasePart.
+    /// An attachment's world frame (its parent part's CFrame × its CFrame;
+    /// a Bone's too). None when it isn't under a part.
     pub fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
-        rustudio_core::body::attachment_part(d, a)?;
-        rustudio_core::attachment::world(d, a, true)
+        let local = xf(d, a, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        let parent = d.dom.get_by_ref(a)?.parent();
+        let pc = d.class_of(parent)?;
+        if !rustudio_core::doc::is_a(&pc, "BasePart") {
+            return None;
+        }
+        Some(mul(&xf(d, parent, "CFrame")?, &local))
     }
     /// Whether `r` is under Workspace.
     pub fn in_workspace(d: &Document, r: Ref) -> bool {
@@ -362,4 +365,15 @@ pub(crate) mod util {
     pub fn is_part(d: &Document, r: Ref) -> bool {
         d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
     }
+}
+
+/// Clears per-document thread-local state across world submodules when a Runtime drops.
+pub fn clear_doc(doc_id: u64) {
+    camera::clear_doc(doc_id);
+    constraints::clear_doc(doc_id);
+    controls::clear_doc(doc_id);
+    drag::clear_doc(doc_id);
+    misc::clear_doc(doc_id);
+    part::clear_doc(doc_id);
+    terrain::clear_doc(doc_id);
 }

@@ -76,23 +76,10 @@ pub struct Graph {
     /// Part → the joint its place in its assembly's member order came from
     /// when last keyed (`MemberKeys`).
     best: HashMap<Ref, Ref>,
-    /// Part → its own mass (`part_mass`), kept until the part changes (its
-    /// CFrame and velocities aside) or moves in the tree. A car's drive code
-    /// reads its chassis' AssemblyMass and AssemblyCenterOfMass every step,
-    /// and each read worked every member's mass out again (~1 µs a part).
-    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::physics::PMass>>,
-}
-
-/// Property changes that leave a part's own mass as it was.
-fn massless_change(name: &str) -> bool {
-    matches!(
-        name,
-        "CFrame" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity"
-    )
 }
 
 fn rigid_joint(class: &str) -> bool {
-    matches!(class, "WeldConstraint" | "RigidConstraint")
+    class == "WeldConstraint"
         || doc::is_a(class, "JointInstance")
             && !matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
 }
@@ -101,13 +88,11 @@ fn anchored(d: &Document, r: Ref) -> bool {
     boolp(d, r, "Anchored", false) || d.class_of(r).is_some_and(|c| c == "Terrain")
 }
 
-/// 0 other, 1 part, 2 Part0/Part1 joint, 3 Attachment0/Attachment1 constraint.
+/// 0 other, 1 part, 2 joint, 3 constraint.
 fn kind_of(class: &str) -> u8 {
     if doc::is_a(class, "BasePart") {
         1
-    } else if class == "WeldConstraint"
-        || (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
-    {
+    } else if rigid_joint(class) || doc::is_a(class, "JointInstance") {
         2
     } else if doc::is_a(class, "Constraint") && class != "NoCollisionConstraint" {
         3
@@ -127,7 +112,7 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
                 rec.atts.push(a);
             }
         }
-        let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
+        let pp = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent());
         (pp("Attachment0"), pp("Attachment1"))
     };
     for p in [pair.0, pair.1].into_iter().flatten() {
@@ -137,14 +122,13 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         // A kinematic AnimationConstraint (the avatar joint upgrade's rig
-        // joint) holds its parts rigidly, like a Motor6D; non-kinematic
-        // AnimationConstraints (Studio's default IsKinematic=false) are soft
-        // spring constraints between separate assemblies.
+        // joint) holds its parts rigidly, like a Motor6D: Studio reports
+        // one 14.2551 assembly rooted at the HumanoidRootPart.
         let kinematic_ac = class == "AnimationConstraint"
-            && boolp(d, r, "IsKinematic", false);
+            && boolp(d, r, "IsKinematic", true);
         if a != b
             && (rigid_joint(class) || kinematic_ac)
-            && rustudio_core::body::joint_enabled(d, r)
+            && boolp(d, r, "Enabled", true)
             && is_part(d, a)
             && is_part(d, b)
             && d.is_ancestor(ws, a)
@@ -331,14 +315,14 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
-    // Studio: Anchored > non-Massless > RootPriority > largest face with the
-    // seat / HumanoidRootPart / Torso multipliers (`physics::root_weight`).
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
+        let hrp = d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart");
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            rustudio_physics::physics::root_weight(d, r),
+            hrp,
+            s.x * s.y * s.z,
             s.max_element(),
         )
     };
@@ -346,9 +330,9 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     let mut bk = key(best);
     for r in &members[1..] {
         let k = key(*r);
-        let better = (k.0, k.1) > (bk.0, bk.1)
-            || (k.0, k.1) == (bk.0, bk.1)
-                && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
+        let better = (k.0, k.1, k.2) > (bk.0, bk.1, bk.2)
+            || (k.0, k.1, k.2) == (bk.0, bk.1, bk.2)
+                && (k.3 > bk.3 + 1e-6 || (k.3 - bk.3).abs() <= 1e-6 && k.4 > bk.4);
         if better {
             best = *r;
             bk = k;
@@ -366,17 +350,7 @@ thread_local! {
 fn structural_prop(name: &str) -> bool {
     matches!(
         name,
-        "Part0"
-            | "Part1"
-            | "Attachment0"
-            | "Attachment1"
-            | "Enabled"
-            | "State"
-            | "IsKinematic"
-            | "Anchored"
-            | "Massless"
-            | "RootPriority"
-            | "Parent"
+        "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled" | "Anchored" | "Massless" | "RootPriority" | "Parent"
     )
 }
 
@@ -437,30 +411,18 @@ impl Graph {
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
         let mut dj: HashSet<Ref> = HashSet::new();
         let mut dp: HashSet<Ref> = HashSet::new();
-        let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
                 doc::Mark::Prop(r, name) => {
                     let n = name.as_str();
-                    if !massless_change(n) {
-                        self.masses.get_mut().remove(&r);
-                    }
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
-                    } else if (n == "Size" || n == "Name") && self.in_multi(r) {
-                        // the root pick weighs each joined part's largest face,
-                        // and its name (HumanoidRootPart, Torso)
+                    } else if matches!(n, "Size" | "Name") && self.in_multi(r) {
+                        // the root pick weighs these among joined parts
                         dp.insert(r);
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    let masses = self.masses.get_mut();
-                    if !masses.is_empty() {
-                        masses.remove(&r);
-                        for x in d.subtree(r) {
-                            masses.remove(&x);
-                        }
-                    }
                     self.touch(d, r, &mut dj, &mut dp);
                     for x in d.subtree(r) {
                         self.touch(d, x, &mut dj, &mut dp);
@@ -468,15 +430,10 @@ impl Graph {
                 }
             }
         }
-        drop(touching);
         if dj.is_empty() && dp.is_empty() {
             return;
         }
         let _b = rustudio_core::bench::scope("joint_graph_update");
-        rustudio_core::bench::add("count: jg_marks", marks.len() as f64, 1);
-        rustudio_core::bench::add("count: jg_joints", dj.len() as f64, 1);
-        rustudio_core::bench::add("count: jg_parts", dp.len() as f64, 1);
-        let recs = rustudio_core::bench::scope("jg_recs");
         let ws = d.workspace();
         // Rigid edges that went away (assemblies may split: redone whole)
         // and edges new to the graph (assemblies only merge: `merge_in`).
@@ -511,29 +468,23 @@ impl Graph {
                 added.extend(new);
             }
         }
-        drop(recs);
-        let _r = rustudio_core::bench::scope("jg_regroup");
         if removed {
-            rustudio_core::bench::add("count: jg_removed", 1.0, 1);
-            self.regroup(d, dp, &dj);
+            self.regroup(d, dp);
         } else {
             self.merge_in(d, dp, &dj, &added);
         }
     }
 
     /// Redoes the assemblies of `dp`'s parts (and any its joints now reach).
-    fn regroup(&mut self, d: &Document, dp: HashSet<Ref>, dj: &HashSet<Ref>) {
+    fn regroup(&mut self, d: &Document, dp: HashSet<Ref>) {
         let mut todo: Vec<Ref> = Vec::new();
         let mut queued: HashSet<Ref> = HashSet::new();
-        let mut was: HashMap<Ref, (usize, usize)> = HashMap::new();
-        let mut olds = 0;
-        for &p in &dp {
-            self.dissolve(p, &mut todo, &mut queued, &mut was, &mut olds);
+        for p in dp {
+            self.dissolve(p, &mut todo, &mut queued);
             if queued.insert(p) {
                 todo.push(p);
             }
         }
-        let mut keys = MemberKeys::default();
         let mut done: HashSet<Ref> = HashSet::new();
         let mut i = 0;
         while i < todo.len() {
@@ -551,16 +502,13 @@ impl Graph {
                 let next: Vec<Ref> = self.rigid.get(&p).cloned().unwrap_or_default();
                 for q in next {
                     // (a part whose assembly wasn't marked joins this one now)
-                    self.dissolve(q, &mut todo, &mut queued, &mut was, &mut olds);
+                    self.dissolve(q, &mut todo, &mut queued);
                     if done.insert(q) {
                         comp.push(q);
                     }
                 }
             }
-            rustudio_core::bench::add("count: jg_regrouped", comp.len() as f64, 1);
-            let sorting = rustudio_core::bench::scope("jg_sort");
-            let comp = self.order_split(d, comp, &dp, dj, &was, &mut keys);
-            drop(sorting);
+            self.sort_members(d, &mut comp);
             let gi = match self.free.pop() {
                 Some(gi) => gi,
                 None => {
@@ -575,90 +523,17 @@ impl Graph {
             self.roots[gi] = pick_root(d, &comp);
             self.groups[gi] = comp;
         }
-        // (a part no assembly took back has no rigid joint left: no first one)
-        for p in queued {
-            if !self.group.contains_key(&p) {
-                self.best.remove(&p);
-            }
-        }
     }
 
-    /// Orders a regrouped assembly's parts. A piece of one old assembly
-    /// (a welded map coming apart: a weld removed, a part destroyed) keeps
-    /// its parts' old order, since removing joints shifts the remaining
-    /// ones' places alike, and only the parts whose first joint changed
-    /// (all in `dp`) or that are new to it are keyed and slotted in, so a
-    /// map losing welds every frame isn't keyed and sorted whole for each.
-    /// Anything else (pieces of several assemblies, mostly new parts) is
-    /// sorted in full.
-    fn order_split(
-        &mut self,
-        d: &Document,
-        mut comp: Vec<Ref>,
-        dp: &HashSet<Ref>,
-        dj: &HashSet<Ref>,
-        was: &HashMap<Ref, (usize, usize)>,
-        keys: &mut MemberKeys,
-    ) -> Vec<Ref> {
-        let mut src: Option<usize> = None;
-        let mut kept: Vec<(usize, Ref)> = Vec::with_capacity(comp.len());
-        let mut fresh: Vec<Ref> = Vec::new();
-        for &p in &comp {
-            let old = was.get(&p).copied().filter(|_| {
-                self.best.contains_key(&p) && !(dp.contains(&p) && keys.updated(self, d, p, dj).1)
-            });
-            match old {
-                Some((gi, at)) if src.is_none_or(|s| s == gi) => {
-                    src = Some(gi);
-                    kept.push((at, p));
-                }
-                Some(_) => {
-                    self.sort_members(d, &mut comp);
-                    return comp;
-                }
-                None => fresh.push(p),
-            }
-        }
-        if fresh.len() * 8 > comp.len() {
-            self.sort_members(d, &mut comp);
-            return comp;
-        }
-        kept.sort_unstable_by_key(|(at, _)| *at);
-        let mut base: Vec<Ref> = kept.into_iter().map(|(_, p)| p).collect();
-        let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> =
-            fresh.into_iter().map(|p| (keys.cached(self, d, p, dj), p)).collect();
-        keyed.sort_by(|a, b| a.0.as_ref().map(|k| &k.0).cmp(&b.0.as_ref().map(|k| &k.0)));
-        for (k, p) in keyed {
-            let key = k.as_ref().map(|k| &k.0);
-            let at = base.partition_point(|m| keys.cached(self, d, *m, dj).as_ref().map(|k| &k.0) <= key);
-            base.insert(at, p);
-            match k {
-                Some((_, j)) => self.best.insert(p, j),
-                None => self.best.remove(&p),
-            };
-        }
-        base
-    }
-
-    /// Takes `p`'s assembly apart, queueing its parts to be grouped again;
-    /// `was` notes each part's old assembly (numbered in `olds`) and place.
-    fn dissolve(
-        &mut self,
-        p: Ref,
-        todo: &mut Vec<Ref>,
-        queued: &mut HashSet<Ref>,
-        was: &mut HashMap<Ref, (usize, usize)>,
-        olds: &mut usize,
-    ) {
+    /// Takes `p`'s assembly apart, queueing its parts to be grouped again.
+    fn dissolve(&mut self, p: Ref, todo: &mut Vec<Ref>, queued: &mut HashSet<Ref>) {
         let Some(gi) = self.group.remove(&p) else { return };
         let members = std::mem::take(&mut self.groups[gi]);
         self.roots[gi] = (Ref::none(), false);
         self.free.push(gi);
-        let id = *olds;
-        *olds += 1;
-        for (at, m) in members.into_iter().enumerate() {
+        for m in members {
             self.group.remove(&m);
-            was.insert(m, (id, at));
+            self.best.remove(&m);
             if queued.insert(m) {
                 todo.push(m);
             }
@@ -764,7 +639,6 @@ impl Graph {
             for p in inserts {
                 keyed.push((keys.cached(self, d, p, dj), p));
             }
-            rustudio_core::bench::add("count: jg_regrouped", keyed.len() as f64, 1);
             let members = if keyed.len() * 8 > base.len() {
                 // (much of it new: one sort)
                 base.extend(keyed.into_iter().map(|(_, p)| p));
@@ -864,7 +738,7 @@ impl Graph {
 }
 
 fn joint_class(class: &str) -> bool {
-    (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
+    doc::is_a(class, "JointInstance")
         || class == "WeldConstraint"
         || (doc::is_a(class, "Constraint") && class != "NoCollisionConstraint")
 }
@@ -895,7 +769,7 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
                 i
             }
             None => {
-                if gs.len() >= 16 {
+                if gs.len() >= 4 {
                     gs.remove(0);
                 }
                 gs.push((d.id, build(d)));
@@ -940,9 +814,6 @@ impl Graph {
     pub fn joints_of(&self, r: Ref) -> Vec<Ref> {
         self.joints.get(&r).cloned().unwrap_or_default()
     }
-    pub fn has_joints(&self, r: Ref) -> bool {
-        self.joints.contains_key(&r)
-    }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
     /// assembly as Studio 0.748 keeps it during Play (measured with
@@ -986,9 +857,9 @@ impl Graph {
     }
 }
 
-/// Offset-bearing rigid joints whose pose changes synchronously on property edits.
+/// Offset-bearing rigid joints whose pose changes synchronously in Play.
 pub(crate) fn poses_immediately(class: &str) -> bool {
-    rigid_joint(class) && (doc::is_a(class, "JointInstance") || class == "RigidConstraint")
+    rigid_joint(class) && doc::is_a(class, "JointInstance")
 }
 
 #[derive(Clone, Copy)]
@@ -1022,28 +893,9 @@ fn joint_pose_moves(
         if posed.contains(&a) || posed.contains(&b) || anchored(d, a) && anchored(d, b) {
             continue;
         }
-        if let Some(t) = arrived {
-            if let Some(seeds) = arrival_seeds(d, g, edits, t, a) {
-                pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
-            } else if !g.grounded(d, a) {
-                // Replication already delivers server-posed CFrames for every
-                // part; grounded (anchored) assemblies don't move locally on
-                // the client, so avoid walking and re-sorting huge welded maps
-                // when an arriving part is anchored or has multiple boundaries.
-                let roots = vec![g.root(d, a)];
-                pose_walk(d, g, edits, roots, None, &mut posed, &mut writes);
-            }
+        if let Some(seeds) = arrived.and_then(|t| arrival_seeds(d, g, edits, t, a)) {
+            pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
             continue;
-        }
-        // The sender already posed what it replicated: when the arriving
-        // side's CFrame is where its joint puts it, no part has to move.
-        // Several boundaries used to force a root walk over the whole
-        // assembly for every streamed piece (a welded map loaded
-        // quadratically), though the common case is exactly this no-op.
-        if let Some(t) = arrived {
-            if arrival_pose_matches(d, g, *joint, &edits[joint], t) {
-                continue;
-            }
         }
         let members = g.assembly(a);
         let mut roots: Vec<_> = members.iter().copied().filter(|p| anchored(d, *p)).collect();
@@ -1059,9 +911,8 @@ fn joint_pose_moves(
 }
 
 /// A single existing boundary part can carry the new parts using its
-/// client pose. Several boundaries mean a piece welded into the map on
-/// more than one side; the sender posed it, so no seed (and no walk). A
-/// new root still needs the ordinary root walk.
+/// client pose. Multiple boundaries or a new root need the ordinary root
+/// walk to preserve precedence when their joint offsets disagree.
 fn arrival_seeds(
     d: &Document,
     g: &Graph,
@@ -1091,67 +942,13 @@ fn arrival_seeds(
         for &neighbor in g.rigid.get(&part).into_iter().flatten() {
             if !arrived.contains(&neighbor) {
                 if boundary.is_some_and(|previous| previous != neighbor) {
-                    // Welded into the map on several sides: a streamed
-                    // piece. Every side was posed by the sender, so the
-                    // replicated CFrames are the answer; walking the whole
-                    // assembly per piece was quadratic (a 4,500-part
-                    // welded place walked 8M parts in one Play frame).
-                    // The character case (a hand's accessory) has one
-                    // boundary.
-                    return Some(Vec::new());
+                    return None;
                 }
                 boundary = Some(neighbor);
             }
         }
     }
     boundary.map(|part| vec![part])
-}
-
-/// Whether a replicated joint's arriving side already sits where the joint
-/// puts it (the sender posed it): activating the joint would then move
-/// nothing, so the assembly walk can be skipped. Both sides old keep the
-/// ordinary root walk's precedence; both arrived need no old part.
-fn arrival_pose_matches(
-    d: &Document,
-    g: &Graph,
-    joint: Ref,
-    edit: &JointPoseEdit,
-    arrived: &HashSet<Ref>,
-) -> bool {
-    use rustudio_core::body::joint_frames;
-    let Some((p0, p1)) = g.recs.get(&joint).and_then(|rec| rec.edge) else { return false };
-    let (arrived0, arrived1) = (arrived.contains(&p0), arrived.contains(&p1));
-    if arrived0 == arrived1 {
-        return arrived0;
-    }
-    if !matches!(edit, JointPoseEdit::Activate) {
-        return false;
-    }
-    let (parent, child, forward) = if arrived0 { (p1, p0, false) } else { (p0, p1, true) };
-    let (Some(parent_frame), Some(child_frame), Some((_, _, c0, c1))) = (
-        xf(d, parent, "CFrame"),
-        xf(d, child, "CFrame"),
-        joint_frames(d, joint),
-    ) else {
-        return false;
-    };
-    let offset = cf_mul(&c0, &cf_inv(&c1));
-    let expected = if forward {
-        cf_mul(&parent_frame, &offset)
-    } else {
-        cf_mul(&parent_frame, &cf_inv(&offset))
-    };
-    pose_close(expected, child_frame)
-}
-
-/// A millimetre and a milliradian: server and client hold the same f32
-/// CFrames, so a posed joint reconstructs the child within rounding.
-fn pose_close(a: Xform, b: Xform) -> bool {
-    const EPS2: f32 = 1e-6;
-    if (a.pos - b.pos).length_squared() > EPS2 {
-        return false;
-    }
-    (0..3).all(|i| (a.rot.col(i) - b.rot.col(i)).length_squared() <= EPS2)
 }
 
 /// Breadth-first from `starts` (held where they are) along the rigid
@@ -1205,14 +1002,10 @@ fn pose_walk(
                     pos: a.rot.transpose() * (b.pos - a.pos),
                     rot: a.rot.transpose() * b.rot,
                 };
-                // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
-                // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
-                let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
                 let offset = match edit {
                     JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
-                    JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
-                    JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
-                    JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
+                    JointPoseEdit::C0(old) => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
+                    JointPoseEdit::C1(old) => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
                 };
                 child_after = cf_mul(&after, &if forward { offset } else { cf_inv(&offset) });
             } else if before != after {
@@ -1238,39 +1031,8 @@ pub(crate) fn joint_property_moves(
     name: &str,
     old: Option<&Variant>,
 ) -> Vec<(Ref, Xform)> {
-    joint_property_moves_opts(d, r, name, old, None)
-}
-
-pub(crate) fn joint_property_moves_opts(
-    d: &Document,
-    r: Ref,
-    name: &str,
-    old: Option<&Variant>,
-    arrived_part: Option<Ref>,
-) -> Vec<(Ref, Xform)> {
     if !in_workspace(d, r) || name == "Anchored" && anchored(d, r) {
         return Vec::new();
-    }
-    // Fast-path before updating the joint graph: when a single joint property
-    // changes (e.g. pending replication refs resolving Part0/Part1 on static
-    // welded map geometry), skip `with_graph` whenever the joint cannot pose
-    // anything (disabled, incomplete, outside Workspace, or both parts Anchored).
-    if name != "Anchored" {
-        if !rustudio_core::body::joint_enabled(d, r) {
-            return Vec::new();
-        }
-        let Some((a, b)) = rustudio_core::body::joint_parts(d, r) else {
-            return Vec::new();
-        };
-        if a == b
-            || !is_part(d, a)
-            || !is_part(d, b)
-            || (anchored(d, a) && anchored(d, b))
-            || !in_workspace(d, a)
-            || !in_workspace(d, b)
-        {
-            return Vec::new();
-        }
     }
     with_graph(d, |g| {
         let edits = if name == "Anchored" {
@@ -1288,33 +1050,6 @@ pub(crate) fn joint_property_moves_opts(
             };
             HashMap::from([(r, edit)])
         };
-        let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from([p]));
-        joint_pose_moves(d, g, &edits, arrived.as_ref())
-    })
-}
-
-/// Poses assemblies connected by any active `RigidConstraint` referencing `att`
-/// after `att.CFrame` changes.
-pub(crate) fn attachment_rigid_moves(d: &Document, att: Ref) -> Vec<(Ref, Xform)> {
-    if !in_workspace(d, att) {
-        return Vec::new();
-    }
-    with_graph(d, |g| {
-        let Some(constraints) = g.att.get(&att) else {
-            return Vec::new();
-        };
-        let edits: HashMap<Ref, JointPoseEdit> = constraints
-            .iter()
-            .copied()
-            .filter(|j| {
-                d.class_of(*j).is_some_and(|c| c == "RigidConstraint")
-                    && rustudio_core::body::joint_enabled(d, *j)
-            })
-            .map(|j| (j, JointPoseEdit::Activate))
-            .collect();
-        if edits.is_empty() {
-            return Vec::new();
-        }
         joint_pose_moves(d, g, &edits, None)
     })
 }
@@ -1329,50 +1064,10 @@ pub enum EnterPose {
     Replicated,
 }
 
-/// Whether a joint in Workspace needs an immediate pose walk on replication:
-/// false when either endpoint isn't in Workspace, both are anchored, or the
-/// endpoints already satisfy `Part0.CFrame * C0 * C1⁻¹ == Part1.CFrame`
-/// (`pose_close`). A map's welds streaming in after its parts, both of which
-/// were already there and posed by the sender, would otherwise walk the
-/// whole assembly (and force `Graph::sync`) on every arriving weld.
-fn replicated_joint_needs_pose(d: &Document, j: Ref) -> bool {
-    let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(d, j) else {
-        return false;
-    };
-    if p0 == p1 || !in_workspace(d, p0) || !in_workspace(d, p1) {
-        return false;
-    }
-    if anchored(d, p0) && anchored(d, p1) {
-        return false;
-    }
-    let (Some(xf0), Some(xf1)) = (xf(d, p0, "CFrame"), xf(d, p1, "CFrame")) else {
-        return false;
-    };
-    !pose_close(cf_mul(&cf_mul(&xf0, &c0), &cf_inv(&c1)), xf1)
-}
-
 pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -> Vec<(Ref, Xform)> {
-    let mut has_part = false;
-    let mut has_joint = false;
-    let mut has_unsatisfied_joint = false;
-    for &r in tree {
-        let Some(class) = d.class_of(r) else { continue };
-        if doc::is_a(&class, "BasePart") {
-            has_part = true;
-        } else if poses_immediately(class.as_str()) {
-            has_joint = true;
-            if how == EnterPose::Replicated && !has_unsatisfied_joint && replicated_joint_needs_pose(d, r) {
-                has_unsatisfied_joint = true;
-            }
-        }
-    }
-    if !has_part && !has_joint {
-        return Vec::new();
-    }
-    // Replicated joint-only arrivals (e.g. a map's Welds/Snaps streaming in
-    // after its Parts) whose endpoints are already at their welded CFrames
-    // cannot move anything; skip `with_graph` so the graph sync coalesces.
-    if how == EnterPose::Replicated && !has_part && !has_unsatisfied_joint {
+    if !tree.iter().any(|r| d.class_of(*r).is_some_and(|class| {
+        doc::is_a(&class, "BasePart") || poses_immediately(class.as_str())
+    })) {
         return Vec::new();
     }
     with_graph(d, |g| {
@@ -1385,15 +1080,10 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
                 joints.extend(incident.iter().copied());
             }
         }
-        let edits: HashMap<Ref, JointPoseEdit> = joints
-            .into_iter()
+        let edits = joints.into_iter()
             .filter(|j| d.class_of(*j).is_some_and(|c| poses_immediately(c.as_str())))
-            .filter(|j| how != EnterPose::Replicated || replicated_joint_needs_pose(d, *j))
             .map(|j| (j, JointPoseEdit::Activate))
             .collect();
-        if edits.is_empty() {
-            return Vec::new();
-        }
         let arrived: Option<HashSet<Ref>> = (how == EnterPose::Replicated).then(|| tree.iter().copied().collect());
         joint_pose_moves(d, g, &edits, arrived.as_ref())
     })
@@ -1414,34 +1104,9 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
         let mut m = 0.0;
         let mut c = Vec3::ZERO;
         let mut info = Vec::new();
-        let mut masses = g.masses.borrow_mut();
-        if masses.len() > 200_000 {
-            masses.clear();
-        }
         for p in &parts {
-            let pm = match masses.get(p) {
-                Some(pm) => *pm,
-                None => {
-                    let pm = rustudio_physics::physics::part_mass(d, *p);
-                    // Worked out every time: a character's mesh Head (it
-                    // weighs its mesh, which may still be loading) and an
-                    // accessory's Handle (weightless while a Humanoid is
-                    // beside the accessory).
-                    let keep = d.dom.get_by_ref(*p).is_some_and(|i| {
-                        i.name != "Head" && !d.class_of(i.parent()).is_some_and(|c| doc::is_a(c.as_str(), "Accoutrement"))
-                    });
-                    if keep {
-                        masses.insert(*p, pm);
-                    }
-                    pm
-                }
-            };
-            // (eff_mass with the part's own mass known)
-            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
-                0.0
-            } else {
-                pm.mass
-            };
+            let pm = rustudio_physics::physics::part_mass(d, *p);
+            let em = eff_mass(d, g, *p);
             let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
@@ -1490,11 +1155,17 @@ thread_local! {
 /// The assembly roots a script gave to a player with SetNetworkOwner (the
 /// client simulates them: physics_humanoid.rs `set_owned_movers`).
 pub fn player_owned_roots(doc_id: u64) -> Vec<Ref> {
+    if rustudio_core::doc::doc_id_server_authority(doc_id) {
+        return Vec::new();
+    }
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_some()).map(|((_, r), _)| *r).collect())
 }
 
 /// The assembly roots a script gave `player` (SetNetworkOwner(player)).
 pub fn player_owned_roots_of(doc_id: u64, player: Ref) -> Vec<Ref> {
+    if rustudio_core::doc::doc_id_server_authority(doc_id) {
+        return Vec::new();
+    }
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player == player).map(|((_, r), _)| *r).collect())
 }
 
@@ -1503,28 +1174,11 @@ pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_none()).map(|((_, r), _)| *r).collect())
 }
 
-/// Clears any explicit `SetNetworkOwner(player)` assignments and join timing
-/// for a departing player so their assemblies fall back to Auto/Server.
-pub fn clear_player_owners(doc_id: u64, player: Ref) {
-    if player.is_none() {
-        return;
-    }
-    OWNERS.with(|o| {
-        o.borrow_mut()
-            .retain(|(d, _), w| !(*d == doc_id && w.player == player));
-    });
-    JOINED.with(|j| {
-        j.borrow_mut().remove(&(doc_id, player));
-    });
-}
-
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
 const NO_ANCHORED: &str =
     "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts.";
-const NO_SA_SET_OWNER: &str =
-    "Can not call BasePart:SetNetworkOwner() when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
-const NO_SA_OWNERSHIP_API: &str =
-    "Can not call Network Ownership API when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
+const NO_SERVER_AUTHORITY: &str =
+    "Network ownership cannot be modified when Workspace.AuthorityMode is Server";
 
 /// Studio's checks before any ownership call: Err(message).
 fn ownership_check(d: &Document, r: Ref) -> Result<Ref, &'static str> {
@@ -1735,10 +1389,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
                 };
                 let w = world(lua)?;
-                if w.authority.server {
-                    return Err(rt_err(NO_SA_SET_OWNER));
-                }
                 let d = w.d();
+                if rustudio_core::doc::workspace_server_authority(d) {
+                    return Err(rt_err(NO_SERVER_AUTHORITY));
+                }
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player, auto: false }));
@@ -1748,10 +1402,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "SetNetworkOwnershipAuto" if part => {
             (|| {
                 let w = world(lua)?;
-                if w.authority.server {
-                    return Err(rt_err(NO_SA_OWNERSHIP_API));
-                }
                 let d = w.d();
+                if rustudio_core::doc::workspace_server_authority(d) {
+                    return Err(rt_err(NO_SERVER_AUTHORITY));
+                }
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
                 none()
@@ -1759,48 +1413,49 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root, server_authority) = {
+                let (owner, doc_id, root, server_auth) = {
                     let w = world(lua)?;
                     let d = w.d();
                     let root = ownership_check(d, this).map_err(rt_err)?;
-                    let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
-                    // Server Authority: the server owns everything (Studio 0.749,
-                    // measured: nil and auto for the character and a car).
-                    let set = if w.authority.server { None } else { set };
-                    let owner = match set {
-                        _ if w.authority.server => Ref::none(),
-                        Some(o) if !o.auto => o.player,
-                        _ if in_dead_character(d, this) => Ref::none(),
-                        _ => character_owner(d, this)
-                            .or_else(|| auto_owner(&w, d, root))
-                            .unwrap_or_else(Ref::none),
+                    let server_auth = rustudio_core::doc::workspace_server_authority(d);
+                    let owner = if server_auth {
+                        Ref::none()
+                    } else {
+                        let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
+                        match set {
+                            Some(o) if !o.auto => o.player,
+                            _ if in_dead_character(d, this) => Ref::none(),
+                            _ => character_owner(d, this)
+                                .or_else(|| auto_owner(&w, d, root))
+                                .unwrap_or_else(Ref::none),
+                        }
                     };
-                    (owner, d.id, root, w.authority.server)
+                    (owner, d.id, root, server_auth)
                 };
                 if name == "GetNetworkOwner" {
                     inst_value(lua, owner).and_then(one)
+                } else if server_auth {
+                    one(Value::Boolean(false))
                 } else {
-                    let auto = server_authority
-                        || OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
+                    let auto = OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
                     one(Value::Boolean(auto))
                 }
             })()
         }
         "CanSetNetworkOwnership" if part => {
             let w = world(lua).ok()?;
-            if w.authority.server {
-                return Some(
-                    lua.create_string(NO_SA_OWNERSHIP_API)
+            let d = w.d();
+            if rustudio_core::doc::workspace_server_authority(d) {
+                lua.create_string(NO_SERVER_AUTHORITY)
+                    .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)]))
+            } else {
+                match ownership_check(d, this) {
+                    Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
+                    Err(m) => lua
+                        .create_string(m)
                         .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
-                );
+                }
             }
-            let r = match ownership_check(w.d(), this) {
-                Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-                Err(m) => lua
-                    .create_string(m)
-                    .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
-            };
-            r
         }
         // A connection that Studio never calls back in a Run session
         // (collision summaries come from replicated client contacts).
@@ -1870,7 +1525,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             world(lua).and_then(|w| one(Value::Boolean(crate::replicate_streaming::enabled(w.d()))))
         }
         "ArePartsTouchingOthers" if doc::is_a(class, "WorldRoot") => touching_others(lua, args),
-        "StepPhysics" if doc::is_a(class, "WorldRoot") => step_physics(lua, this, args),
         "IsRegion3Empty" | "IsRegion3EmptyWithIgnoreList" if doc::is_a(class, "WorldRoot") => (|| {
             let reg = match arg(args, 1) {
                 Value::Nil => return Err(missing(1)),
@@ -1956,8 +1610,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let p = rustudio_physics::physics::phys_props(world(lua)?.d(), r);
                 Value::UserData(lua.create_userdata(LPhysicalProperties(p))?)
             }
-            "Elasticity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).elasticity as f64),
-            "Friction" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).friction as f64),
             "SpecificGravity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).density as f64),
             // The server simulates everything in Studio: no replicated age.
             "ReceiveAge" => Value::Number(0.0),
@@ -1979,33 +1631,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                     None => enum_item(lua, "ReplicationMode", "Automatic")?,
                 }
             }
-            "SignalBehavior" => return child_or_not_member(lua, r, class, key),
+            "SignalBehavior" => return Err(not_member(lua, r, class, key)?),
             _ => return Ok(None),
         }));
     }
-    // NotScriptable in Studio: a child of that name answers (e.g. Moon
-    // Animator's `RotationalAxises.Origin`), else reading fails as not a member.
+    // NotScriptable in Studio: reading them fails the same way.
     if doc::is_a(class, "PVInstance") && matches!(key, "Origin" | "Pivot Offset") {
-        return child_or_not_member(lua, r, class, key);
+        return Err(not_member(lua, r, class, key)?);
     }
     Ok(None)
-}
-
-fn child_or_not_member(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
-    let child = {
-        let w = world(lua)?;
-        let d = w.d();
-        d.dom.get_by_ref(r).and_then(|i| {
-            i.children()
-                .iter()
-                .copied()
-                .find(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.name == key))
-        })
-    };
-    match child {
-        Some(c) => Ok(Some(inst_value(lua, c)?)),
-        None => Err(not_member(lua, r, class, key)?),
-    }
 }
 
 fn not_member(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<mlua::Error> {
@@ -2205,86 +1839,6 @@ fn touching_others(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     one(Value::Boolean(hit))
 }
 
-/// WorldRoot:StepPhysics(dt, parts = {}): manually advances the physics
-/// simulation on this WorldRoot (Workspace or WorldModel) by `dt` seconds.
-/// When `parts` is non-empty, only assemblies containing a listed BasePart are
-/// simulated and every other part in the WorldRoot is treated as anchored.
-fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let dt = match arg(args, 1) {
-        Value::Nil => return Err(missing(1)),
-        _ => match num_arg(args, 1) {
-            Some(n) => n as f32,
-            None => return Err(rt_err("Unable to cast value to float")),
-        },
-    };
-    if !dt.is_finite() || dt < 0.0 {
-        return Err(rt_err("dt must be a positive number"));
-    }
-    let filter: Option<rustc_hash::FxHashSet<Ref>> = match arg(args, 2) {
-        Value::Nil => None,
-        Value::Table(t) => {
-            let w = world(lua)?;
-            let d = w.d();
-            let mut any = false;
-            let mut set: rustc_hash::FxHashSet<Ref> = Default::default();
-            for v in t.sequence_values::<Value>() {
-                let v = v?;
-                let Some(r) = opt_inst(&v) else {
-                    return Err(rt_err("Unable to cast value to Objects"));
-                };
-                any = true;
-                if is_part(d, r) {
-                    set.insert(r);
-                }
-            }
-            any.then_some(set)
-        }
-        _ => return Err(rt_err("Unable to cast value to Objects")),
-    };
-    if dt == 0.0 {
-        return none();
-    }
-    let mut w = world(lua)?;
-    if w.d().dom.get_by_ref(root).is_none() {
-        return none();
-    }
-    let groups = w.groups.clone();
-    let mut phys = match w.step_physics.remove(&root) {
-        Some(mut p) => {
-            p.set_step_filter(w.d(), filter.clone());
-            p
-        }
-        None => Box::new(rustudio_physics::physics::Physics::new_step_physics(
-            w.dm(),
-            root,
-            groups,
-            filter.clone(),
-        )),
-    };
-    let res = (|| {
-        phys.sync(w.dm());
-        let reqs = std::mem::take(&mut w.velocity_requests);
-        let (mine, other): (Vec<_>, Vec<_>) = {
-            let d = w.d();
-            reqs.into_iter().partition(|(r, _)| d.is_ancestor(root, *r))
-        };
-        w.velocity_requests = other;
-        for (r, v) in mine {
-            phys.set_velocity(r, v);
-        }
-        if let Some(ref parts) = filter {
-            phys.wake_parts(parts.iter().copied());
-        }
-        let _ = phys.step_manual(w.dm(), dt);
-        for (r, v) in phys.velocities() {
-            w.velocities.insert(r, v);
-        }
-        none()
-    })();
-    w.step_physics.insert(root, phys);
-    res
-}
-
 // --------------------------------------------------------------- Workspace
 
 const JOINABLE: &[u32] = &[1, 2, 3, 4, 5, 6]; // Glue, Weld, Studs, Inlet, Universal, Hinge…
@@ -2343,308 +1897,10 @@ fn parts_of(d: &Document, objs: &[Ref]) -> Vec<Ref> {
     set
 }
 
-/// Local `(u, v, n)` right-handed face basis for face index
-/// `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z` (matches Studio Section 2 `C0`/`C1` frames).
-fn face_local_basis(face: usize) -> (Vec3, Vec3, Vec3) {
-    match face {
-        0 => (Vec3::NEG_Z, Vec3::Y, Vec3::X),      // +X Right
-        1 => (Vec3::NEG_X, Vec3::Z, Vec3::Y),      // +Y Top
-        2 => (Vec3::X, Vec3::Y, Vec3::Z),          // +Z Back
-        3 => (Vec3::Z, Vec3::Y, Vec3::NEG_X),      // -X Left
-        4 => (Vec3::X, Vec3::Z, Vec3::NEG_Y),      // -Y Bottom
-        _ => (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z),  // -Z Front
-    }
-}
-
-/// Half-extents `(hu, hv, hn)` of box `size` along `(u, v, n)` of `face`.
-fn face_half_extents(size: Vec3, face: usize) -> (f32, f32, f32) {
-    let h = size * 0.5;
-    match face {
-        0 | 3 => (h.z, h.y, h.x),
-        1 | 4 => (h.x, h.z, h.y),
-        _ => (h.x, h.y, h.z),
-    }
-}
-
-/// Computes Studio's exact contact joint `(C0, C1, half_u, half_v)` for `Part0`
-/// (face `f0`) touching `Part1` (face `f1`).
-fn contact_joint_frames(
-    p0: &(Xform, Vec3),
-    f0: usize,
-    p1: &(Xform, Vec3),
-    f1: usize,
-) -> (Xform, Xform, f32, f32) {
-    let (u0_l, v0_l, n0_l) = face_local_basis(f0);
-    let (hu0, hv0, hn0) = face_half_extents(p0.1, f0);
-    let (u1_l, v1_l, n1_l) = face_local_basis(f1);
-    let (hu1, hv1, hn1) = face_half_extents(p1.1, f1);
-
-    let rot_w = p0.0.rot * Mat3::from_cols(u0_l, v0_l, n0_l);
-    let u_w = rot_w.x_axis;
-    let v_w = rot_w.y_axis;
-    let face0_center = p0.0.pos + (p0.0.rot * n0_l) * hn0;
-    let face1_center = p1.0.pos + (p1.0.rot * n1_l) * hn1;
-
-    let project_bounds = |center: Vec3, tu: Vec3, tv: Vec3, hu: f32, hv: f32| -> (f32, f32, f32, f32) {
-        let mut u_min = f32::INFINITY;
-        let mut u_max = f32::NEG_INFINITY;
-        let mut v_min = f32::INFINITY;
-        let mut v_max = f32::NEG_INFINITY;
-        for su in [-1.0f32, 1.0] {
-            for sv in [-1.0f32, 1.0] {
-                let pt = center + tu * (su * hu) + tv * (sv * hv) - face0_center;
-                let u = pt.dot(u_w);
-                let v = pt.dot(v_w);
-                u_min = u_min.min(u);
-                u_max = u_max.max(u);
-                v_min = v_min.min(v);
-                v_max = v_max.max(v);
-            }
-        }
-        (u_min, u_max, v_min, v_max)
-    };
-
-    let (u0_min, u0_max, v0_min, v0_max) =
-        project_bounds(face0_center, p0.0.rot * u0_l, p0.0.rot * v0_l, hu0, hv0);
-    let (u1_min, u1_max, v1_min, v1_max) =
-        project_bounds(face1_center, p1.0.rot * u1_l, p1.0.rot * v1_l, hu1, hv1);
-
-    let u_lo = u0_min.max(u1_min);
-    let u_hi = u0_max.min(u1_max);
-    let v_lo = v0_min.max(v1_min);
-    let v_hi = v0_max.min(v1_max);
-    let (center_u, half_u) = if u_hi >= u_lo {
-        ((u_lo + u_hi) * 0.5, (u_hi - u_lo) * 0.5)
-    } else {
-        (0.0, 0.0)
-    };
-    let (center_v, half_v) = if v_hi >= v_lo {
-        ((v_lo + v_hi) * 0.5, (v_hi - v_lo) * 0.5)
-    } else {
-        (0.0, 0.0)
-    };
-
-    let joint_w = Xform {
-        pos: face0_center + u_w * center_u + v_w * center_v,
-        rot: rot_w,
-    };
-    let c0 = mul(&p0.0.inverse(), &joint_w).orthonormalized();
-    let c1 = mul(&p1.0.inverse(), &joint_w).orthonormalized();
-    (c0, c1, half_u, half_v)
-}
-
-/// Studio's exact 10×10 `SurfaceType` matrix for `MakeJoints` (82 created, 18 empty).
-/// Given target part `B` (`sb`) touching neighbor `A` (`sa`), returns
-/// `(joint_class, p0_is_a)`.
-fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
-    let rotating = |s: u32| match s {
-        6 => Some("Rotate"),
-        7 => Some("RotateV"),
-        8 => Some("RotateP"),
-        _ => None,
-    };
-    if let Some(cls) = rotating(sb) {
-        return Some((cls, false));
-    }
-    if let Some(cls) = rotating(sa) {
-        return Some((cls, true));
-    }
-    if sb == 2 || sa == 2 {
-        return Some(("Weld", false));
-    }
-    if sb == 1 || sa == 1 {
-        return Some(("Glue", false));
-    }
-    if matches!((sb, sa), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)) {
-        return Some(("Snap", false));
-    }
-    None
-}
-
-/// Auto-creates explicit legacy surface joints (`Rotate` for `Hinge=6`, `RotateV`
-/// for `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue`
-/// for `Glue=1`) between touching unjoined `BasePart`s under `Workspace` when a
-/// play session starts (matching Studio's legacy surface joint instantiation).
-/// Intentionally skips default `Studs`/`Inlet`/`Universal` -> `Snap` welding so
-/// stacked loose parts don't unexpectedly fuse to the Baseplate.
-pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
-    let Some(ws) = d.workspace() else { return };
-    let is_explicit = |s: u32| matches!(s, 1 | 2 | 6 | 7 | 8);
-    let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
-    let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
-    for inst in d.dom.descendants_of(ws) {
-        let r = inst.referent();
-        if doc::is_a(&inst.class, "BasePart") && inst.class != "Terrain" {
-            let Some(obb) = part_obb(d, r) else { continue };
-            let mut surfs = [0u32; 6];
-            let mut has_explicit = false;
-            for f in 0..6 {
-                let s = rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
-                surfs[f] = s;
-                if is_explicit(s) {
-                    has_explicit = true;
-                }
-            }
-            // Fast conservative world AABB for pair culling.
-            let h = obb.1 * 0.5;
-            let r_abs = obb.0.rot.abs();
-            let ext = r_abs * h + Vec3::splat(0.1);
-            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_explicit));
-        } else if doc::is_a(&inst.class, "JointInstance") || inst.class == "WeldConstraint" {
-            let p0 = match d.prop(r, "Part0") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
-            let p1 = match d.prop(r, "Part1") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
-            if let (Some(a), Some(b)) = (p0, p1) {
-                existing.insert((a, b));
-                existing.insert((b, a));
-            }
-        } else if doc::is_a(&inst.class, "Constraint") {
-            let att_part = |name: &str| {
-                let Variant::Ref(a) = d.prop(r, name)? else { return None };
-                let p = d.dom.get_by_ref(a)?.parent();
-                doc::is_a(&d.dom.get_by_ref(p)?.class, "BasePart").then_some(p)
-            };
-            if let (Some(a), Some(b)) = (att_part("Attachment0"), att_part("Attachment1")) {
-                existing.insert((a, b));
-                existing.insert((b, a));
-            }
-        }
-    }
-    let explicit_indices: Vec<usize> = all_parts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, p)| p.5.then_some(idx))
-        .collect();
-    if explicit_indices.is_empty() {
-        return;
-    }
-    let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
-    let n = all_parts.len();
-    for &i in &explicit_indices {
-        let (b, ob, b_min, b_max, sb_arr, _) = &all_parts[i];
-        for j in 0..n {
-            if j == i {
-                continue;
-            }
-            let (a, oa, a_min, a_max, sa_arr, a_exp) = &all_parts[j];
-            if *a_exp && j < i {
-                continue;
-            }
-            if b_max.x < a_min.x || a_max.x < b_min.x
-                || b_max.y < a_min.y || a_max.y < b_min.y
-                || b_max.z < a_min.z || a_max.z < b_min.z
-            {
-                continue;
-            }
-            if existing.contains(&(*b, *a)) {
-                continue;
-            }
-            let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
-            let sb = sb_arr[fb];
-            let sa = sa_arr[fa];
-            if !is_explicit(sb) && !is_explicit(sa) {
-                continue;
-            }
-            let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-            if cls == "Snap" {
-                continue;
-            }
-            existing.insert((*b, *a));
-            existing.insert((*a, *b));
-            let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-                let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
-                (*a, *b, c0, c1, hu, hv)
-            } else {
-                let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
-                (*b, *a, c0, c1, hu, hv)
-            };
-            specs.push((cls, p0, p1, c0, c1, hu, hv));
-        }
-    }
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
-            .with_name(cls)
-            .with_property("Part0", Variant::Ref(p0))
-            .with_property("Part1", Variant::Ref(p1))
-            .with_property("C0", Variant::CFrame(c0.to_cframe()))
-            .with_property("C1", Variant::CFrame(c1.to_cframe()));
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            ib = ib
-                .with_property("F0", v3(-hu, -hv))
-                .with_property("F1", v3(-hu, hv))
-                .with_property("F2", v3(hu, hv))
-                .with_property("F3", v3(hu, -hv));
-        }
-        d.dom.insert(p0, ib);
-    }
-}
-
-/// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for
-/// touching coplanar faces using Studio's exact 10×10 `SurfaceType` matrix.
-pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
-    let specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = {
-        let w = world(lua)?;
-        let d = w.d();
-        let Some(ws) = d.workspace() else { return Ok(()) };
-        let targets: Vec<Ref> = parts_of(d, &[target])
-            .into_iter()
-            .filter(|r| d.is_ancestor(ws, *r) && d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let all_parts: Vec<Ref> = parts_of(d, &[ws])
-            .into_iter()
-            .filter(|r| d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        let mut seen: HashSet<(Ref, Ref)> = HashSet::new();
-        let mut out = Vec::new();
-        for &b in &targets {
-            let Some(ob) = part_obb(d, b) else { continue };
-            for &a in &all_parts {
-                if a == b || seen.contains(&(b, a)) || seen.contains(&(a, b)) {
-                    continue;
-                }
-                let Some(oa) = part_obb(d, a) else { continue };
-                let Some((fb, fa)) = touching_faces(&ob, &oa) else { continue };
-                let sb = rustudio_render::scene::enum_u32(d.prop(b, surface_prop(fb))).unwrap_or(0);
-                let sa = rustudio_render::scene::enum_u32(d.prop(a, surface_prop(fa))).unwrap_or(0);
-                let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-                seen.insert((b, a));
-                let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&oa, fa, &ob, fb);
-                    (a, b, c0, c1, hu, hv)
-                } else {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&ob, fb, &oa, fa);
-                    (b, a, c0, c1, hu, hv)
-                };
-                out.push((cls, p0, p1, c0, c1, hu, hv));
-            }
-        }
-        out
-    };
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let j = crate::runtime::ext::create_any(lua, cls)?;
-        store_prop(lua, j, "Part0", Variant::Ref(p0))?;
-        store_prop(lua, j, "Part1", Variant::Ref(p1))?;
-        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
-        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            store_prop(lua, j, "F0", v3(-hu, -hv))?;
-            store_prop(lua, j, "F1", v3(-hu, hv))?;
-            store_prop(lua, j, "F2", v3(hu, hv))?;
-            store_prop(lua, j, "F3", v3(hu, -hv))?;
-        }
-        set_parent(lua, j, p0)?;
-    }
-    Ok(())
-}
-
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
 fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Result<()> {
-    let pairs: Vec<(Ref, Ref, Xform, Xform)> = {
+    let pairs: Vec<(Ref, Ref)> = {
         let w = world(lua)?;
         let d = w.d();
         let mut v = Vec::new();
@@ -2658,19 +1914,25 @@ fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Res
                 if let Some((fa, fb)) = touching_faces(&oa, &ob) {
                     let st = |r: Ref, f: usize| rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
                     if mode == 0 || JOINABLE.contains(&st(*a, fa)) || JOINABLE.contains(&st(*b, fb)) {
-                        let (c0, c1, _, _) = contact_joint_frames(&oa, fa, &ob, fb);
-                        v.push((*a, *b, c0, c1));
+                        v.push((*a, *b));
                     }
                 }
             }
         }
         v
     };
-    for (a, b, c0, c1) in pairs {
+    for (a, b) in pairs {
         let j = crate::runtime::ext::create_any(lua, "Weld")?;
+        let c1 = {
+            let w = world(lua)?;
+            let d = w.d();
+            let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+            let xa = xf(d, a, "CFrame").unwrap_or(id);
+            let xb = xf(d, b, "CFrame").unwrap_or(id);
+            mul(&xb.inverse(), &xa)
+        };
         store_prop(lua, j, "Part0", Variant::Ref(a))?;
         store_prop(lua, j, "Part1", Variant::Ref(b))?;
-        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
         store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
         set_parent(lua, j, a)?;
     }
@@ -2695,8 +1957,6 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 
 /// Workspace:JoinToOutsiders(objects, jointType): welds the given parts to
 /// parts outside them whose surfaces they sit on.
-/// Verified Studio Section 2 oracle: `None (2)` is a no-op; both `All (0)`
-/// and `Surface (1)` create `Weld` for all touching pairs.
 fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let objs: Vec<Ref> = match arg(args, 1) {
         Value::Table(t) => t.sequence_values::<Value>().flatten().filter_map(|v| opt_inst(&v)).collect(),
@@ -2720,7 +1980,7 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             .collect();
         (set, others)
     };
-    weld_touching(lua, &set, &others, 0)?;
+    weld_touching(lua, &set, &others, mode)?;
     none()
 }
 
@@ -2750,10 +2010,7 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                     if !rigid_joint(&c) {
                         continue;
                     }
-                    let (a, b) = match rustudio_core::body::joint_parts(d, j) {
-                        Some((a, b)) => (Some(a), Some(b)),
-                        None => (refp(d, j, "Part0"), refp(d, j, "Part1")),
-                    };
+                    let (a, b) = (refp(d, j, "Part0"), refp(d, j, "Part1"));
                     let inside = |x: Option<Ref>| x.is_some_and(|x| set.contains(&x));
                     if inside(a) != inside(b) && !v.contains(&j) {
                         v.push(j);
@@ -2794,10 +2051,7 @@ mod tests {
         assert_eq!(graph.assembly(b), vec![a, b, c]);
         assert_eq!(graph.root(&d, b), a);
         let edits = HashMap::from([(ab, JointPoseEdit::Activate)]);
-        // Welded to two boundaries: a streamed piece joining the map, whose
-        // sender pose is used as is (no seed, no assembly walk).
-        let seeds = arrival_seeds(&d, &graph, &edits, &HashSet::from([b]), b);
-        assert!(seeds.is_some_and(|s| s.is_empty()));
+        assert!(arrival_seeds(&d, &graph, &edits, &HashSet::from([b]), b).is_none());
         d.dom.transfer_within(ab, a);
         graph.update(&d, &[doc::Mark::Tree(ab)]);
         assert_eq!(graph.assembly(b), vec![c, b, a]);
@@ -2878,331 +2132,89 @@ mod tests {
         }
     }
 
-    /// AssemblyMass keeps each part's own mass between reads; every change
-    /// that weighs (size, shape, material, custom density, Massless, welds,
-    /// parts leaving, a character's accessory Handle and its Humanoid) is
-    /// seen by the next read, which matches the masses worked out afresh.
     #[test]
-    fn cached_assembly_mass_follows_every_change() {
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
-        rt.bind_globals().unwrap();
-        rt.lua.load(r#"
-            local m = Instance.new('Model') m.Parent = workspace
-            local function part(parent)
-                local p = Instance.new('Part') p.Size = Vector3.new(2, 2, 2) p.Parent = parent
-                return p
-            end
-            local function weld(a, b)
-                local w = Instance.new('WeldConstraint') w.Part0 = a w.Part1 = b w.Parent = a
-                return w
-            end
-            local a, b, c = part(m), part(m), part(m)
-            weld(a, b)
-            local bc = weld(b, c)
-            local hum
-            local acc = Instance.new('Accessory')
-            local handle = part(acc)
-            weld(handle, a)
-            _G.root = a
-            _G.edits = {
-                function() a.Size = Vector3.new(4, 2, 2) end,
-                function() b.Material = Enum.Material.Metal end,
-                function() c.Shape = Enum.PartType.Ball end,
-                function() c.CustomPhysicalProperties = PhysicalProperties.new(3, 0.3, 0.5) end,
-                function() b.Massless = true end,
-                function() b.Massless = false end,
-                function() bc.Enabled = false end,
-                function() bc.Enabled = true end,
-                function() part(m).Parent = nil end,
-                function() acc.Parent = m end,
-                function() hum = Instance.new('Humanoid') hum.Parent = m end,
-                function() hum:Destroy() end,
-                function() handle.Size = Vector3.new(1, 1, 1) end,
-                function() c.Parent = game.ReplicatedStorage end,
-                function() a.CFrame = CFrame.new(5, 0, 0) end,
-            }
-        "#).exec().unwrap();
-        let edits: mlua::Table = rt.lua.globals().get("edits").unwrap();
-        let root: mlua::Value = rt.lua.globals().get("root").unwrap();
-        let root = crate::runtime::opt_inst(&root).unwrap();
-        let fresh = |d: &Document| {
-            with_graph(d, |g| g.assembly(root).iter().map(|p| eff_mass(d, g, *p)).sum::<f32>())
-        };
-        for (i, edit) in edits.sequence_values::<mlua::Function>().enumerate() {
-            {
-                let w = rt.world_mut().unwrap();
-                let d = w.d();
-                assert!((assembly_mass(d, root).0 - fresh(d)).abs() < 1e-4, "before edit {i}");
-            }
-            edit.unwrap().call::<()>(()).unwrap();
-            let w = rt.world_mut().unwrap();
-            let d = w.d();
-            let (cached, want) = (assembly_mass(d, root).0, fresh(d));
-            assert!((cached - want).abs() < 1e-4, "edit {i}: cached {cached}, afresh {want}");
-        }
-    }
-
-    #[test]
-    fn step_physics_simulates_subset_and_enforces_plugin_security() {
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Edit));
-        rt.bind_globals().unwrap();
-        let run_as = |ident: u8, src: &str| -> mlua::Result<()> {
-            let f = rt.lua.load(src).into_function()?;
-            let th = rt.lua.create_thread(f)?;
-            crate::runtime::security::set(&th, ident);
-            th.resume(())
-        };
-
-        // Game scripts (identity 2) lack Plugin capability.
-        let err = run_as(
-            crate::runtime::security::GAME,
-            "workspace:StepPhysics(1/60)",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("lacking capability Plugin"),
-            "expected Plugin capability error, got: {err}"
+    fn server_authority_enforces_server_network_ownership() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let players = doc.find_child(root, "Players").unwrap();
+        let player = doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Alice"));
+        let character = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Alice"));
+        let hrp = doc.dom.insert(
+            character,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        doc.dom.get_by_ref_mut(player).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Character"),
+            Variant::Ref(character),
+        );
+        let loose = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("LoosePart")
+                .with_property("Anchored", Variant::Bool(false)),
         );
 
-        // Plugin (identity 5) can step a targeted subset while keeping other
-        // unanchored parts frozen as obstacles, and welded neighbors move together.
-        run_as(
-            crate::runtime::security::PLUGIN_IDENT,
-            r#"
-            local floor = Instance.new("Part")
-            floor.Anchored = true
-            floor.Size = Vector3.new(40, 2, 40)
-            floor.Position = Vector3.new(0, 0, 0)
-            floor.Parent = workspace
-
-            local a = Instance.new("Part")
-            a.Anchored = false
-            a.Size = Vector3.new(2, 2, 2)
-            a.Position = Vector3.new(0, 20, 0)
-            a.AssemblyLinearVelocity = Vector3.new(10, 0, 0)
-            a.Parent = workspace
-
-            local welded = Instance.new("Part")
-            welded.Anchored = false
-            welded.Size = Vector3.new(2, 2, 2)
-            welded.Position = Vector3.new(0, 22, 0)
-            welded.Parent = workspace
-            local w = Instance.new("WeldConstraint")
-            w.Part0 = a
-            w.Part1 = welded
-            w.Parent = a
-
-            local b = Instance.new("Part")
-            b.Anchored = false
-            b.Size = Vector3.new(2, 2, 2)
-            b.Position = Vector3.new(10, 20, 0)
-            b.Parent = workspace
-
-            -- Step only `a`: `a` and its welded partner move; `b` stays frozen.
-            for _ = 1, 15 do
-                workspace:StepPhysics(1/60, {a})
-            end
-            assert(a.Position.Y < 16, "a should fall: " .. tostring(a.Position.Y))
-            assert(a.Position.X > 1.5, "a should keep horizontal velocity: " .. tostring(a.Position.X))
-            assert(a.AssemblyLinearVelocity.Y < -10, "a velocity should update: " .. tostring(a.AssemblyLinearVelocity.Y))
-            assert(welded.Position.Y < 18, "welded part should move with a: " .. tostring(welded.Position.Y))
-            assert(math.abs(b.Position.Y - 20) < 1e-4, "unlisted part b must stay anchored: " .. tostring(b.Position.Y))
-
-            -- Empty table `{}` steps all unanchored parts (default), including `b`.
-            workspace:StepPhysics(0.25, {})
-            assert(b.Position.Y < 16, "b should fall when parts={} (full 0.25s step): " .. tostring(b.Position.Y))
-
-            -- WorldModel:StepPhysics steps only parts inside that WorldModel.
-            local wm = Instance.new("WorldModel")
-            wm.Parent = game:GetService("ReplicatedStorage")
-            local p = Instance.new("Part")
-            p.Anchored = false
-            p.Size = Vector3.new(2, 2, 2)
-            p.Position = Vector3.new(0, 30, 0)
-            p.Parent = wm
-            local by_before = b.Position.Y
-            wm:StepPhysics(0.25)
-            assert(p.Position.Y < 26, "WorldModel part should fall: " .. tostring(p.Position.Y))
-            assert(math.abs(b.Position.Y - by_before) < 1e-4, "WorldModel step must not move Workspace parts")
-
-            -- Argument validation.
-            assert(not pcall(function() workspace:StepPhysics(-0.1) end))
-            assert(not pcall(function() workspace:StepPhysics(0/0) end))
-            assert(not pcall(function() workspace:StepPhysics(1/60, {123}) end))
-            workspace:StepPhysics(0, {a})
-            "#,
-        )
-        .unwrap();
-    }
-
-    /// A welded map coming apart piece by piece keeps each split assembly's
-    /// order instead of re-sorting it: after every removal the graph still
-    /// equals a full build, root and member order included.
-    #[test]
-    fn a_welded_map_coming_apart_matches_full_build() {
         let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        let doc_id = doc.id;
+        rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().unwrap();
+
+        // Default mode: character part belongs to Alice, loose part can be assigned to Alice.
         rt.lua.load(r#"
-            local s = 777
-            local function rnd(n) s = (s * 1103515245 + 12345) % 2147483648 return s % n + 1 end
-            local map = Instance.new('Model') map.Name = 'Map'
-            local floors = {}
-            for f = 1, 3 do local m = Instance.new('Model') m.Name = 'Floor' .. f m.Parent = map table.insert(floors, m) end
-            local base = Instance.new('Part') base.Anchored = true base.Parent = map
-            local parts, welds = {}, {}
-            local function weld(a, b)
-                local w = Instance.new(if rnd(3) == 1 then 'Weld' else 'WeldConstraint')
-                w.Part0, w.Part1 = a, b
-                w.Parent = if rnd(2) == 1 then a else floors[rnd(#floors)]
-                table.insert(welds, w)
-            end
-            for i = 1, 160 do
-                local p = Instance.new('Part')
-                p.Size = Vector3.new(rnd(4), 1, 1)
-                p.Parent = floors[rnd(#floors)]
-                if i > 1 then weld(parts[i - 1], p) end
-                if i > 8 and rnd(3) == 1 then weld(parts[rnd(i - 1)], p) end
-                if rnd(10) == 1 then weld(base, p) end
-                table.insert(parts, p)
-            end
-            map.Parent = workspace
-            _G.step = function()
-                local k = rnd(10)
-                _G.last = k
-                if k <= 5 and #welds > 0 then
-                    table.remove(welds, rnd(#welds)):Destroy()
-                elseif k == 6 and #welds > 0 then
-                    local w = welds[rnd(#welds)] w.Enabled = not w.Enabled
-                elseif k == 7 and #parts > 0 then
-                    table.remove(parts, rnd(#parts)):Destroy()
-                elseif k == 8 and #welds > 0 then
-                    welds[rnd(#welds)].Parent = floors[rnd(#floors)]
-                elseif k == 9 and #parts > 1 then
-                    weld(parts[rnd(#parts)], parts[rnd(#parts)])
-                else
-                    local p = parts[rnd(#parts)] if p then p.Anchored = not p.Anchored end
-                end
-            end
+            local alice = game.Players.Alice
+            local hrp = workspace.Alice.HumanoidRootPart
+            local loose = workspace.LoosePart
+            assert(hrp:GetNetworkOwner() == alice)
+            local can, msg = loose:CanSetNetworkOwnership()
+            assert(can == true and msg == nil)
+            loose:SetNetworkOwner(alice)
+            assert(loose:GetNetworkOwner() == alice)
         "#).exec().unwrap();
-        let step: mlua::Function = rt.lua.globals().get("step").unwrap();
-        for i in 0..400 {
-            let _ = step.call::<()>(());
-            let w = rt.world_mut().unwrap();
-            let d = w.d();
-            let diff = with_graph(d, |g| g.diff(&build(d)));
-            let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
-            assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
+        assert_eq!(player_owned_roots(doc_id), vec![loose]);
+        assert_eq!(player_owned_roots_of(doc_id, player), vec![loose]);
+
+        // Enable Server Authority via Document (as Studio Properties does):
+        {
+            let mut w = rt.world_mut().unwrap();
+            let ws = w.d().workspace().unwrap();
+            w.dm().set_props(
+                "Enable Server Authority",
+                vec![(ws, ustr("AuthorityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))],
+                None,
+            );
+            assert!(rustudio_core::doc::workspace_server_authority(w.d()));
         }
-    }
 
-    #[test]
-    fn weld_c0_edit_uses_exact_c0_c1_offset() {
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
-        rt.bind_globals().unwrap();
+        // Under Server Authority: GetNetworkOwner() == nil, CanSetNetworkOwnership() == (false, ...),
+        // SetNetworkOwner / SetNetworkOwnershipAuto error, and player_owned_roots* return empty.
         rt.lua.load(r#"
-            local a = Instance.new("Part")
-            a.Anchored = true
-            a.CFrame = CFrame.new(0, 10, 0)
-            a.Parent = workspace
-
-            local b = Instance.new("Part")
-            b.CFrame = CFrame.new(0, 8, 0)
-            b.Parent = workspace
-
-            local w = Instance.new("Weld")
-            w.Part0 = a
-            w.Part1 = b
-            w.C0 = CFrame.new(0, -1, 0)
-            w.Parent = a
-
-            -- Simulate stale/desynced Part1 CFrame before a C0 update.
-            b.CFrame = CFrame.new(0, 7, 0) * CFrame.Angles(0, math.rad(30), 0)
-            -- Updating Weld.C0 must snap Part1 cleanly to Part0 * C0 * C1^-1 with zero residual drift.
-            w.C0 = CFrame.new(0, -0.5, 0) * CFrame.Angles(0, math.rad(15), 0)
-            local rel = a.CFrame:ToObjectSpace(b.CFrame)
-            local _, yaw, _ = rel:ToEulerAnglesYXZ()
-            assert((rel.Position - Vector3.new(0, -0.5, 0)).Magnitude < 1e-4, "pos=" .. tostring(rel.Position))
-            assert(math.abs(math.deg(yaw) - 15) < 1e-3, "yaw=" .. tostring(math.deg(yaw)))
+            local alice = game.Players.Alice
+            local hrp = workspace.Alice.HumanoidRootPart
+            local loose = workspace.LoosePart
+            assert(hrp:GetNetworkOwner() == nil, "character part must be server-owned under Server Authority")
+            assert(loose:GetNetworkOwner() == nil, "loose part must be server-owned under Server Authority")
+            assert(loose:GetNetworkOwnershipAuto() == false)
+            local can, msg = loose:CanSetNetworkOwnership()
+            assert(can == false and msg == "Network ownership cannot be modified when Workspace.AuthorityMode is Server",
+                "unexpected CanSetNetworkOwnership: " .. tostring(can) .. " / " .. tostring(msg))
+            local ok1, err1 = pcall(function() loose:SetNetworkOwner(alice) end)
+            assert(not ok1 and string.find(tostring(err1), "Workspace.AuthorityMode is Server", 1, true))
+            local ok2, err2 = pcall(function() loose:SetNetworkOwnershipAuto() end)
+            assert(not ok2 and string.find(tostring(err2), "Workspace.AuthorityMode is Server", 1, true))
         "#).exec().unwrap();
+        assert!(player_owned_roots(doc_id).is_empty());
+        assert!(player_owned_roots_of(doc_id, player).is_empty());
+        let _ = hrp;
+        rt.leave();
     }
+}
 
-    #[test]
-    fn edit_mode_motor6d_c1_and_rigid_constraint_attachment_pose_parts() {
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Edit));
-        rt.bind_globals().unwrap();
-        rt.lua.load(r#"
-            -- Motor6D.C1 edit in Edit mode (Moon Animator rig posing)
-            local root = Instance.new("Part")
-            root.Anchored = true
-            root.CFrame = CFrame.new(0, 5, 0)
-            root.Parent = workspace
-
-            local arm = Instance.new("Part")
-            arm.CFrame = CFrame.new(1.5, 5, 0)
-            arm.Parent = workspace
-
-            local m = Instance.new("Motor6D")
-            m.Part0 = root
-            m.Part1 = arm
-            m.C0 = CFrame.new(1, 0.5, 0)
-            m.C1 = CFrame.new(-0.5, 0.5, 0)
-            m.Parent = root
-
-            assert((arm.Position - Vector3.new(1.5, 5, 0)).Magnitude < 1e-3, "initial=" .. tostring(arm.Position))
-            m.C1 = CFrame.new(-0.5, 0.5, 0) * CFrame.Angles(0, 0, math.rad(90))
-            assert((arm.Position - Vector3.new(1.5, 5, 0)).Magnitude > 0.2, "arm did not move: " .. tostring(arm.Position))
-
-            -- RigidConstraint + Attachment.CFrame in Edit mode under CurrentCamera (KojoGizmos)
-            local cam = Instance.new("Camera")
-            cam.Parent = workspace
-            local origin = Instance.new("Part")
-            origin.Anchored = true
-            origin.CFrame = CFrame.new(10, 2, 0)
-            origin.Parent = cam
-            local a0 = Instance.new("Attachment")
-            a0.CFrame = CFrame.new(0, 0, 2)
-            a0.Parent = origin
-
-            local knob = Instance.new("Part")
-            knob.Anchored = false
-            knob.CFrame = CFrame.new(0, 0, 0)
-            knob.Parent = cam
-            local a1 = Instance.new("Attachment")
-            a1.Parent = knob
-
-            local rc = Instance.new("RigidConstraint")
-            rc.Attachment0 = a0
-            rc.Attachment1 = a1
-            rc.Parent = knob
-
-            assert((knob.Position - Vector3.new(10, 2, 2)).Magnitude < 1e-3, "rc initial=" .. tostring(knob.Position))
-            a0.CFrame = CFrame.new(0, 0, 5)
-            assert((knob.Position - Vector3.new(10, 2, 5)).Magnitude < 1e-3, "rc after att move=" .. tostring(knob.Position))
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn pvinstance_origin_resolves_named_child() {
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
-        rt.bind_globals().unwrap();
-        rt.lua.load(r#"
-            local m = Instance.new("Model")
-            m.Name = "RotationalAxises"
-            local ok, err = pcall(function() return m.Origin end)
-            assert(not ok, "Model.Origin without child should fail")
-            assert(tostring(err):find("Origin is not a valid member of Model", 1, true), tostring(err))
-
-            local child = Instance.new("Part")
-            child.Name = "Origin"
-            child.Parent = m
-            assert(m.Origin == child, "Model.Origin should resolve child named Origin")
-        "#).exec().unwrap();
-    }
+pub(super) fn clear_doc(doc_id: u64) {
+    GRAPHS.with(|m| m.borrow_mut().retain(|(d, _)| *d != doc_id));
+    OWNERS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    IDENTITY.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    JOINED.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
 }

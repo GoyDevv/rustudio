@@ -4,11 +4,16 @@
 //! without (a composite); the finished result is uploaded later under a
 //! per-frame budget (assets.rs `MeshCache`, `TextureCache`).
 //!
-//! As in Roblox's client: meshes are parsed on async worker tasks and only
-//! their GPU buffers are built on the render thread; textures decode the same
-//! way and upload under a 4 ms per-frame budget. Clothing and SurfaceAppearance
-//! composites stay on CPU here (`assets.rs` `r15_composite`, `composite_over`),
-//! run on these workers instead of on the main frame thread.
+//! As Roblox (Studio's code): its renderer's meshes are
+//! parsed by a `TaskScheduler::submitAsyncTask` (0x102bbe0f4) task started
+//! from `MeshManager2::onMeshContentReceived` (0x10517b03a, `ReadFileMesh`
+//! on the RSL async pool), and only their buffers are made on the render
+//! thread (`uploadPendingMeshesToGpu` 0x10517c6a6); textures decode the same
+//! way and upload in `TextureManager2::processPendingImages` (0x10538b0a2)
+//! until 4 ms are spent. Roblox composites clothing on the GPU
+//! (`TextureCompositor::render` 0x10535d64c, at most 8 active jobs); here
+//! the composite stays the CPU one it was (assets.rs `r15_composite`,
+//! `composite_over`), made on these workers instead of in the frame.
 
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 
@@ -19,13 +24,9 @@ type Job = Box<dyn FnOnce() + Send>;
 static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
-    let n = if cfg!(any(target_os = "ios", target_os = "android")) {
-        1
-    } else {
-        (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2)
-            .clamp(1, crate::mech::ASSET_WORK_THREADS)
-    };
-    for i in 0..n {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2;
+    let max_workers = if cfg!(target_os = "android") { 2 } else { crate::mech::ASSET_WORK_THREADS };
+    for i in 0..n.clamp(1, max_workers) {
         let rx = rx.clone();
         let _ = std::thread::Builder::new().name(format!("asset-work-{i}")).spawn(move || loop {
             let job = rx.lock().ok().and_then(|r| r.recv().ok());
@@ -37,52 +38,8 @@ static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     Mutex::new(tx)
 });
 
-/// Runs `job` on the asset workers (on `wasm32`, paced asynchronously on the
-/// main event loop so bursts of mesh parses / composites never spawn OS
-/// threads or freeze the browser tab).
+/// Runs `job` on the asset workers.
 pub fn spawn(job: impl FnOnce() + Send + 'static) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-        thread_local! {
-            static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
-            static RUNNING: RefCell<bool> = const { RefCell::new(false) };
-        }
-        QUEUE.with(|q| q.borrow_mut().push_back(Box::new(job)));
-        let should_start = RUNNING.with(|r| {
-            let mut b = r.borrow_mut();
-            if *b {
-                false
-            } else {
-                *b = true;
-                true
-            }
-        });
-        if should_start {
-            wasm_bindgen_futures::spawn_local(async {
-                loop {
-                    let t0 = crate::time::Instant::now();
-                    let mut ran = false;
-                    while let Some(job) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
-                        ran = true;
-                        job();
-                        // Yield back to the browser once ~4 ms of CPU work ran.
-                        if t0.elapsed().as_secs_f32() * 1000.0 >= 4.0 {
-                            break;
-                        }
-                    }
-                    if !ran || QUEUE.with(|q| q.borrow().is_empty()) {
-                        RUNNING.with(|r| *r.borrow_mut() = false);
-                        return;
-                    }
-                    crate::studio_vfs::sleep_ms(0).await;
-                }
-            });
-        }
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(tx) = POOL.lock() {
         let _ = tx.send(Box::new(job));
     }
@@ -135,11 +92,6 @@ impl<T: Send + 'static> Jobs<T> {
 
     pub fn running(&self, key: &str) -> bool {
         self.running.contains_key(key)
-    }
-
-    /// A result is waiting to be taken.
-    pub fn finished(&self, key: &str) -> bool {
-        self.done.contains_key(key)
     }
 
     /// A finished result, taken.

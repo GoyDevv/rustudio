@@ -39,35 +39,9 @@ fn cap_name(v: &Value) -> mlua::Result<String> {
     }
 }
 
-const ALL_SECURITY_CAPABILITIES: &[&str] = &[
-    "RunClientScript", "RunServerScript", "AccessOutsideWrite", "AssetRequire", "LoadString",
-    "ScriptGlobals", "CreateInstances", "Basic", "Audio", "DataStore", "Network", "Physics",
-    "UI", "CSG", "Chat", "Animation", "Avatar", "Input", "Environment", "RemoteEvent",
-    "LegacySound", "Players", "CapabilityControl", "Plugin", "LocalUser", "WritePlayer",
-    "RobloxScript", "RobloxEngine", "Unassigned", "InternalTest", "PluginOrOpenCloud",
-    "Assistant", "RemoteCommand", "AssetRead", "AssetManagement", "DynamicGeneration",
-    "PlatformAvatarEditing", "AssetCreateUpdate", "Capture", "SensitiveInput", "Monetization",
-    "LoadOwnedAsset", "Social", "ServerCommunication", "Logging", "PromptExternalPurchase",
-    "Groups", "Teleport", "Consequences", "Material", "AvatarBehavior", "AvatarAppearance",
-    "LoadUnownedAsset",
-];
-
 impl UserData for LCaps {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "SecurityCapabilities");
-        for &cap in ALL_SECURITY_CAPABILITIES {
-            f.add_field_method_get(cap, move |_, this| Ok(this.0.iter().any(|c| c == cap)));
-            f.add_field_method_set(cap, move |_, this, val: bool| {
-                if val {
-                    if !this.0.iter().any(|c| c == cap) {
-                        this.0.push(cap.to_string());
-                    }
-                } else {
-                    this.0.retain(|c| c != cap);
-                }
-                Ok(())
-            });
-        }
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         // Studio: "RunClientScript | Physics" (empty: "").
@@ -76,6 +50,19 @@ impl UserData for LCaps {
             Ok(other.borrow::<LCaps>().map(|o| {
                 o.0.len() == this.0.len() && o.0.iter().all(|c| this.0.contains(c))
             }).unwrap_or(false))
+        });
+        m.add_meta_method(MetaMethod::Index, |_, this, key: String| {
+            Ok(Value::Boolean(this.0.iter().any(|c| c == &key)))
+        });
+        m.add_meta_method_mut(MetaMethod::NewIndex, |_, this, (key, val): (String, bool)| {
+            if val {
+                if !this.0.iter().any(|c| c == &key) {
+                    this.0.push(key);
+                }
+            } else {
+                this.0.retain(|c| c != &key);
+            }
+            Ok(())
         });
         m.add_method("Contains", |_, this, args: mlua::MultiValue| {
             for v in args {
@@ -120,7 +107,10 @@ struct Dump {
 fn dump() -> Option<&'static Dump> {
     static D: OnceLock<Option<Dump>> = OnceLock::new();
     D.get_or_init(|| {
-        let v: J = serde_json::from_str(&rustudio_core::api::dump_text()?).ok()?;
+        let path = std::env::var_os("RUSTUDIO_API_DUMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| rustudio_core::paths::resource("api-dump.json"));
+        let v: J = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
         let mut classes = v.get("Classes")?.as_array()?.clone();
         classes.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
         Some(Dump { classes })

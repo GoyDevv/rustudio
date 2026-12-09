@@ -54,26 +54,22 @@ const fn e(material: u32, pack: u64, detail: u64, color: u32, word: u16) -> Entr
 }
 
 /// RenderEnablePartBaseMaterial4K's default.
+#[cfg(target_os = "android")]
+pub const PART_BASE_MATERIAL_4K: bool = false;
+#[cfg(not(target_os = "android"))]
 pub const PART_BASE_MATERIAL_4K: bool = true;
 /// Studs per texture repeat of the 2022 tables (and of the studs atlas:
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub const LAYER_SIZE: u32 = 1024;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+/// Halved to 512 on Android (4x VRAM reduction: 13.3 MB -> 3.3 MB per layer).
+#[cfg(target_os = "android")]
 pub const LAYER_SIZE: u32 = 512;
-#[cfg(target_arch = "wasm32")]
-pub const LAYER_SIZE: u32 = 128;
-
-/// Synthetic local pack id for pre-2022 Plastic's `normaldetail.dds` bump map
-/// (and offline fallback when the 2022 Plastic detail pack isn't cached).
-/// Uses bit 59 so it is distinct from cloud asset IDs, TERRAIN_BIT (63),
-/// variant bit (62), ACR_BIT (61), and SURFACE_APPEARANCE_BIT (60).
-pub const PLASTIC_LOCAL_DETAIL_PACK: u64 = (1u64 << 59) | 256;
+#[cfg(not(target_os = "android"))]
+pub const LAYER_SIZE: u32 = 1024;
 
 pub static PRE_2022: [Entry; 43] = [
-    e(256, 0, PLASTIC_LOCAL_DETAIL_PACK, 0xffffffff, 0x9900), // Plastic
+    e(256, 0, 0, 0xffffffff, 0x9900),                    // Plastic
     e(272, 0, 0, 0xffffffff, 0x3c00),                    // SmoothPlastic
     e(1328, 9439632387, 9438453972, 0xffdadada, 0x7d00), // Snow
     e(912, 9873521380, 9438453972, 0xf6a9abae, 0xc100),  // Sandstone
@@ -239,18 +235,14 @@ pub fn consts(material: u32, use2022: bool) -> [f32; 6] {
 }
 
 /// Full type/constant row for a loaded pack. Packs identify the table even
-/// when old and new materials coexist; detail layers keep neutral defaults,
-/// except detail-only materials (Plastic, `e.pack == 0 && e.detail == pack`)
-/// which use shader type 0.
+/// when old and new materials coexist; detail layers keep neutral defaults.
 pub fn full_consts(pack: u64) -> Option<&'static [f32; 21]> {
     for (entries, rows) in [
         (&PRE_2022, &rustudio_core::mech::PART_MATERIAL_FULL_PRE2022),
         (&Y2022, &rustudio_core::mech::PART_MATERIAL_FULL_2022),
         (&Y2022_4K, &rustudio_core::mech::PART_MATERIAL_FULL_2022),
     ] {
-        if let Some(i) = entries.iter().position(|e| {
-            (e.pack != 0 && e.pack == pack) || (e.pack == 0 && e.detail != 0 && e.detail == pack)
-        }) {
+        if let Some(i) = entries.iter().position(|e| e.pack != 0 && e.pack == pack) {
             return Some(&rows[i]);
         }
     }
@@ -262,32 +254,13 @@ pub fn full_consts(pack: u64) -> Option<&'static [f32; 21]> {
 /// uses nearest/wrap, matching slot 9's filter=0.
 pub fn wang_index() -> Vec<[f32; 4]> {
     let mut out = vec![[0.0; 4]; 1024];
-    let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::WANG_INDEX, None)
+    let img = rustudio_core::assets::resolve(rustudio_core::mech::WANG_INDEX, None)
+        .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| rustudio_core::texture::decode(&b).ok());
     if let Some(img) = img.filter(|i| i.width == 128 && i.height == 128) {
         for (i, px) in img.pixels.chunks_exact(4).enumerate() {
             let cell = (px[0] / 64) as u32 | (((px[3] / 64) as u32) << 2);
             out[i / 16][(i / 4) % 4] += (cell << ((i % 4) * 4)) as f32;
-        }
-    }
-    out
-}
-
-/// Compact 32×32 top-left slice of Studio's Wang index (64 vec4s = 1,024 B)
-/// for WebGL2 devices with a 16 KiB `GL_MAX_UNIFORM_BLOCK_SIZE` (e.g. iOS Safari).
-pub fn wang_index_32() -> Vec<[f32; 4]> {
-    let mut out = vec![[0.0; 4]; 64];
-    let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::WANG_INDEX, None)
-        .and_then(|b| rustudio_core::texture::decode(&b).ok());
-    if let Some(img) = img.filter(|i| i.width == 128 && i.height == 128) {
-        for y in 0..32usize {
-            for x in 0..32usize {
-                let src = (y * 128 + x) * 4;
-                let px = &img.pixels[src..src + 4];
-                let cell = (px[0] / 64) as u32 | (((px[3] / 64) as u32) << 2);
-                let i = y * 32 + x;
-                out[i / 16][(i / 4) % 4] += (cell << ((i % 4) * 4)) as f32;
-            }
         }
     }
     out
@@ -317,7 +290,8 @@ pub fn detile_noise() -> &'static [f32; 1024] {
     static N: OnceLock<[f32; 1024]> = OnceLock::new();
     N.get_or_init(|| {
         let mut out = [0.0f32; 1024];
-        let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::DETILE_NOISE, None)
+        let img = rustudio_core::assets::resolve(rustudio_core::mech::DETILE_NOISE, None)
+            .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| rustudio_core::texture::decode(&b).ok());
         if let Some(img) = img.filter(|i| i.width == 32 && i.height == 32) {
             for (i, v) in out.iter_mut().enumerate() {
@@ -347,7 +321,6 @@ pub fn fallback_albedo(material: u32, use2022: bool) -> [f32; 3] {
 /// X/Y (OpenGL convention), roughness and metalness.
 pub struct Pixels {
     pub size: u32,
-    pub size_y: u32,
     source_maps: Option<[Option<u64>; 4]>,
     pub albedo: Vec<u8>,
     pub surface: Vec<u8>,
@@ -362,12 +335,10 @@ pub struct Pixels {
 /// HELD_LIMIT packs (a long first frame otherwise had every pack of the
 /// place built and waiting for its upload, most of a GB).
 static HELD: AtomicU64 = AtomicU64::new(0);
-const HELD_LIMIT: u64 = if cfg!(any(target_os = "ios", target_os = "android")) { 3 } else { 8 };
-
-/// Number of built material packs currently retaining CPU pixel buffers awaiting GPU upload.
-pub fn held_count() -> u64 {
-    HELD.load(Ordering::Relaxed)
-}
+#[cfg(target_os = "android")]
+const HELD_LIMIT: u64 = 2;
+#[cfg(not(target_os = "android"))]
+const HELD_LIMIT: u64 = 8;
 
 struct Held;
 
@@ -491,160 +462,26 @@ struct Store {
 
 impl Store {
     fn enqueue(&self, pack: u64, color: u32, keep: bool) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use std::cell::RefCell;
-            thread_local! {
-                static WEB_QUEUE: RefCell<VecDeque<(u64, u32, bool)>> = const { RefCell::new(VecDeque::new()) };
-                static WEB_RUNNING: RefCell<bool> = const { RefCell::new(false) };
-            }
-            WEB_QUEUE.with(|q| q.borrow_mut().push_back((pack, color, keep)));
-            let should_start = WEB_RUNNING.with(|r| {
-                let mut running = r.borrow_mut();
-                if *running {
-                    false
-                } else {
-                    *running = true;
-                    true
-                }
-            });
-            if should_start {
-                wasm_bindgen_futures::spawn_local(async {
-                    loop {
-                        let job = WEB_QUEUE.with(|q| q.borrow_mut().pop_front());
-                        let Some((pack, color, keep)) = job else {
-                            WEB_RUNNING.with(|r| *r.borrow_mut() = false);
-                            return;
-                        };
-                        let built = build_web_async(pack, color).await;
-                        let s = store();
-                        let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
-                        let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
-                        let mut states = s.states.lock().expect("material states");
-                        match (built, states.get(&pack)) {
-                            (Ok(m), Some(State::Ready(old))) if again => {
-                                *old.pixels.lock().expect("pack pixels") = m.pixels();
-                            }
-                            (Err(_), Some(State::Ready(_))) if again => {}
-                            (Ok(m), _) => {
-                                if !keep {
-                                    m.release_pixels();
-                                }
-                                states.insert(pack, State::Ready(Arc::new(m)));
-                            }
-                            (Err(e), _) => {
-                                states.insert(pack, State::Failed(e));
-                            }
-                        }
-                        drop(states);
-                        s.generation.fetch_add(1, Ordering::Relaxed);
-                        // Yield one frame between material packs so decoding +
-                        // uploading stays smooth and never spikes WASM memory.
-                        rustudio_core::studio_vfs::sleep_ms(16).await;
-                    }
-                });
-            }
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Terrain and built-in materials take priority. Among appearance
-            // packs, decode local chains before starting network requests.
-            let priority = if is_surface_appearance_pack(pack) {
-                let id = pack & !SURFACE_APPEARANCE_BIT;
-                if ACR_REPS.iter().all(|(_, fidelity)| acr_cache_path(id, fidelity).is_file()) { 1 } else { 2 }
-            } else {
-                0
-            };
-            let mut queue = self.queue.lock().expect("material queue");
-            let index = queue.partition_point(|(_, _, _, queued_priority)| *queued_priority <= priority);
-            queue.insert(index, (pack, color, keep, priority));
-            self.wake.notify_one();
-        }
+        // Terrain and built-in materials take priority. Among appearance
+        // packs, decode local chains before starting network requests.
+        let priority = if is_surface_appearance_pack(pack) {
+            let id = pack & !SURFACE_APPEARANCE_BIT;
+            if ACR_REPS.iter().all(|(_, fidelity)| acr_cache_path(id, fidelity).is_file()) { 1 } else { 2 }
+        } else {
+            0
+        };
+        let mut queue = self.queue.lock().expect("material queue");
+        let index = queue.partition_point(|(_, _, _, queued_priority)| *queued_priority <= priority);
+        queue.insert(index, (pack, color, keep, priority));
+        self.wake.notify_one();
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn ensure_web_rbx_asset(id: u64) -> Result<Arc<Vec<u8>>, String> {
-    if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(id) {
-        return Ok(b);
-    }
-    let url = format!("./rbx-assets/{id}.bin");
-    let bytes = Arc::new(rustudio_core::studio_vfs::fetch_url_bytes(&url).await?);
-    rustudio_core::studio_vfs::insert_rbx_asset(id, bytes.clone());
-    Ok(bytes)
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
-    if is_surface_appearance_pack(pack_id) {
-        let base = pack_id & !SURFACE_APPEARANCE_BIT;
-        rustudio_core::assets::prefetch_content_async(&format!("rbxassetid://{base}")).await?;
-        let xml = rustudio_core::studio_vfs::read_rbx_asset(base)
-            .ok_or_else(|| format!("surface appearance pack {base}: unavailable"))?;
-        let source = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
-            .map_err(|e| format!("pack {base}: {e}"))?;
-        let sub_ids: Vec<u64> = [source.color, source.normal, source.roughness, source.metalness]
-            .into_iter()
-            .flatten()
-            .collect();
-        for &id in &sub_ids {
-            let _ = rustudio_core::assets::prefetch_content_async(&format!("rbxassetid://{id}")).await;
-        }
-        let built = build_surface_appearance_loose(&source);
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            rustudio_core::studio_vfs::remove_rbx_asset(base);
-            for id in sub_ids {
-                rustudio_core::studio_vfs::remove_rbx_asset(id);
-            }
-        }
-        let (found, pixels) = built?;
-        return Ok(Maps::new(pack_id, found, color, pixels));
-    }
-    if pack_id == PLASTIC_LOCAL_DETAIL_PACK {
-        return Err("local plastic detail normal map is desktop-only".into());
-    }
-    let base = pack_id & !TERRAIN_BIT & !rustudio_core::texture_pack::ACR_BIT;
-    let pack = if let Some(p) = rustudio_core::texture_pack::variant_pack(base) {
-        p
-    } else {
-        let xml = ensure_web_rbx_asset(base).await?;
-        rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
-            .map_err(|e| format!("pack {base}: {e}"))?
-    };
-    let sub_ids: Vec<u64> = [
-        pack.color,
-        pack.normal,
-        pack.roughness,
-        pack.metalness,
-        pack.height,
-        pack.emissive,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for &id in &sub_ids {
-        let _ = ensure_web_rbx_asset(id).await?;
-    }
-    // Strip ACR_BIT so build() uses the fetched XML + sub-textures directly.
-    let effective = pack_id & !rustudio_core::texture_pack::ACR_BIT;
-    let built = build_pixels(effective, color);
-    // On mobile browsers, drop the raw PBR sub-texture blobs immediately once
-    // the 128x128 mip chain is built so 4K/1K source maps don't occupy WASM RAM.
-    if rustudio_core::rustudio_settings::mobile_ui() {
-        for id in sub_ids {
-            rustudio_core::studio_vfs::remove_rbx_asset(id);
-        }
-    }
-    let (found, pixels) = built?;
-    Ok(Maps::new(pack_id, found, color, pixels))
 }
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
-        #[cfg(not(target_arch = "wasm32"))]
-        for _ in 0..if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 } {
+        let workers = if cfg!(target_os = "android") { 1 } else { 2 };
+        for _ in 0..workers {
             std::thread::Builder::new()
                 .name("material packs".into())
                 .spawn(|| loop {
@@ -660,7 +497,7 @@ fn store() -> &'static Store {
                     };
                     // (at most 3 s: maps nothing uploads, as in tests or with
                     // their parts gone, must not hold up the rest)
-                    let t0 = rustudio_core::time::Instant::now();
+                    let t0 = std::time::Instant::now();
                     while !cfg!(test) && HELD.load(Ordering::Relaxed) >= HELD_LIMIT && t0.elapsed().as_secs() < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -722,93 +559,6 @@ pub fn pack_maps(pack: u64, color: u32) -> Lookup {
 /// The published SurfaceAppearance's mip chains, in mesh UV space.
 pub fn surface_appearance_maps(pack: u64) -> Lookup {
     lookup(pack | SURFACE_APPEARANCE_BIT, 0xffff_ffff, true)
-}
-
-/// True if a SurfaceAppearance TexturePack is currently in a failed (or
-/// missing-color) state.
-pub fn is_surface_appearance_pack_failed(pack: u64) -> bool {
-    if pack == 0 {
-        return false;
-    }
-    let key = pack | SURFACE_APPEARANCE_BIT;
-    let s = store();
-    let states = s.states.lock().expect("material states");
-    match states.get(&key) {
-        Some(State::Failed(_)) => true,
-        Some(State::Ready(maps)) => {
-            maps.source_maps.is_some_and(|sm| sm[0].is_some()) && !maps.found[0]
-        }
-        _ => false,
-    }
-}
-
-/// True if a SurfaceAppearance TexturePack is currently downloading/building.
-pub fn is_surface_appearance_pack_pending(pack: u64) -> bool {
-    if pack == 0 {
-        return false;
-    }
-    let key = pack | SURFACE_APPEARANCE_BIT;
-    let s = store();
-    let states = s.states.lock().expect("material states");
-    matches!(states.get(&key), Some(State::Pending))
-}
-
-/// Clears a cached failure (or incomplete missing-color entry) for a
-/// SurfaceAppearance TexturePack — along with process-wide refusals for the
-/// pack itself and any sub-map IDs named inside its XML — so re-inserting or
-/// auto-retrying a newly uploaded model after moderation/propagation reloads it.
-pub fn retry_surface_appearance_pack(pack: u64) -> bool {
-    if pack == 0 {
-        return false;
-    }
-    let key = pack | SURFACE_APPEARANCE_BIT;
-    let mut ids = vec![pack];
-    if let Some(xml) = rustudio_core::assets::cached_bytes(&format!("rbxassetid://{pack}"), None)
-        .or_else(|| rustudio_core::studio_vfs::read_rbx_asset(pack).map(|b| (*b).clone()))
-    {
-        if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
-            for id in [
-                parsed.color,
-                parsed.normal,
-                parsed.roughness,
-                parsed.metalness,
-                parsed.emissive,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if id != 0 && !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    let s = store();
-    let mut states = s.states.lock().expect("material states");
-    let remove = match states.get(&key) {
-        Some(State::Failed(_)) => true,
-        Some(State::Ready(maps)) => {
-            if let Some(sm) = maps.source_maps {
-                for id in sm.into_iter().flatten() {
-                    if id != 0 && !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            maps.source_maps.is_some_and(|sm| sm[0].is_some()) && !maps.found[0]
-        }
-        _ => false,
-    };
-    let cleared_refusal = rustudio_core::assets::forget_refusal_ids(&ids);
-    if remove {
-        states.remove(&key);
-    }
-    drop(states);
-    if remove || cleared_refusal {
-        s.generation.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    false
 }
 
 /// As `pack_maps` for what only reads `Maps::preview` / `mean` (thumbnails):
@@ -877,7 +627,7 @@ pub fn generation() -> u64 {
 /// Blocks until a pack is ready or failed (tests).
 #[cfg(test)]
 pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
-    let t0 = rustudio_core::time::Instant::now();
+    let t0 = std::time::Instant::now();
     loop {
         match maps(e) {
             Lookup::Pending if t0.elapsed() < timeout => {
@@ -927,40 +677,6 @@ fn is_surface_appearance_pack(pack: u64) -> bool {
 }
 
 fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String> {
-    if pack_id == PLASTIC_LOCAL_DETAIL_PACK {
-        let bytes = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/plastic/normaldetail.dds")
-            .ok_or_else(|| "plastic/normaldetail.dds not found".to_string())?;
-        let decoded = rustudio_core::texture::decode(&bytes)
-            .map_err(|e| format!("plastic/normaldetail.dds: {e}"))?;
-        let img = resized(decoded, LAYER_SIZE);
-        let n = (LAYER_SIZE * LAYER_SIZE) as usize;
-        let albedo = vec![255u8; n * 4];
-        let mut surface = vec![0u8; n * 4];
-        let emissive = vec![0u8; n * 4];
-        for i in 0..n {
-            // DXT5nm layout: normal X in alpha, normal Y in green.
-            surface[i * 4] = img.pixels[i * 4 + 3];
-            surface[i * 4 + 1] = img.pixels[i * 4 + 1];
-            surface[i * 4 + 2] = 0x99;
-            surface[i * 4 + 3] = 0;
-        }
-        return Ok((
-            [false, true, false, false, false],
-            Pixels {
-                size: LAYER_SIZE,
-                size_y: LAYER_SIZE,
-                source_maps: None,
-                albedo: mip_chain(&albedo, true),
-                surface: mip_chain(&surface, false),
-                height: height_chain(None),
-                emission_tint: mip_chain(&emissive, false)
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[0], 0])
-                    .collect(),
-                _held: Held::new(),
-            },
-        ));
-    }
     if is_surface_appearance_pack(pack_id) {
         return build_surface_appearance_acr(pack_id & !SURFACE_APPEARANCE_BIT);
     }
@@ -1009,7 +725,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     let [r, g, b] = rgb(color);
     let mut albedo = vec![0u8; n * 4];
     let mut surface = vec![0u8; n * 4];
-    let mut emissive = vec![0u8; n * 4];
     for i in 0..n {
         let px = |m: &Option<rustudio_core::texture::Rgba>, c: usize, none: u8| {
             m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
@@ -1018,34 +733,89 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         albedo[i * 4 + 1] = px(&colour, 1, g);
         albedo[i * 4 + 2] = px(&colour, 2, b);
         albedo[i * 4 + 3] = px(&colour, 3, 255);
-        emissive[i * 4] = px(&emission, 0, 0);
         surface[i * 4] = px(&normal, 0, 128);
         surface[i * 4 + 1] = px(&normal, 1, 128);
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
     }
+    let emission_tint = match emission.as_ref() {
+        Some(em) => {
+            let chain = mip_chain_r8(em);
+            let mut out = Vec::with_capacity(chain.len() * 2);
+            for v in chain {
+                out.push(v);
+                out.push(0);
+            }
+            out
+        }
+        None => vec![0u8; mip_total_texels() * 2],
+    };
     Ok((found, Pixels {
         size: LAYER_SIZE,
-        size_y: LAYER_SIZE,
         source_maps: None,
         albedo: mip_chain(&albedo, true),
         surface: mip_chain(&surface, false),
         height: height_chain(height.as_ref()),
-        emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
+        emission_tint,
         _held: Held::new(),
     }))
 }
 
+fn mip_total_texels() -> usize {
+    let (mut total, mut size) = (0usize, LAYER_SIZE);
+    loop {
+        total += (size * size) as usize;
+        if size == 1 {
+            break;
+        }
+        size /= 2;
+    }
+    total
+}
+
+/// Single-channel linear box-filtered mip chain extracted from the red channel
+/// of a LAYER_SIZE² RGBA8 image (avoids allocating a 4-channel intermediate).
+fn mip_chain_r8(image: &rustudio_core::texture::Rgba) -> Vec<u8> {
+    let total = mip_total_texels();
+    let mut out = Vec::with_capacity(total);
+    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    for px in image.pixels.chunks_exact(4).take(n) {
+        out.push(px[0]);
+    }
+    out.resize(n, 128);
+    let mut prev_start = 0usize;
+    let mut size = LAYER_SIZE as usize;
+    while size > 1 {
+        let half = size / 2;
+        let next_start = out.len();
+        out.resize(next_start + half * half, 0);
+        let (head, tail) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
+        for y in 0..half {
+            let row0 = (y * 2) * size;
+            let row1 = row0 + size;
+            let dst_row = y * half;
+            for x in 0..half {
+                let x2 = x * 2;
+                let sum = prev[row0 + x2] as u32
+                    + prev[row0 + x2 + 1] as u32
+                    + prev[row1 + x2] as u32
+                    + prev[row1 + x2 + 1] as u32;
+                tail[dst_row + x] = ((sum + 2) >> 2) as u8;
+            }
+        }
+        prev_start = next_start;
+        size = half;
+    }
+    out
+}
+
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
 fn height_chain(image: Option<&rustudio_core::texture::Rgba>) -> Vec<u8> {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
-    let mut rgba = vec![128; n * 4];
-    if let Some(image) = image {
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(image.pixels.chunks_exact(4)) {
-            dst.fill(src[0]);
-        }
+    match image {
+        Some(image) => mip_chain_r8(image),
+        None => vec![128u8; mip_total_texels()],
     }
-    mip_chain(&rgba, false).into_iter().step_by(4).collect()
 }
 
 /// Terrain uses height in albedo alpha, while parts use the original tint mask.
@@ -1064,41 +834,66 @@ fn terrain_key(pack: u64) -> u64 {
     // (registered, bit 62) only have their maps. The terrain view is built
     // on the pack workers (it was a second copy of every pack's maps made
     // and kept on the main thread).
-    let pack = if acr_enabled() && pack & (1u64 << 62) == 0 && pack != PLASTIC_LOCAL_DETAIL_PACK {
-        pack | rustudio_core::texture_pack::ACR_BIT
-    } else {
-        pack
-    };
+    let pack = if acr_enabled() && pack & (1u64 << 62) == 0 { pack | rustudio_core::texture_pack::ACR_BIT } else { pack };
     pack | TERRAIN_BIT
 }
 
 /// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    let mut out = level0.to_vec();
-    let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
+    static SQ_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let sq_lut = if squared {
+        Some(SQ_LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let f = i as f32 / 255.0;
+                f * f
+            })
+        }))
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(mip_total_texels() * 4);
+    out.extend_from_slice(level0);
+    let mut prev_start = 0usize;
+    let mut size = LAYER_SIZE as usize;
     while size > 1 {
         let half = size / 2;
-        let mut next = vec![0u8; (half * half * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + half * half * 4, 0);
+        let (head, tail) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..half {
+            let row0 = (y * 2) * size * 4;
+            let row1 = row0 + size * 4;
+            let dst_row = y * half * 4;
             for x in 0..half {
-                for c in 0..4 {
-                    let at = |dx: u32, dy: u32| {
-                        prev[(((y * 2 + dy) * size + x * 2 + dx) * 4) as usize + c] as f32 / 255.0
-                    };
-                    let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-                    let avg = if squared && c < 3 {
-                        (v.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt()
-                    } else {
-                        v.iter().sum::<f32>() / 4.0
-                    };
-                    next[((y * half + x) * 4) as usize + c] = (avg * 255.0 + 0.5) as u8;
+                let x2 = x * 8;
+                let dst = dst_row + x * 4;
+                if let Some(lut) = sq_lut {
+                    for c in 0..3 {
+                        let sum = lut[prev[row0 + x2 + c] as usize]
+                            + lut[prev[row0 + x2 + 4 + c] as usize]
+                            + lut[prev[row1 + x2 + c] as usize]
+                            + lut[prev[row1 + x2 + 4 + c] as usize];
+                        tail[dst + c] = ((sum * 0.25).sqrt() * 255.0 + 0.5) as u8;
+                    }
+                    let a_sum = prev[row0 + x2 + 3] as u32
+                        + prev[row0 + x2 + 7] as u32
+                        + prev[row1 + x2 + 3] as u32
+                        + prev[row1 + x2 + 7] as u32;
+                    tail[dst + 3] = ((a_sum + 2) >> 2) as u8;
+                } else {
+                    for c in 0..4 {
+                        let sum = prev[row0 + x2 + c] as u32
+                            + prev[row0 + x2 + 4 + c] as u32
+                            + prev[row1 + x2 + c] as u32
+                            + prev[row1 + x2 + 4 + c] as u32;
+                        tail[dst + c] = ((sum + 2) >> 2) as u8;
+                    }
                 }
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         size = half;
     }
     out
@@ -1216,7 +1011,7 @@ mod net_tests {
     #[ignore]
     fn loads_brick_2022_4k() {
         let e = entry(848, true).unwrap();
-        let t0 = rustudio_core::time::Instant::now();
+        let t0 = std::time::Instant::now();
         match wait(e, std::time::Duration::from_secs(300)) {
             Lookup::Ready(m) => {
                 eprintln!(
@@ -1311,12 +1106,6 @@ fn acr_cache_path(pack: u64, fidelity: &str) -> std::path::PathBuf {
 
 /// One KTX2 representation of a pack: the disk cache, else assetdelivery
 /// (anonymous, as for public assets).
-#[cfg(target_arch = "wasm32")]
-fn acr_bytes(pack: u64, _rep: usize) -> Result<Vec<u8>, String> {
-    Err(format!("pack {pack}: remote material packs require backend proxy (M6)"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
     let (list, fid) = ACR_REPS[rep];
     let path = acr_cache_path(pack, fid);
@@ -1350,24 +1139,7 @@ fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
             let place = rustudio_account::session::PLACE_CONTEXT.load(Ordering::Relaxed).to_string();
             let extra: Vec<(&str, &str)> = if place != "0" { vec![("Roblox-Place-Id", place.as_str())] } else { Vec::new() };
             match session.post_csrf_with("https://assetdelivery.roblox.com/v1/assets/batch", "application/json", body.as_bytes(), &extra) {
-                Ok((status, t)) => {
-                    loc = location(&t);
-                    text = t;
-                    if loc.is_none()
-                        && (status == 401 || text.contains("Authentication required"))
-                        && session.refresh_cookie().unwrap_or(false)
-                    {
-                        if let Ok((_, t2)) = session.post_csrf_with(
-                            "https://assetdelivery.roblox.com/v1/assets/batch",
-                            "application/json",
-                            body.as_bytes(),
-                            &extra,
-                        ) {
-                            loc = location(&t2);
-                            text = t2;
-                        }
-                    }
-                }
+                Ok((_, t)) => { loc = location(&t); text = t; }
                 Err(e) => text = e.to_string(),
             }
         }
@@ -1393,22 +1165,16 @@ fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
 
 const KTX2_MAGIC: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
-/// A KTX2 file's mip levels as RGBA8 (2D BC1 / BC3, zstd or none; square or rectangular).
-pub fn ktx2_levels_2d(d: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+/// A KTX2 file's mip levels as RGBA8 (square 2D BC1 / BC3, zstd or none).
+pub fn ktx2_levels(d: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("short KTX2");
     let u64_at = |o: usize| d.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("short KTX2");
     if !d.starts_with(KTX2_MAGIC) {
         return Err("not a KTX2 file".into());
     }
-    let (format, width, height, levels, scheme) = (
-        u32_at(12)?,
-        u32_at(20)?,
-        u32_at(24)?.max(1),
-        u32_at(40)?.max(1),
-        u32_at(44)?,
-    );
+    let (format, width, levels, scheme) = (u32_at(12)?, u32_at(20)?, u32_at(40)?.max(1), u32_at(44)?);
     if width == 0 {
-        return Err("short KTX2".into());
+        return Err("KTX2 width is 0".into());
     }
     let block: fn(&[u8], &mut [[u8; 4]; 16]) = match format {
         131 | 132 => bc1_block,
@@ -1426,33 +1192,26 @@ pub fn ktx2_levels_2d(d: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
             2 => zstd::bulk::decompress(blob, raw).map_err(|e| format!("KTX2 zstd: {e}"))?,
             s => return Err(format!("KTX2 supercompression {s}")),
         };
-        let w = (width >> l).max(1);
-        let h = (height >> l).max(1);
-        let bx_count = w.div_ceil(4) as usize;
-        let by_count = h.div_ceil(4) as usize;
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let size = (width >> l).max(1);
+        let blocks = size.div_ceil(4) as usize;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
         let mut px = [[0u8; 4]; 16];
-        for by in 0..by_count {
-            for bx in 0..bx_count {
-                let at = (by * bx_count + bx) * stride;
+        for by in 0..blocks {
+            for bx in 0..blocks {
+                let at = (by * blocks + bx) * stride;
                 block(data.get(at..at + stride).ok_or("short KTX2 blocks")?, &mut px);
                 for (i, p) in px.iter().enumerate() {
                     let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
-                    if x < w as usize && y < h as usize {
-                        let o = (y * w as usize + x) * 4;
+                    if x < size as usize && y < size as usize {
+                        let o = (y * size as usize + x) * 4;
                         rgba[o..o + 4].copy_from_slice(p);
                     }
                 }
             }
         }
-        out.push((w, h, rgba));
+        out.push((size, rgba));
     }
     Ok(out)
-}
-
-/// A KTX2 file's mip levels as RGBA8 (square 2D BC1 / BC3, zstd or none).
-pub fn ktx2_levels(d: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    Ok(ktx2_levels_2d(d)?.into_iter().map(|(w, _, px)| (w, px)).collect())
 }
 
 fn rgb565(c: u16) -> [u32; 3] {
@@ -1520,12 +1279,18 @@ fn bc3_block(b: &[u8], px: &mut [[u8; 4]; 16]) {
 }
 
 /// The level of a KTX2 chain for a `LAYER_SIZE >> k` texture: the chain's
-/// own level, or its top level repeated up (nearest) when the KTX2 is smaller.
-fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
+/// own level (borrowed without cloning), or its top level repeated up (nearest)
+/// when the KTX2 is smaller.
+fn acr_level<'a>(levels: &'a [(u32, Vec<u8>)], size: u32) -> std::borrow::Cow<'a, [u8]> {
     if let Some((_, px)) = levels.iter().find(|(s, _)| *s == size) {
-        return px.clone();
+        return std::borrow::Cow::Borrowed(px.as_slice());
     }
-    let (top, px) = &levels[0];
+    let Some((top, px)) = levels.first() else {
+        return std::borrow::Cow::Owned(vec![0u8; (size as usize).saturating_mul(size as usize).saturating_mul(4)]);
+    };
+    if *top == 0 {
+        return std::borrow::Cow::Owned(vec![0u8; (size as usize).saturating_mul(size as usize).saturating_mul(4)]);
+    }
     if size > *top {
         let k = (size / top) as usize;
         let mut out = vec![0u8; (size * size * 4) as usize];
@@ -1535,7 +1300,7 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
                 out[(y * size as usize + x) * 4..][..4].copy_from_slice(&px[s..s + 4]);
             }
         }
-        return out;
+        return std::borrow::Cow::Owned(out);
     }
     // A chain stopping short of 1×1: average the last level down.
     let (mut s, mut cur) = levels.last().map(|(s, p)| (*s, p.clone())).unwrap();
@@ -1553,7 +1318,7 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
         cur = next;
         s = h;
     }
-    cur
+    std::borrow::Cow::Owned(cur)
 }
 
 /// A terrain pack's maps from its KTX2 representations, laid out like
@@ -1562,7 +1327,13 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
 fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
     let reps = (0..3).map(|i| acr_bytes(pack, i).and_then(|b| ktx2_levels(&b)))
         .collect::<Result<Vec<_>, _>>()?;
-    let (mut albedo, mut surface, mut height, mut emission_tint) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let total = mip_total_texels();
+    let (mut albedo, mut surface, mut height, mut emission_tint) = (
+        Vec::with_capacity(total * 4),
+        Vec::with_capacity(total * 4),
+        Vec::with_capacity(total),
+        Vec::with_capacity(total * 2),
+    );
     // Pre-2022 packs come as YCoCg, 2022 packs as RGB + tint mask.
     let ycocg = rustudio_core::terrain_mat::pre2022_pack(pack);
     for (_, size) in mip_levels() {
@@ -1581,183 +1352,45 @@ fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
-}
-
-fn resized_2d(img: rustudio_core::texture::Rgba, w: u32, h: u32) -> rustudio_core::texture::Rgba {
-    if img.width == w && img.height == h {
-        return img;
-    }
-    let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.pixels) else {
-        return rustudio_core::texture::Rgba {
-            width: w,
-            height: h,
-            pixels: vec![255; (w * h * 4) as usize],
-        };
-    };
-    let out = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
-    rustudio_core::texture::Rgba {
-        width: w,
-        height: h,
-        pixels: out.into_raw(),
-    }
-}
-
-fn acr_level_2d(levels: &[(u32, u32, Vec<u8>)], w: u32, h: u32) -> Vec<u8> {
-    if let Some((_, _, px)) = levels.iter().find(|(lw, lh, _)| *lw == w && *lh == h) {
-        return px.clone();
-    }
-    let (sw, sh, px) = levels
-        .iter()
-        .min_by_key(|(lw, lh, _)| lw.abs_diff(w) + lh.abs_diff(h))
-        .unwrap_or(&levels[0]);
-    resized_2d(
-        rustudio_core::texture::Rgba {
-            width: *sw,
-            height: *sh,
-            pixels: px.clone(),
-        },
-        w,
-        h,
-    )
-    .pixels
-}
-
-/// Fallback when a SurfaceAppearance TexturePack's KTX2 ACR representations
-/// aren't available (e.g. freshly uploaded asset, missing rep, or unsupported
-/// KTX2 format): load the loose maps named inside the TexturePack XML.
-fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) -> Result<([bool; 5], Pixels), String> {
-    let fetch = |id: Option<u64>| -> Option<rustudio_core::texture::Rgba> {
-        let id = id?;
-        let bytes = rustudio_core::assets::public_cached(id).ok()?;
-        rustudio_core::texture::decode(&bytes).ok()
-    };
-    let color = fetch(source.color);
-    let normal = fetch(source.normal);
-    let rough = fetch(source.roughness);
-    let metal = fetch(source.metalness);
-    // If the pack explicitly declares a ColorMap and it failed to download or
-    // decode (e.g. still moderating right after mesh upload), fail the pack so
-    // it isn't permanently cached as Ready with an all-zero transparent albedo.
-    if source.color.is_some() && color.is_none() {
-        return Err("SurfaceAppearance pack color map unavailable".into());
-    }
-    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
-        return Err("SurfaceAppearance pack has no decodable loose maps".into());
-    }
-    let (mut w, mut h) = if let Some(c) = &color {
-        (c.width.max(1), c.height.max(1))
-    } else {
-        [&normal, &rough, &metal]
-            .into_iter()
-            .flatten()
-            .fold((1u32, 1u32), |(mw, mh), im| (mw.max(im.width), mh.max(im.height)))
-    };
-    #[cfg(target_arch = "wasm32")]
-    let max_dim = if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 };
-    #[cfg(not(target_arch = "wasm32"))]
-    let max_dim = LAYER_SIZE;
-    let max_side = w.max(h);
-    if max_side > max_dim {
-        let scale = max_dim as f32 / max_side as f32;
-        w = ((w as f32 * scale).round() as u32).max(1);
-        h = ((h as f32 * scale).round() as u32).max(1);
-    }
-    let color = color.map(|im| resized_2d(im, w, h));
-    let normal = normal.map(|im| resized_2d(im, w, h));
-    let rough = rough.map(|im| resized_2d(im, w, h));
-    let metal = metal.map(|im| resized_2d(im, w, h));
-    let n = (w as usize) * (h as usize);
-    let mut albedo_top = vec![0u8; n * 4];
-    let mut surface_top = vec![0u8; n * 4];
-    for i in 0..n {
-        let px = |m: &Option<rustudio_core::texture::Rgba>, c: usize, none: u8| {
-            m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
-        };
-        albedo_top[i * 4] = px(&color, 0, 0);
-        albedo_top[i * 4 + 1] = px(&color, 1, 0);
-        albedo_top[i * 4 + 2] = px(&color, 2, 0);
-        albedo_top[i * 4 + 3] = px(&color, 3, 0);
-        surface_top[i * 4] = px(&normal, 0, 128);
-        surface_top[i * 4 + 1] = px(&normal, 1, 128);
-        surface_top[i * 4 + 2] = px(&rough, 0, 255);
-        surface_top[i * 4 + 3] = px(&metal, 0, 0);
-    }
-    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), false];
-    let albedo = rustudio_core::texture::mip_chain(w, h, &albedo_top);
-    let surface = rustudio_core::texture::data_mip_chain(w, h, &surface_top);
-    Ok((
-        found,
-        Pixels {
-            size: w,
-            size_y: h,
-            source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
-            albedo,
-            surface,
-            height: Vec::new(),
-            emission_tint: Vec::new(),
-            _held: Held::new(),
-        },
-    ))
+    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
 }
 
 /// The three high-fidelity representations in a Studio SurfaceAppearance
-/// draw. Preserve their mip levels, especially the baked roughness in G;
-/// fall back to the TexturePack XML's loose images when ACR fails.
+/// draw. Preserve their mip levels, especially the baked roughness in G.
 fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
     let xml = rustudio_core::assets::public_cached(pack)?;
     let source = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))?;
-    let acr = (|| -> Result<([bool; 5], Pixels), String> {
-        let reps = (0..3)
-            .map(|i| {
-                let bytes = acr_bytes(pack, i)?;
-                let dims = bytes.get(20..28).ok_or("short SurfaceAppearance KTX2 header")?;
-                let width = u32::from_le_bytes(dims[..4].try_into().unwrap());
-                let height = u32::from_le_bytes(dims[4..8].try_into().unwrap()).max(1);
-                if width == 0 || width > 4096 || height > 4096 {
-                    return Err("unsupported SurfaceAppearance pack dimensions".into());
-                }
-                ktx2_levels_2d(&bytes)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let (max_w, max_h) = reps
-            .iter()
-            .filter_map(|levels| levels.first().map(|&(w, h, _)| (w, h)))
-            .fold((0u32, 0u32), |(mw, mh), (w, h)| (mw.max(w), mh.max(h)));
-        if max_w == 0 || max_h == 0 {
-            return Err("SurfaceAppearance pack has no texture levels".into());
+    let reps = (0..3).map(|i| {
+        let bytes = acr_bytes(pack, i)?;
+        let dims = bytes.get(20..28).ok_or("short SurfaceAppearance KTX2 header")?;
+        let width = u32::from_le_bytes(dims[..4].try_into().unwrap());
+        if dims[..4] != dims[4..] || !width.is_power_of_two() || width > 4096 {
+            return Err("unsupported SurfaceAppearance pack dimensions".into());
         }
-        let mips = 32 - max_w.max(max_h).leading_zeros();
-        let mut albedo = Vec::new();
-        let mut surface = Vec::new();
-        for shift in 0..mips {
-            let width = (max_w >> shift).max(1);
-            let height = (max_h >> shift).max(1);
-            let [a, n, s] = [0, 1, 2].map(|i| acr_level_2d(&reps[i], width, height));
-            albedo.extend(a);
-            for (n, s) in n.chunks_exact(4).zip(s.chunks_exact(4)) {
-                surface.extend_from_slice(&[n[3], n[1], s[1], s[0]]);
-            }
+        ktx2_levels(&bytes)
+    }).collect::<Result<Vec<_>, _>>()?;
+    let size = reps.iter().filter_map(|levels| levels.first().map(|level| level.0))
+        .max().ok_or("SurfaceAppearance pack has no texture levels")?;
+    let mut albedo = Vec::new();
+    let mut surface = Vec::new();
+    for shift in 0..size.ilog2() + 1 {
+        let width = size >> shift;
+        let [a, n, s] = [0, 1, 2].map(|i| acr_level(&reps[i], width));
+        albedo.extend_from_slice(&a);
+        for (n, s) in n.chunks_exact(4).zip(s.chunks_exact(4)) {
+            surface.extend_from_slice(&[n[3], n[1], s[1], s[0]]);
         }
-        let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-        Ok((
-            [true, true, true, has_metal, false],
-            Pixels {
-                size: max_w,
-                size_y: max_h,
-                source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
-                albedo,
-                surface,
-                height: Vec::new(),
-                emission_tint: Vec::new(),
-                _held: Held::new(),
-            },
-        ))
-    })();
-    match acr {
-        Ok(res) => Ok(res),
-        Err(why) => build_surface_appearance_loose(&source).map_err(|_| why),
     }
+    let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
+    Ok(([true, true, true, has_metal, false], Pixels {
+        size,
+        source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
+        albedo,
+        surface,
+        height: Vec::new(),
+        emission_tint: Vec::new(),
+        _held: Held::new(),
+    }))
 }
 
 #[cfg(test)]
@@ -1809,74 +1442,6 @@ mod ktx2_tests {
         assert_eq!(&up[4..8], &[10, 20, 30, 40]);
         assert_eq!(&up[8..12], &[50, 60, 70, 80]);
         // Its own level when it has one.
-        assert_eq!(acr_level(&levels, 1), vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn ktx2_levels_2d_decodes_non_square() {
-        let mut d = KTX2_MAGIC.to_vec();
-        // 8x4 BC1: two 4x4 blocks side by side (left white, right black).
-        let white = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
-        let black = [0, 0, 0, 0, 0, 0, 0, 0];
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&white);
-        payload.extend_from_slice(&black);
-        for v in [131u32, 1, 8, 4, 0, 0, 1, 1, 0] {
-            d.extend_from_slice(&v.to_le_bytes());
-        }
-        d.resize(80, 0);
-        for v in [104u64, payload.len() as u64, payload.len() as u64] {
-            d.extend_from_slice(&v.to_le_bytes());
-        }
-        d.extend_from_slice(&payload);
-        let levels = ktx2_levels_2d(&d).unwrap();
-        assert_eq!(levels.len(), 1);
-        assert_eq!((levels[0].0, levels[0].1), (8, 4));
-        assert_eq!(levels[0].2.len(), 8 * 4 * 4);
-        assert_eq!(&levels[0].2[0..4], &[255, 255, 255, 255]);
-        assert_eq!(&levels[0].2[4 * 4..5 * 4], &[0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn surface_appearance_loose_rejects_missing_color_map_and_retry_clears_state() {
-        let pack_id = 9_999_999_881u64;
-        let color_id = 9_999_999_882u64;
-        let normal_id = 9_999_999_883u64;
-        // Normal map is present in VFS, but the declared color map is missing
-        // (e.g. still moderating right after mesh upload).
-        let png_1x1: Vec<u8> = vec![
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
-            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
-            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        rustudio_core::studio_vfs::insert_rbx_asset(normal_id, Arc::new(png_1x1));
-        let xml = format!(
-            "<roblox><texturepack_version>2</texturepack_version><color>{color_id}</color><normal>{normal_id}</normal></roblox>"
-        );
-        rustudio_core::studio_vfs::insert_rbx_asset(pack_id, Arc::new(xml.into_bytes()));
-        let pack = rustudio_core::texture_pack::Pack {
-            tiling: 1.0,
-            color: Some(color_id),
-            normal: Some(normal_id),
-            ..Default::default()
-        };
-        // Missing color map must fail instead of returning Ok with transparent zeros.
-        assert!(build_surface_appearance_loose(&pack).is_err());
-
-        // Mark the pack failed in the global store and verify retry clears it.
-        let key = pack_id | SURFACE_APPEARANCE_BIT;
-        store()
-            .states
-            .lock()
-            .expect("material states")
-            .insert(key, State::Failed("still moderating".into()));
-        assert!(is_surface_appearance_pack_failed(pack_id));
-        assert!(retry_surface_appearance_pack(pack_id));
-        assert!(!is_surface_appearance_pack_failed(pack_id));
-
-        rustudio_core::studio_vfs::remove_rbx_asset(pack_id);
-        rustudio_core::studio_vfs::remove_rbx_asset(normal_id);
+        assert_eq!(acr_level(&levels, 1).as_ref(), &[1, 2, 3, 4]);
     }
 }

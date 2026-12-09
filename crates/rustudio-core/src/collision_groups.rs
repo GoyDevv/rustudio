@@ -49,14 +49,8 @@ pub fn shared() -> Shared {
     Arc::new(Mutex::new(CollisionGroups::default()))
 }
 
-/// A table holding `doc`'s Workspace.CollisionGroupData (Default alone when
-/// it has none), as Studio's Play starts from the place's groups.
-pub fn shared_from_place(doc: &crate::doc::Document) -> Shared {
-    let mut groups = CollisionGroups::default();
-    if let Some(rbx_dom_weak::types::Variant::BinaryString(data)) = doc.workspace().and_then(|w| doc.prop(w, "CollisionGroupData")) {
-        groups.load_data(data.as_ref());
-    }
-    Arc::new(Mutex::new(groups))
+pub fn shared_from_doc(doc: &crate::doc::Document) -> Shared {
+    Arc::new(Mutex::new(CollisionGroups::load_from_doc(doc)))
 }
 
 impl Default for CollisionGroups {
@@ -77,7 +71,109 @@ fn pair(a: &str, b: &str) -> (String, String) {
     }
 }
 
+fn parse_mask(s: &str) -> Option<u32> {
+    if let Ok(v) = s.parse::<i32>() {
+        Some(v as u32)
+    } else if let Ok(v) = s.parse::<u32>() {
+        Some(v)
+    } else {
+        s.parse::<i64>().ok().map(|v| v as u32)
+    }
+}
+
 impl CollisionGroups {
+    /// Parse Roblox's `PhysicsService.CollisionGroups` serialized string
+    /// (`Name^Id^Mask\Name2^Id2^Mask2...`, where `Mask` is a signed or
+    /// unsigned 32-bit bitmask of colliding group IDs).
+    pub fn from_serialized(raw: &str) -> Self {
+        let mut g = CollisionGroups::default();
+        if raw.is_empty() {
+            return g;
+        }
+
+        let mut entries: Vec<(String, usize, u32)> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        for segment in raw.split('\\') {
+            if segment.is_empty() {
+                continue;
+            }
+            let mut parts = segment.split('^');
+            let (Some(name), Some(id_str), Some(mask_str), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if name.is_empty() || name.len() > MAX_NAME_LEN {
+                continue;
+            }
+            let Ok(id) = id_str.trim().parse::<usize>() else {
+                continue;
+            };
+            if id >= MAX_GROUPS {
+                continue;
+            }
+            let Some(mask) = parse_mask(mask_str.trim()) else {
+                continue;
+            };
+            if seen_names.insert(name.to_string()) {
+                entries.push((name.to_string(), id, mask));
+            }
+        }
+
+        if entries.is_empty() {
+            return g;
+        }
+
+        if !seen_names.contains(DEFAULT) {
+            entries.push((DEFAULT.to_string(), 0, u32::MAX));
+        }
+
+        entries.sort_by_key(|(_, id, _)| *id);
+
+        for (name, _, _) in &entries {
+            if name != DEFAULT && g.names.len() < MAX_GROUPS && !g.is_registered(name) {
+                g.names.push(name.clone());
+            }
+        }
+
+        let registered: Vec<&(String, usize, u32)> = entries
+            .iter()
+            .filter(|(name, _, _)| g.is_registered(name))
+            .collect();
+        for (idx_a, (name_a, id_a, mask_a)) in registered.iter().enumerate() {
+            for (name_b, id_b, mask_b) in &registered[idx_a..] {
+                let a_hits_b = (mask_a & (1u32 << id_b)) != 0;
+                let b_hits_a = (mask_b & (1u32 << id_a)) != 0;
+                if !a_hits_b || !b_hits_a {
+                    g.off.insert(pair(name_a, name_b));
+                }
+            }
+        }
+
+        if g.names.len() > 1 || !g.off.is_empty() {
+            g.version = 1;
+        }
+        g
+    }
+
+    /// Load collision groups from a Document's `PhysicsService.CollisionGroups`
+    /// property, falling back to `Default` when absent or empty.
+    pub fn load_from_doc(doc: &crate::doc::Document) -> Self {
+        let Some(ps) = doc.find_child(doc.dom.root_ref(), "PhysicsService") else {
+            return Self::default();
+        };
+        match doc.prop(ps, "CollisionGroups") {
+            Some(rbx_dom_weak::types::Variant::String(raw)) => Self::from_serialized(&raw),
+            Some(rbx_dom_weak::types::Variant::BinaryString(raw)) => {
+                match std::str::from_utf8(AsRef::<[u8]>::as_ref(&raw)) {
+                    Ok(s) => Self::from_serialized(s),
+                    Err(_) => Self::default(),
+                }
+            }
+            _ => Self::default(),
+        }
+    }
+
     pub fn names(&self) -> &[String] {
         &self.names
     }
@@ -103,50 +199,6 @@ impl CollisionGroups {
         self.names.push(name.to_string());
         self.version += 1;
         Ok(())
-    }
-
-    /// Replaces the table with Workspace.CollisionGroupData, the groups as a
-    /// place saves them and a server replicates them: a byte (1), the group
-    /// count, then per group its id, the byte size of its mask (4), the mask
-    /// (u32 LE, bit i set: collides with group i), a name length byte and
-    /// the name [verified: Studio 0.748 `CollisionGroups::decodeBinaryString`
-    /// @0x1002671ec; a game server's 13 groups decode so]. Unreadable data
-    /// leaves the table as it was.
-    pub fn load_data(&mut self, data: &[u8]) -> bool {
-        let Some(&count) = data.get(1) else { return false };
-        let mut groups: Vec<(usize, u32, String)> = Vec::with_capacity(usize::from(count));
-        let mut at = 2;
-        for _ in 0..count {
-            let (Some(&id), Some(&mask_len)) = (data.get(at), data.get(at + 1)) else { return false };
-            let mask = data.get(at + 2..at + 6).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            let name_at = at + 2 + usize::from(mask_len);
-            let Some(&name_len) = data.get(name_at) else { return false };
-            let Some(name) = data.get(name_at + 1..name_at + 1 + usize::from(name_len)) else { return false };
-            if usize::from(id) >= MAX_GROUPS {
-                return false;
-            }
-            groups.push((usize::from(id), mask, String::from_utf8_lossy(name).into_owned()));
-            at = name_at + 1 + usize::from(name_len);
-        }
-        let Some(top) = groups.iter().map(|g| g.0).max() else { return false };
-        // (an id no group holds keeps an empty name, which no script can use)
-        let mut names = vec![String::new(); top + 1];
-        for (id, _, name) in &groups {
-            names[*id] = name.clone();
-        }
-        names[0] = DEFAULT.to_string();
-        let mut off = HashSet::new();
-        for (a, mask, name) in &groups {
-            for (b, _, other) in &groups {
-                if a <= b && mask & (1 << b) == 0 {
-                    off.insert(pair(name, other));
-                }
-            }
-        }
-        self.names = names;
-        self.off = off;
-        self.version += 1;
-        true
     }
 
     /// CollisionGroupSetCollidable: both groups registered
@@ -265,29 +317,25 @@ mod tests {
         assert!(g.register("More").unwrap_err().contains("more than 32"));
     }
 
-    /// Groups 0, 1, 5 and 6 of a game server's Workspace.CollisionGroupData
-    /// (its Corpse group set not to collide with Player).
     #[test]
-    fn workspace_collision_group_data_loads() {
-        let mut data = vec![1, 4];
-        for (id, mask, name) in [(0u8, 0xffffeff5u32, "Default"), (1, 0xffffee6c, "Ignore"), (5, 0xffffee2f, "Player"), (6, 0xffffe20f, "Corpse")] {
-            data.extend_from_slice(&[id, 4]);
-            data.extend_from_slice(&mask.to_le_bytes());
-            data.push(name.len() as u8);
-            data.extend_from_slice(name.as_bytes());
-        }
-        let mut g = CollisionGroups::default();
-        assert!(g.load_data(&data));
-        assert_eq!(g.id("Corpse"), Some(6));
-        assert_eq!(g.id("Player"), Some(5));
-        assert!(!g.collidable("Corpse", "Player"));
-        assert!(g.collidable("Corpse", "Default"));
-        // Ignore's mask clears Default (bit 0) and itself (bit 1).
-        assert!(!g.collidable("Ignore", "Default"));
-        assert!(!g.collidable("Ignore", "Ignore"));
-        assert!(g.collidable("Player", "Player"));
-        assert_eq!(g.bits("Corpse").0, 1 << 6);
-        assert!(!g.load_data(&[1, 2, 0, 4]));
-        assert_eq!(g.id("Corpse"), Some(6), "bad data leaves the table");
+    fn deserialize_serialized_collision_groups() {
+        // Signed masks: Default(0) collides with all (-1), Players(1) does not
+        // collide with Players (-3 = ~2), Projectiles(2) does not collide with
+        // Default (-2 = ~1).
+        let g = CollisionGroups::from_serialized("Default^0^-1\\Players^1^-3\\Projectiles^2^-2");
+        assert_eq!(g.names(), &["Default", "Players", "Projectiles"]);
+        assert!(g.collidable("Default", "Default"));
+        assert!(g.collidable("Default", "Players"));
+        assert!(!g.collidable("Default", "Projectiles"));
+        assert!(!g.collidable("Players", "Players"));
+        assert!(g.collidable("Players", "Projectiles"));
+        assert!(g.collidable("Projectiles", "Projectiles"));
+        assert_eq!(g.version, 1);
+
+        // Unsigned 32-bit masks and non-contiguous Studio IDs.
+        let g2 = CollisionGroups::from_serialized("Default^0^4294967295\\Ghost^5^0");
+        assert_eq!(g2.names(), &["Default", "Ghost"]);
+        assert!(!g2.collidable("Default", "Ghost"));
+        assert!(!g2.collidable("Ghost", "Ghost"));
     }
 }

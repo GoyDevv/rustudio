@@ -8,6 +8,7 @@
 //! [`crate::mock::MockServer`]: nothing here writes to Roblox in a test.
 //! Creation and place uploads both use the signed-in session.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -26,14 +27,9 @@ pub struct Endpoints {
     pub develop: String,
     pub games: String,
     pub groups: String,
-    pub users: String,
-    pub friends: String,
     pub thumbnails: String,
     pub assetdelivery: String,
-    pub voice: String,
-    pub publish: String,
-    pub economy: String,
-    pub badges: String,
+    pub data: String,
 }
 
 impl Default for Endpoints {
@@ -43,14 +39,9 @@ impl Default for Endpoints {
             develop: "https://develop.roblox.com".into(),
             games: "https://games.roblox.com".into(),
             groups: "https://groups.roblox.com".into(),
-            users: "https://users.roblox.com".into(),
-            friends: "https://friends.roblox.com".into(),
             thumbnails: "https://thumbnails.roblox.com".into(),
             assetdelivery: "https://assetdelivery.roblox.com".into(),
-            voice: "https://voice.roblox.com".into(),
-            publish: "https://publish.roblox.com".into(),
-            economy: "https://economy.roblox.com".into(),
-            badges: "https://badges.roblox.com".into(),
+            data: "https://data.roblox.com".into(),
         }
     }
 }
@@ -64,14 +55,9 @@ impl Endpoints {
             develop: h("develop"),
             games: h("games"),
             groups: h("groups"),
-            users: h("users"),
-            friends: h("friends"),
             thumbnails: h("thumbnails"),
             assetdelivery: h("assetdelivery"),
-            voice: h("voice"),
-            publish: h("publish"),
-            economy: h("economy"),
-            badges: h("badges"),
+            data: h("data"),
         }
     }
 }
@@ -198,6 +184,31 @@ pub struct CloudPlace {
     pub id: u64,
     pub universe_id: u64,
     pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceConfig {
+    pub id: u64,
+    pub universe_id: u64,
+    pub name: String,
+    pub description: String,
+    pub max_player_count: u32,
+    pub allow_copying: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceUpdate {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub max_player_count: Option<u32>,
+    pub allow_copying: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatePlaceOutcome {
+    pub place_id: u64,
+    pub patch_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +232,24 @@ pub struct VersionInfo {
 }
 
 /// Team Create, as Studio's Start Page finds it for a universe.
+/// A collaborator entry returned by Roblox Develop API v2 universe permissions.
+/// A Roblox user hit returned by Friends or Users Search autocomplete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSearchHit {
+    pub id: u64,
+    pub username: String,
+    pub display_name: String,
+    pub is_friend: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniverseCollaborator {
+    pub subject_type: String,
+    pub subject_id: u64,
+    pub name: String,
+    pub action: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TeamCreateStatus {
     /// develop `universes/multiget/teamcreate` (None: Roblox shows it only
@@ -291,12 +320,12 @@ pub struct CloudApi {
     pub ep: Endpoints,
 }
 
-pub(crate) fn json(text: &str) -> Option<serde_json::Value> {
+fn json(text: &str) -> Option<serde_json::Value> {
     serde_json::from_str(text).ok()
 }
 
 /// Roblox's error message in a reply body, if it has one.
-pub(crate) fn error_message(text: &str) -> Option<String> {
+fn error_message(text: &str) -> Option<String> {
     let v = json(text)?;
     v.pointer("/errors/0/message")
         .or_else(|| v.get("message"))
@@ -308,6 +337,133 @@ pub(crate) fn error_message(text: &str) -> Option<String> {
 
 const BASEPLATE_TEMPLATE_ID: u64 = 95206881;
 
+const METADATA_PATCH_BACKOFF_MS: [u64; 4] = [500, 1000, 1500, 2000];
+
+fn is_transient_patch_status(status: Option<u16>) -> bool {
+    status.is_none() || matches!(status, Some(403 | 404 | 429) | Some(500..=599))
+}
+
+pub fn is_placeholder_place_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("baseplate")
+        || trimmed.contains("'s Place")
+        || trimmed.contains("\u{2019}s Place")
+}
+
+fn write_json_with_retry(
+    session: &Session,
+    method: &str,
+    url: &str,
+    action: &str,
+    payload: &Value,
+) -> std::result::Result<String, (Option<u16>, Error)> {
+    let mut last_err = None;
+    for attempt in 0..=METADATA_PATCH_BACKOFF_MS.len() {
+        match write_json_status(session, method, url, action, payload) {
+            Ok(text) => return Ok(text),
+            Err((status, err)) => {
+                if is_transient_patch_status(status) && attempt < METADATA_PATCH_BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(METADATA_PATCH_BACKOFF_MS[attempt]));
+                    continue;
+                }
+                last_err = Some((status, err));
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| (None, Error::new(format!("{action} failed")))))
+}
+
+fn patch_place_metadata(
+    session: &Session,
+    ep: &Endpoints,
+    place_id: u64,
+    action: &str,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let mut normalized = patch.clone();
+    if let Some(name_val) = normalized.get("name") {
+        let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return Err(Error::new("Enter a name for the place"));
+        }
+        normalized.insert("name".into(), Value::String(trimmed.to_string()));
+    }
+    let patch_url = format!("{}/v2/places/{place_id}", ep.develop);
+    let patch_value = Value::Object(normalized.clone());
+
+    let (first_status, first_err) = match write_json_with_retry(session, "PATCH", &patch_url, action, &patch_value) {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+
+    let mut existing_obj: Option<serde_json::Map<String, Value>> = None;
+
+    // If a partial v2 PATCH was rejected with HTTP 400 or 500, read the current place
+    // configuration, merge our updated fields into it, and resend a full v2 PATCH.
+    if matches!(first_status, Some(400 | 500)) {
+        if let Ok((200, text)) = session.get(&patch_url) {
+            if let Some(Value::Object(existing)) = json(&text) {
+                let mut merged = serde_json::Map::new();
+                for key in [
+                    "name",
+                    "description",
+                    "maxPlayerCount",
+                    "allowCopying",
+                    "socialSlotType",
+                    "customSocialSlotsCount",
+                ] {
+                    if let Some(val) = existing.get(key) {
+                        if !val.is_null() {
+                            merged.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                for (k, v) in &normalized {
+                    merged.insert(k.clone(), v.clone());
+                }
+                if let Some(name_str) = merged.get("name").and_then(Value::as_str).map(str::trim) {
+                    if !name_str.is_empty() {
+                        merged.insert("name".into(), Value::String(name_str.to_string()));
+                    }
+                }
+                existing_obj = Some(existing);
+                if write_json_status(session, "PATCH", &patch_url, action, &Value::Object(merged)).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Final fallback: develop v1 POST when the patch only updates name/description.
+    if normalized.keys().all(|k| k == "name" || k == "description") {
+        let v1_name = normalized
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("name")).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let v1_desc = normalized
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("description")).and_then(Value::as_str))
+            .unwrap_or("");
+        if let Some(name) = v1_name {
+            let v1_url = format!("{}/v1/places/{place_id}", ep.develop);
+            let v1_payload = json!({ "name": name, "description": v1_desc });
+            if write_json_status(session, "POST", &v1_url, action, &v1_payload).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(first_err)
+}
+
 pub(crate) fn create_experience(
     session: &Session,
     ep: &Endpoints,
@@ -315,7 +471,8 @@ pub(crate) fn create_experience(
     description: &str,
     group: Option<u64>,
 ) -> Result<(u64, u64)> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the experience"));
     }
 
@@ -334,13 +491,25 @@ pub(crate) fn create_experience(
     let universe = created_id(&reply, "universeId", "Create experience")?;
     let place = created_id(&reply, "rootPlaceId", &format!("Create experience {universe}"))?;
 
-    write_json(
-        session,
-        "PATCH",
-        &format!("{}/v2/universes/{universe}/configuration", ep.develop),
-        &format!("Experience {universe} (start place {place}) was created, but setting its name and description"),
-        json!({ "name": name, "description": description }),
-    )?;
+    let universe_url = format!("{}/v2/universes/{universe}/configuration", ep.develop);
+    let universe_action =
+        format!("Experience {universe} (start place {place}) was created, but setting its name and description");
+    let universe_payload = json!({ "name": name, "description": description });
+    write_json_with_retry(session, "PATCH", &universe_url, &universe_action, &universe_payload)
+        .map_err(|(_, e)| e)?;
+
+    // Also rename the root place immediately (best-effort) so it does not stay
+    // stuck as "Baseplate" or "<user>'s Place: <number>".
+    let mut root_patch = serde_json::Map::new();
+    root_patch.insert("name".into(), json!(name));
+    if !description.trim().is_empty() {
+        root_patch.insert("description".into(), json!(description));
+    }
+    let root_action = format!("Experience {universe} root place {place} rename");
+    if let Err(err) = patch_place_metadata(session, ep, place, &root_action, &root_patch) {
+        eprintln!("[rustudio-account] {err}");
+    }
+
     Ok((universe, place))
 }
 
@@ -350,6 +519,20 @@ pub(crate) fn create_place(
     universe: u64,
     name: &str,
 ) -> Result<u64> {
+    let outcome = create_place_with_description(session, ep, universe, name, "")?;
+    if let Some(warn) = outcome.patch_warning {
+        return Err(Error::new(warn));
+    }
+    Ok(outcome.place_id)
+}
+
+fn create_place_with_description(
+    session: &Session,
+    ep: &Endpoints,
+    universe: u64,
+    name: &str,
+    description: &str,
+) -> Result<CreatePlaceOutcome> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::new("Enter a name for the place"));
@@ -368,38 +551,20 @@ pub(crate) fn create_place(
     let reply = json(&text).unwrap_or_default();
     let place = created_id(&reply, "placeId", "Create place")?;
 
-    write_json(
-        session,
-        "PATCH",
-        &format!("{}/v2/places/{place}", ep.develop),
-        &format!("Place {place} was created in experience {universe}, but setting its name"),
-        json!({ "name": name }),
-    )?;
-    Ok(place)
-}
-
-pub(crate) fn rename_place(
-    session: &Session,
-    ep: &Endpoints,
-    place: u64,
-    name: &str,
-) -> Result<()> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(Error::new("Enter a name for the place"));
+    let mut patch = serde_json::Map::new();
+    patch.insert("name".into(), json!(name));
+    if !description.trim().is_empty() {
+        patch.insert("description".into(), json!(description));
     }
-    if place == 0 {
-        return Err(Error::new("Invalid place ID"));
-    }
+    let patch_action = format!("Place {place} was created in experience {universe}, but setting its name");
+    let patch_warning = patch_place_metadata(session, ep, place, &patch_action, &patch)
+        .err()
+        .map(|e| e.0);
 
-    write_json(
-        session,
-        "PATCH",
-        &format!("{}/v2/places/{place}", ep.develop),
-        &format!("Rename place {place}"),
-        json!({ "name": name }),
-    )?;
-    Ok(())
+    Ok(CreatePlaceOutcome {
+        place_id: place,
+        patch_warning,
+    })
 }
 
 fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
@@ -410,6 +575,23 @@ fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
         .ok_or_else(|| Error::new(format!("{action} succeeded but Roblox did not return a valid {field}")))
 }
 
+fn write_json_status(
+    session: &Session,
+    method: &str,
+    url: &str,
+    action: &str,
+    payload: &Value,
+) -> std::result::Result<String, (Option<u16>, Error)> {
+    let (status, text) = session
+        .send_csrf(method, url, "application/json", payload.to_string().as_bytes())
+        .map_err(|e| (None, Error::new(format!("{action} failed: {e}"))))?;
+    if !(200..300).contains(&status) {
+        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
+        return Err((Some(status), Error::new(format!("{action} returned HTTP {status}{why}"))));
+    }
+    Ok(text)
+}
+
 fn write_json(
     session: &Session,
     method: &str,
@@ -417,14 +599,7 @@ fn write_json(
     action: &str,
     payload: Value,
 ) -> Result<String> {
-    let (status, text) = session
-        .send_csrf(method, url, "application/json", payload.to_string().as_bytes())
-        .map_err(|e| Error::new(format!("{action} failed: {e}")))?;
-    if !(200..300).contains(&status) {
-        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
-        return Err(Error::new(format!("{action} returned HTTP {status}{why}")));
-    }
-    Ok(text)
+    write_json_status(session, method, url, action, &payload).map_err(|(_, e)| e)
 }
 
 /// How many group requests go out at once: enough that ~90 groups load
@@ -456,7 +631,7 @@ impl CloudApi {
         CloudApi { session, ep }
     }
 
-    pub(crate) fn get_json(&self, url: &str, what: &str) -> Result<serde_json::Value> {
+    fn get_json(&self, url: &str, what: &str) -> Result<serde_json::Value> {
         // A 429 (rate limited) is retried after 1, 2 and 4 s: the Start Page
         // asks for many group lists at once.
         let mut wait = 1;
@@ -479,6 +654,7 @@ impl CloudApi {
     fn develop_pages(&self, base: &str, what: &str) -> Result<Vec<serde_json::Value>> {
         let mut out = Vec::new();
         let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
         for _ in 0..50 {
             let sep = if base.contains('?') { '&' } else { '?' };
             let mut url = format!("{base}{sep}limit=50&sortOrder=Asc");
@@ -488,7 +664,9 @@ impl CloudApi {
             let v = self.get_json(&url, what)?;
             out.extend(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default());
             match v.get("nextPageCursor").and_then(|c| c.as_str()) {
-                Some(c) if !c.is_empty() => cursor = c.to_string(),
+                Some(c) if !c.is_empty() && seen_cursors.insert(c.to_string()) => {
+                    cursor = c.to_string();
+                }
                 _ => break,
             }
         }
@@ -640,36 +818,101 @@ impl CloudApi {
     pub fn places(&self, universe_id: u64) -> Result<Vec<CloudPlace>> {
         let base = format!("{}/v1/universes/{universe_id}/places", self.ep.develop);
         let rows = self.develop_pages(&base, "develop.roblox.com/v1/universes/{id}/places")?;
+        let mut seen = HashSet::new();
         Ok(rows
             .iter()
             .filter_map(|p| {
+                let id = p.get("id")?.as_u64()?;
+                if !seen.insert(id) {
+                    return None;
+                }
                 Some(CloudPlace {
-                    id: p.get("id")?.as_u64()?,
+                    id,
                     universe_id,
                     name: p.get("name").and_then(|n| n.as_str()).unwrap_or("Place").to_string(),
+                    description: p.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string(),
                 })
             })
             .collect())
     }
 
-    /// Returns the universe's true Start Place ID (`rootPlaceId`) from
-    /// `develop.roblox.com/v1/universes/{universe_id}`.
-    pub fn universe_root_place_id(&self, universe_id: u64) -> Result<Option<u64>> {
-        let u = self.get_json(
-            &format!("{}/v1/universes/{universe_id}", self.ep.develop),
-            "develop.roblox.com/v1/universes/{id}",
-        )?;
-        Ok(u.get("rootPlaceId").and_then(|v| v.as_u64()).filter(|&id| id > 0))
+    /// Creates a new subplace in `universe_id`, then patches its name and optional description.
+    /// Returns the created `place_id` even if the metadata PATCH fails after retries.
+    pub fn create_place(&self, universe_id: u64, name: &str, description: &str) -> Result<u64> {
+        let outcome = create_place_with_description(&self.session, &self.ep, universe_id, name, description)?;
+        if let Some(warn) = outcome.patch_warning {
+            eprintln!("[rustudio-account] {warn}");
+        }
+        Ok(outcome.place_id)
     }
 
-    /// Creates a new sub-place inside `universe_id` and sets its display name.
-    pub fn create_place(&self, universe_id: u64, name: &str) -> Result<u64> {
-        create_place(&self.session, &self.ep, universe_id, name)
+    /// Creates a new subplace in `universe_id` and returns both the created `place_id`
+    /// and any non-fatal warning if the follow-up metadata PATCH failed after retries.
+    pub fn create_place_with_outcome(
+        &self,
+        universe_id: u64,
+        name: &str,
+        description: &str,
+    ) -> Result<CreatePlaceOutcome> {
+        create_place_with_description(&self.session, &self.ep, universe_id, name, description)
     }
 
-    /// Renames an existing place (`PATCH develop.roblox.com/v2/places/{id}`).
-    pub fn rename_place(&self, place_id: u64, name: &str) -> Result<()> {
-        rename_place(&self.session, &self.ep, place_id, name)
+    /// Fetches place configuration from develop `v2/places/{place_id}`.
+    pub fn get_place_config(&self, place_id: u64) -> Result<PlaceConfig> {
+        if place_id == 0 {
+            return Err(Error::new("Invalid place ID"));
+        }
+        let url = format!("{}/v2/places/{place_id}", self.ep.develop);
+        let v = self.get_json(&url, "develop.roblox.com/v2/places/{id}")?;
+        Ok(PlaceConfig {
+            id: v.get("id").and_then(|x| x.as_u64()).unwrap_or(place_id),
+            universe_id: v.get("universeId").and_then(|x| x.as_u64()).unwrap_or(0),
+            name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            description: v.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            max_player_count: v
+                .get("maxPlayerCount")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(50),
+            allow_copying: v.get("allowCopying").and_then(|x| x.as_bool()).unwrap_or(false),
+        })
+    }
+
+    /// Updates place configuration via develop `PATCH v2/places/{place_id}`.
+    pub fn update_place(&self, place_id: u64, patch: &PlaceUpdate) -> Result<()> {
+        if place_id == 0 {
+            return Err(Error::new("Invalid place ID"));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(name) = &patch.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(Error::new("Enter a name for the place"));
+            }
+            body.insert("name".into(), json!(trimmed));
+        }
+        if let Some(description) = &patch.description {
+            body.insert("description".into(), json!(description));
+        }
+        if let Some(max_players) = patch.max_player_count {
+            if !(1..=700).contains(&max_players) {
+                return Err(Error::new("Max players must be between 1 and 700"));
+            }
+            body.insert("maxPlayerCount".into(), json!(max_players));
+        }
+        if let Some(allow_copying) = patch.allow_copying {
+            body.insert("allowCopying".into(), json!(allow_copying));
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        patch_place_metadata(
+            &self.session,
+            &self.ep,
+            place_id,
+            &format!("Update place {place_id}"),
+            &body,
+        )
     }
 
     /// Experience icons (thumbnails `v1/games/icons`, 150x150 PNG URLs).
@@ -753,11 +996,26 @@ impl CloudApi {
                 .and_then(|ps| ps.into_iter().find(|p| p.id == place_id).map(|p| p.name))
                 .unwrap_or_else(|| {
                     if place_id == origin.root_place_id {
-                        exp.name
+                        exp.name.clone()
                     } else {
                         format!("Place {place_id}")
                     }
                 });
+        }
+        if is_placeholder_place_name(&origin.name) || origin.name == format!("Place {place_id}") {
+            if let Ok(cfg) = self.get_place_config(place_id) {
+                let cfg_name = cfg.name.trim();
+                if !is_placeholder_place_name(cfg_name) {
+                    origin.name = cfg_name.to_string();
+                }
+            }
+        }
+        if place_id == origin.root_place_id {
+            if is_placeholder_place_name(&origin.name) && !is_placeholder_place_name(&exp.name) {
+                origin.name = exp.name;
+            } else if is_placeholder_place_name(&origin.experience) && !is_placeholder_place_name(&origin.name) {
+                origin.experience = origin.name.clone();
+            }
         }
         Ok(origin)
     }
@@ -834,8 +1092,16 @@ impl CloudApi {
                     })?;
                     let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let created = if r.get("createdTime").is_some() { s("createdTime") } else { s("created") };
-                    // saveType is a number there (its names aren't known yet).
-                    let kind = s("saveType");
+                    let kind = match r.get("saveType") {
+                        Some(x) if x.is_string() => x.as_str().unwrap_or("").to_string(),
+                        Some(x) => match x.as_u64() {
+                            Some(1) => "Auto".to_string(),
+                            Some(2) => "Manual".to_string(),
+                            Some(n) => n.to_string(),
+                            None => String::new(),
+                        },
+                        None => String::new(),
+                    };
                     let published = r.get("isPublished").and_then(|x| x.as_bool()).unwrap_or(false);
                     Some(VersionInfo {
                         version: num,
@@ -886,10 +1152,12 @@ impl CloudApi {
             }
         }
         let body = format!("{{\"universeId\":{universe_id}}}");
-        if let Ok((200, text)) = self.session.post_csrf(
+        let uid = self.session.profile.id.to_string();
+        if let Ok((200, text)) = self.session.post_csrf_with(
             &format!("{}/team-create-service/v1/GetCanCollaborate", self.ep.apis),
             "application/json",
             body.as_bytes(),
+            &[("robloxctx-authenticated-userid", uid.as_str())],
         ) {
             if let Some(v) = json(&text) {
                 st.can_collaborate = v.get("CanCollaborate").and_then(|b| b.as_bool());
@@ -908,6 +1176,496 @@ impl CloudApi {
             st.can_cloud_edit = v.get("canCloudEdit").and_then(|b| b.as_bool());
         }
         st
+    }
+
+    /// Enables or disables Team Create for a universe via Develop API v1
+    /// (`PATCH /v1/universes/{universeId}/teamcreate`).
+    pub fn set_team_create(&self, universe_id: u64, enabled: bool) -> Result<bool> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let url = format!("{}/v1/universes/{universe_id}/teamcreate", self.ep.develop);
+        let body = serde_json::json!({ "isEnabled": enabled }).to_string();
+        let (mut status, mut text) = self
+            .session
+            .send_csrf("PATCH", &url, "application/json", body.as_bytes())?;
+        if matches!(status, 404 | 405 | 501) {
+            if let Ok((st2, t2)) = self
+                .session
+                .send_csrf("POST", &url, "application/json", body.as_bytes())
+            {
+                status = st2;
+                text = t2;
+            }
+        }
+        if (200..300).contains(&status) {
+            Ok(enabled)
+        } else {
+            let msg = parse_roblox_error_msg(&text)
+                .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
+            Err(Error(format!("Could not update Team Create: {msg}")))
+        }
+    }
+
+    /// Lists collaborators / permissions on a universe (`GET /v2/universes/{universeId}/permissions`).
+    pub fn list_collaborators(&self, universe_id: u64) -> Result<Vec<UniverseCollaborator>> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let url = format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop);
+        let rows = match self.develop_pages(&url, "universe permissions") {
+            Ok(r) => r,
+            Err(_) => self
+                .get_json(&url, "universe permissions")?
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let mut out = Vec::new();
+        for item in &rows {
+            let get_str = |keys: &[&str]| -> String {
+                for k in keys {
+                    if let Some(val) = item.get(*k) {
+                        if let Some(s) = val.as_str() {
+                            if !s.is_empty() {
+                                return s.to_string();
+                            }
+                        } else if let Some(n) = val.as_u64() {
+                            return n.to_string();
+                        }
+                    }
+                }
+                String::new()
+            };
+            let subject_type = {
+                let s = get_str(&["subjectType", "SubjectType"]);
+                if s.is_empty() {
+                    if item.get("rolesetId").is_some() {
+                        "Roleset".to_string()
+                    } else if item.get("groupId").is_some() {
+                        "Group".to_string()
+                    } else {
+                        "User".to_string()
+                    }
+                } else {
+                    s
+                }
+            };
+            let id_str = if subject_type.eq_ignore_ascii_case("Roleset") {
+                get_str(&["rolesetId", "subjectId", "SubjectId", "groupId", "userId"])
+            } else if subject_type.eq_ignore_ascii_case("Group") {
+                get_str(&["groupId", "subjectId", "SubjectId", "rolesetId", "userId"])
+            } else {
+                get_str(&["userId", "subjectId", "SubjectId", "groupId", "rolesetId"])
+            };
+            let subject_id = id_str.parse::<u64>().unwrap_or(0);
+            let name = {
+                let s = get_str(&[
+                    "userName",
+                    "username",
+                    "subjectName",
+                    "SubjectName",
+                    "groupName",
+                    "rolesetName",
+                    "name",
+                ]);
+                if s.is_empty() {
+                    format!("{subject_type} #{subject_id}")
+                } else {
+                    s
+                }
+            };
+            let action = {
+                let s = get_str(&["action", "Action"]);
+                if s.is_empty() { "Play".to_string() } else { s }
+            };
+            if subject_id != 0 {
+                out.push(UniverseCollaborator {
+                    subject_type,
+                    subject_id,
+                    name,
+                    action,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves a Roblox username or numeric User ID to `(user_id, username)`.
+    pub fn resolve_user(&self, query: &str) -> Result<(u64, String)> {
+        let q = query.trim().trim_start_matches('@');
+        if q.is_empty() {
+            return Err(Error::new("Enter a Roblox username or User ID"));
+        }
+        if let Ok(uid) = q.parse::<u64>() {
+            let url = format!("https://users.roblox.com/v1/users/{uid}");
+            if let Ok(v) = self.get_json(&url, "user lookup") {
+                if let Some(name) = v.get("name").and_then(|s| s.as_str()) {
+                    return Ok((uid, name.to_string()));
+                }
+            }
+            return Ok((uid, format!("User {uid}")));
+        }
+        let body = serde_json::json!({
+            "usernames": [q],
+            "excludeBannedUsers": true
+        })
+        .to_string();
+        let (status, text) = self.session.post_csrf(
+            "https://users.roblox.com/v1/usernames/users",
+            "application/json",
+            body.as_bytes(),
+        )?;
+        if !(200..300).contains(&status) {
+            let msg = parse_roblox_error_msg(&text).unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(Error(format!("User lookup failed: {msg}")));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|_| Error::new("Invalid response from Roblox Users API"))?;
+        let first = v
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| Error(format!("Roblox user '{q}' not found")))?;
+        let uid = first
+            .get("id")
+            .and_then(|i| i.as_u64())
+            .ok_or_else(|| Error(format!("Roblox user '{q}' missing ID")))?;
+        let name = first
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or(q)
+            .to_string();
+        Ok((uid, name))
+    }
+
+    /// Fetches the signed-in user's Roblox friends list for instant collaborator autocomplete.
+    pub fn list_friends(&self, my_user_id: u64) -> Result<Vec<UserSearchHit>> {
+        if my_user_id == 0 {
+            return Ok(Vec::new());
+        }
+        let url = format!("https://friends.roblox.com/v1/users/{my_user_id}/friends");
+        let v = self.get_json(&url, "friends list")?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|i| i.as_u64()) else {
+                    continue;
+                };
+                let username = item
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if username.is_empty() {
+                    continue;
+                }
+                let display_name = item
+                    .get("displayName")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&username)
+                    .to_string();
+                out.push(UserSearchHit {
+                    id,
+                    username,
+                    display_name,
+                    is_friend: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Searches Roblox users by keyword (live autocomplete) + exact username match fallback.
+    pub fn search_users(
+        &self,
+        keyword: &str,
+        friend_ids: &std::collections::HashSet<u64>,
+    ) -> Result<Vec<UserSearchHit>> {
+        let q = keyword.trim().trim_start_matches('@');
+        if q.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<UserSearchHit> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // Exact numeric ID lookup
+        if let Ok(uid) = q.parse::<u64>() {
+            if let Ok((id, username)) = self.resolve_user(q) {
+                seen.insert(id);
+                out.push(UserSearchHit {
+                    id,
+                    display_name: username.clone(),
+                    username,
+                    is_friend: friend_ids.contains(&id),
+                });
+            }
+            return Ok(out);
+        }
+
+        // Exact username match first (so exact match always appears at top)
+        if !q.contains(' ') {
+            let body = serde_json::json!({
+                "usernames": [q],
+                "excludeBannedUsers": true
+            })
+            .to_string();
+            if let Ok((200..=299, text)) = self.session.post_csrf(
+                "https://users.roblox.com/v1/usernames/users",
+                "application/json",
+                body.as_bytes(),
+            ) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(|i| i.as_u64()) {
+                                let username = item
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or(q)
+                                    .to_string();
+                                let display_name = item
+                                    .get("displayName")
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&username)
+                                    .to_string();
+                                if seen.insert(id) {
+                                    out.push(UserSearchHit {
+                                        id,
+                                        username,
+                                        display_name,
+                                        is_friend: friend_ids.contains(&id),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keyword search (live player detection)
+        let mut encoded = String::with_capacity(q.len() * 3);
+        for b in q.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        let url = format!("https://users.roblox.com/v1/users/search?keyword={encoded}&limit=10");
+        if let Ok(v) = self.get_json(&url, "user search") {
+            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                for item in arr {
+                    let Some(id) = item.get("id").and_then(|i| i.as_u64()) else {
+                        continue;
+                    };
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let username = item
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if username.is_empty() {
+                        continue;
+                    }
+                    let display_name = item
+                        .get("displayName")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&username)
+                        .to_string();
+                    out.push(UserSearchHit {
+                        id,
+                        username,
+                        display_name,
+                        is_friend: friend_ids.contains(&id),
+                    });
+                }
+            }
+        }
+
+        // Sort friends first while preserving search relevance order
+        out.sort_by_key(|u| !u.is_friend);
+        out.truncate(8);
+        Ok(out)
+    }
+
+    /// Invites a Roblox user (by username or User ID) to a universe with `"Edit"` or `"Play"` access.
+    pub fn invite_collaborator(
+        &self,
+        universe_id: u64,
+        username_or_id: &str,
+        action: &str,
+    ) -> Result<UniverseCollaborator> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let (user_id, username) = self.resolve_user(username_or_id)?;
+        let body = serde_json::json!([{
+            "subjectType": "User",
+            "subjectId": user_id.to_string(),
+            "action": action,
+        }])
+        .to_string();
+
+        // Try permissions_batched first (current Studio endpoint), then fall back to /permissions
+        let urls = [
+            format!("{}/v2/universes/{universe_id}/permissions_batched", self.ep.develop),
+            format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop),
+        ];
+        let mut last_err = String::new();
+        for url in &urls {
+            match self
+                .session
+                .send_csrf("POST", url, "application/json", body.as_bytes())
+            {
+                Ok((status, _text)) if (200..300).contains(&status) => {
+                    return Ok(UniverseCollaborator {
+                        subject_type: "User".into(),
+                        subject_id: user_id,
+                        name: username,
+                        action: action.into(),
+                    });
+                }
+                Ok((status, text)) => {
+                    let msg = parse_roblox_error_msg(&text)
+                        .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
+                    last_err = msg;
+                    if !matches!(status, 404 | 405 | 501) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+
+        if (last_err.contains("PermissionResolution") || last_err.contains("cannot be granted to this subject")) && action.eq_ignore_ascii_case("Edit") {
+            Err(Error(format!(
+                "Roblox blocked Edit access for {username} (on personal games, they must be on your Roblox Friends list and age-eligible — try Play access or add them as a friend first)."
+            )))
+        } else {
+            Err(Error(format!("Could not invite {username}: {last_err}")))
+        }
+    }
+
+    pub fn update_collaborator_role(
+        &self,
+        universe_id: u64,
+        subject_type: &str,
+        subject_id: u64,
+        old_action: &str,
+        new_action: &str,
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        if old_action.eq_ignore_ascii_case(new_action) {
+            return Ok(());
+        }
+        let body = serde_json::json!([{
+            "subjectType": subject_type,
+            "subjectId": subject_id.to_string(),
+            "action": new_action,
+        }])
+        .to_string();
+        let urls = [
+            format!("{}/v2/universes/{universe_id}/permissions_batched", self.ep.develop),
+            format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop),
+        ];
+        let mut granted = false;
+        let mut last_err = String::new();
+        for url in &urls {
+            match self
+                .session
+                .send_csrf("POST", url, "application/json", body.as_bytes())
+            {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    granted = true;
+                    break;
+                }
+                Ok((status, text)) => {
+                    last_err = parse_roblox_error_msg(&text)
+                        .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
+                    if !matches!(status, 404 | 405 | 501) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if !granted {
+            return Err(Error(format!("Could not update collaborator role: {last_err}")));
+        }
+        self.remove_collaborator(universe_id, subject_type, subject_id, old_action)
+    }
+
+    /// Removes a collaborator's permission from a universe.
+    pub fn remove_collaborator(
+        &self,
+        universe_id: u64,
+        subject_type: &str,
+        subject_id: u64,
+        action: &str,
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let body = serde_json::json!([{
+            "subjectType": subject_type,
+            "subjectId": subject_id.to_string(),
+            "action": action,
+        }])
+        .to_string();
+
+        // Try permissions_batched first (current Studio endpoint), then fall back to /permissions
+        let urls = [
+            format!("{}/v2/universes/{universe_id}/permissions_batched", self.ep.develop),
+            format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop),
+        ];
+        let mut last_err = String::new();
+        for url in &urls {
+            match self
+                .session
+                .send_csrf("DELETE", url, "application/json", body.as_bytes())
+            {
+                Ok((status, _text)) if (200..300).contains(&status) => {
+                    return Ok(());
+                }
+                Ok((status, text)) => {
+                    last_err = parse_roblox_error_msg(&text)
+                        .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if subject_type == "User" && action.eq_ignore_ascii_case("Edit") {
+            let fb_url = format!(
+                "{}/v1/universes/{universe_id}/teamcreate/memberships",
+                self.ep.develop
+            );
+            let fb_body = serde_json::json!({ "userId": subject_id }).to_string();
+            if let Ok((st2, _)) = self
+                .session
+                .send_csrf("DELETE", &fb_url, "application/json", fb_body.as_bytes())
+            {
+                if (200..300).contains(&st2) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error(format!("Could not remove collaborator: {last_err}")))
     }
 
     /// Saves (Saved) or publishes (Published) the place as a new version.
@@ -933,6 +1691,126 @@ impl CloudApi {
         Ok(SaveOutcome::Saved { version })
     }
 
+    fn patch_universe_config_map(
+        &self,
+        universe_id: u64,
+        action: &str,
+        mut payload: serde_json::Map<String, Value>,
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let url = format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop);
+        let added_engine_settings = payload.contains_key("universeAvatarType")
+            && !payload.contains_key("engineAvatarSettings");
+        if added_engine_settings {
+            payload.insert("engineAvatarSettings".into(), Value::String("{}".into()));
+        }
+        let send = |body: &serde_json::Map<String, Value>| -> Result<(u16, String)> {
+            let body_json = Value::Object(body.clone()).to_string();
+            self.session
+                .send_csrf("PATCH", &url, "application/json", body_json.as_bytes())
+                .map_err(|e| Error::new(format!("{action} failed: {e}")))
+        };
+        let (status, text) = send(&payload)?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        if added_engine_settings
+            && status == 400
+            && text.to_ascii_lowercase().contains("engineavatarsettings")
+        {
+            payload.remove("engineAvatarSettings");
+            let (retry_status, retry_text) = send(&payload)?;
+            if (200..300).contains(&retry_status) {
+                return Ok(());
+            }
+            let why = error_message(&retry_text).map(|m| format!(": {m}")).unwrap_or_default();
+            return Err(Error::new(format!("{action} returned HTTP {retry_status}{why}")));
+        }
+        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
+        Err(Error::new(format!("{action} returned HTTP {status}{why}")))
+    }
+
+    /// Updates the experience's live avatar rig setting (`MorphToR6`, `MorphToR15`, or `PlayerChoice`)
+    /// via `PATCH /v2/universes/{universe_id}/configuration` so published places match
+    /// `StarterPlayer.GameSettingsAvatar` on Roblox.
+    ///
+    /// Sends a minimal payload with `"engineAvatarSettings": "{}"` to clear stale server-side
+    /// avatar settings, automatically retrying without `"engineAvatarSettings"` if Roblox
+    /// returns HTTP 400 mentioning that field.
+    pub fn set_universe_avatar_type(&self, universe_id: u64, game_avatar_type: u32) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let avatar_type = match game_avatar_type {
+            0 => "MorphToR6",
+            1 => "MorphToR15",
+            2 => "PlayerChoice",
+            _ => return Ok(()),
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("universeAvatarType".into(), Value::String(avatar_type.into()));
+        self.patch_universe_config_map(
+            universe_id,
+            &format!("Sync universe {universe_id} avatar type ({avatar_type})"),
+            payload,
+        )
+    }
+
+    /// Reads the experience's configuration (`GET {develop}/v1/universes/{universe_id}/configuration`),
+    /// merging `permissions` from `v2` when omitted by `v1` (e.g. `IsThirdPartyPurchaseAllowed`).
+    pub fn get_universe_config(&self, universe_id: u64) -> Result<serde_json::Value> {
+        let mut cfg = self.get_json(
+            &format!("{}/v1/universes/{universe_id}/configuration", self.ep.develop),
+            "universe configuration",
+        )?;
+        if cfg.get("permissions").is_none() {
+            if let Ok(v2) = self.get_json(
+                &format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop),
+                "universe configuration v2",
+            ) {
+                if let (Some(dst), Some(perms)) = (cfg.as_object_mut(), v2.get("permissions").cloned()) {
+                    dst.insert("permissions".into(), perms);
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Updates the experience's configuration by sending ONLY the fields present in `patch`
+    /// to `PATCH {develop}/v2/universes/{universe_id}/configuration`. When `patch` includes
+    /// `"universeAvatarType"`, also clears `"engineAvatarSettings"` (with automatic HTTP 400 fallback).
+    pub fn patch_universe_config(&self, universe_id: u64, patch: serde_json::Value) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        let mut payload = match patch {
+            Value::Object(updates) => updates,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(name_val) = payload.get("name") {
+            let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                return Err(Error::new("Enter a name for the experience"));
+            }
+            payload.insert("name".into(), Value::String(trimmed.to_string()));
+        }
+        self.patch_universe_config_map(
+            universe_id,
+            &format!("Update universe {universe_id} configuration"),
+            payload,
+        )
+    }
+
+    /// Reverts a place to a historical version by downloading that version's
+    /// bytes and uploading them as a new published version. Returns the new
+    /// published version number.
+    pub fn revert_place_version(&self, universe_id: u64, place_id: u64, version: u64) -> Result<u64> {
+        let (bytes, _) = self.download(place_id, Some(version))?;
+        self.upload_place(universe_id, place_id, &bytes, is_xml(&bytes), VersionType::Published)
+    }
+
     /// Uploads to an explicitly selected destination, with the requested
     /// version type. The destination has no opened version to compare.
     pub fn upload_place(
@@ -946,88 +1824,15 @@ impl CloudApi {
         upload_place(&self.session, &self.ep.apis, place_id, bytes, is_xml, vt)
     }
 
-    /// Maps `Enum.GameAvatarType` (`0` = R6, `1` = R15, `2` = PlayerChoice) to
-    /// Roblox's `universeAvatarType` configuration enum string.
-    pub fn universe_avatar_type_str(avatar_type: u32) -> Option<&'static str> {
-        match avatar_type {
-            0 => Some("MorphToR6"),
-            1 => Some("MorphToR15"),
-            2 => Some("PlayerChoice"),
-            _ => None,
-        }
-    }
-
-    /// Updates a universe's avatar type (`universeAvatarType` and, when present,
-    /// `engineAvatarSettings`) via `PATCH /v2/universes/{universeId}/configuration`,
-    /// matching Roblox Studio's `AvatarSettings::publish()`.
-    ///
-    /// Skips the PATCH when the universe configuration already matches.
-    pub fn set_universe_avatar_type(&self, universe_id: u64, avatar_type: u32) -> Result<()> {
-        if universe_id == 0 {
-            return Err(Error::new("Universe ID must be positive"));
-        }
-        let target_str = Self::universe_avatar_type_str(avatar_type)
-            .ok_or_else(|| Error::new(format!("Unsupported avatar type: {avatar_type}")))?;
-        let target_enum = avatar_type.to_string();
-
-        // Read current universe configuration best-effort so we preserve any
-        // existing `engineAvatarSettings` rules and avoid redundant PATCHes.
-        let get_url = format!("{}/v1/universes/{universe_id}/configuration", self.ep.develop);
-        let current = self.get_json(&get_url, "develop.roblox.com/v1/universes/{id}/configuration").ok();
-
-        let mut payload = serde_json::Map::new();
-        payload.insert("universeAvatarType".into(), Value::String(target_str.into()));
-
-        let mut engine_matches = true;
-        if let Some(raw) = current
-            .as_ref()
-            .and_then(|v| v.get("engineAvatarSettings"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw) {
-                let mut touched = false;
-                for key in ["AvatarBodyRules_AvatarType", "AvatarRules_AvatarType"] {
-                    if let Some(existing) = map.get_mut(key) {
-                        if existing.as_str() != Some(target_enum.as_str()) {
-                            *existing = Value::String(target_enum.clone());
-                            engine_matches = false;
-                        }
-                        touched = true;
-                    }
-                }
-                if !touched {
-                    map.insert("AvatarBodyRules_AvatarType".into(), Value::String(target_enum.clone()));
-                    engine_matches = false;
-                }
-                if let Ok(encoded) = serde_json::to_string(&Value::Object(map)) {
-                    payload.insert("engineAvatarSettings".into(), Value::String(encoded));
-                }
-            }
-        }
-
-        let current_matches = current
-            .as_ref()
-            .and_then(|v| v.get("universeAvatarType"))
-            .and_then(Value::as_str)
-            == Some(target_str);
-        if current_matches && engine_matches {
-            return Ok(());
-        }
-
-        write_json(
-            &self.session,
-            "PATCH",
-            &format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop),
-            &format!("Update experience {universe_id} avatar type"),
-            Value::Object(payload),
-        )?;
-        Ok(())
-    }
-
     /// Creates a new asset (Decal, Audio, Model, etc.) via Roblox's user-auth
     /// assets endpoint and polls the operation until it finishes, returning
     /// the new asset ID.
+    ///
+    /// For `"Image"` and `"Decal"` uploads, Roblox's Assets API requires
+    /// `assetType: "Decal"` and returns the wrapper Decal asset ID; this method
+    /// resolves the Decal via AssetDelivery and returns the underlying Image
+    /// asset ID required by `Decal.Texture`, `Texture.Texture`,
+    /// `ImageLabel.Image`, `MeshPart.TextureID`, and `SurfaceAppearance.*Map`.
     pub fn upload_asset(
         &self,
         asset_type: &str,
@@ -1038,221 +1843,61 @@ impl CloudApi {
         mime: &str,
         bytes: &[u8],
     ) -> Result<u64> {
-        let out = self.upload_asset_ex(&AssetUploadRequest {
+        upload_asset_with_data(
+            &self.session,
+            &self.ep.apis,
+            &self.ep.data,
+            &self.ep.assetdelivery,
             asset_type,
             display_name,
             description,
             group_id,
-            asset_id: None,
-            expected_price: None,
             filename,
             mime,
             bytes,
-            resolve_image_id: false,
-        })?;
-        Ok(out.asset_id)
+        )
     }
 
-    /// Creates a new asset (`POST`) or updates an existing asset (`PATCH` when
-    /// `req.asset_id` is `Some`), automatically switching to chunked
-    /// `:multipartUpload` over 7 MiB and optionally resolving the underlying
-    /// Image asset ID for `Decal` uploads.
-    pub fn upload_asset_ex(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-        let mut out = upload_asset_inner(
-            &self.session,
-            &self.ep.apis,
-            req,
-            asset_upload::MULTIPART_THRESHOLD,
-            asset_upload::MULTIPART_THRESHOLD,
-        )?;
-        if req.resolve_image_id && req.asset_type == "Decal" {
-            out.image_asset_id = self.resolve_decal_image_id(out.asset_id);
-        }
-        Ok(out)
-    }
-
-    /// Best-effort fetch of a Decal asset to extract its underlying Image asset
-    /// ID (`Texture` / `rbxassetid://`). Retries briefly right after upload.
-    pub fn resolve_decal_image_id(&self, decal_id: u64) -> Option<u64> {
-        let delays = [150u64, 300];
-        for attempt in 0..=delays.len() {
-            if let Ok((bytes, _)) = self.download(decal_id, None) {
-                if let Some(img_id) = extract_decal_image_id(&bytes, decal_id) {
-                    return Some(img_id);
-                }
-            }
-            if let Some(&ms) = delays.get(attempt) {
-                std::thread::sleep(Duration::from_millis(ms));
-            }
-        }
-        None
-    }
-
-    /// Grants an experience (`universe_id`) `"Use"` permission on one or more
-    /// assets (e.g. a newly uploaded mesh model and its child Mesh / Image /
-    /// TexturePack assets) via Roblox's `asset-permissions-api`.
-    ///
-    /// Uses the batched `PATCH /asset-permissions-api/v1/assets/permissions`
-    /// endpoint first and falls back to Studio's per-asset
-    /// `PATCH /asset-permissions-api/v1/assets/{id}/permissions` route if the
-    /// batch endpoint rejects the request shape.
-    pub fn grant_universe_asset_permissions(
+    /// Uploads an image texture to Roblox as a Decal and resolves the
+    /// underlying Image asset ID required by Roblox texture/image properties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_image(
         &self,
-        universe_id: u64,
-        asset_ids: &[u64],
-    ) -> Result<()> {
-        if universe_id == 0 {
-            return Ok(());
-        }
-        let mut unique = Vec::new();
-        for &id in asset_ids {
-            if id != 0 && !unique.contains(&id) {
-                unique.push(id);
-            }
-        }
-        if unique.is_empty() {
-            return Ok(());
-        }
-        let subject_id = universe_id.to_string();
-        let batch_url = format!("{}/asset-permissions-api/v1/assets/permissions", self.ep.apis);
-        let mut first_err: Option<Error> = None;
-        for chunk in unique.chunks(50) {
-            let requests: Vec<Value> = chunk
-                .iter()
-                .map(|&id| json!({ "assetId": id }))
-                .collect();
-            let payload = json!({
-                "subjectType": "Universe",
-                "subjectId": subject_id,
-                "action": "Use",
-                "requests": requests,
-            });
-            let (status, text) = self.session.send_csrf(
-                "PATCH",
-                &batch_url,
-                "application/json",
-                payload.to_string().as_bytes(),
-            )?;
-            if (200..300).contains(&status) {
-                continue;
-            }
-            if matches!(status, 400 | 404 | 405) {
-                for &id in chunk {
-                    let per_url = format!(
-                        "{}/asset-permissions-api/v1/assets/{id}/permissions",
-                        self.ep.apis
-                    );
-                    let per_payload = json!({
-                        "requests": [{
-                            "subjectType": "Universe",
-                            "subjectId": subject_id,
-                            "action": "Use",
-                        }]
-                    });
-                    match self.session.send_csrf(
-                        "PATCH",
-                        &per_url,
-                        "application/json",
-                        per_payload.to_string().as_bytes(),
-                    ) {
-                        Ok((s, _)) if (200..300).contains(&s) => {}
-                        Ok((s, body)) => {
-                            if first_err.is_none() {
-                                let why = error_message(&body)
-                                    .map(|m| format!(": {m}"))
-                                    .unwrap_or_default();
-                                first_err = Some(Error::new(format!(
-                                    "Grant asset {id} permission returned HTTP {s}{why}"
-                                )));
-                            }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            } else if first_err.is_none() {
-                let why = error_message(&text)
-                    .map(|m| format!(": {m}"))
-                    .unwrap_or_default();
-                first_err = Some(Error::new(format!(
-                    "Grant asset permissions returned HTTP {status}{why}"
-                )));
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        display_name: &str,
+        description: &str,
+        group_id: Option<u64>,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        self.upload_asset("Image", display_name, description, group_id, filename, mime, bytes)
     }
-}
 
-/// Parameters for [`CloudApi::upload_asset_ex`].
-#[derive(Debug, Clone)]
-pub struct AssetUploadRequest<'a> {
-    pub asset_type: &'a str,
-    pub display_name: &'a str,
-    pub description: &'a str,
-    /// Upload to a Roblox group instead of the signed-in user (create only).
-    pub group_id: Option<u64>,
-    /// Existing asset ID to update (`PATCH .../assets/{id}`). Omit to create.
-    pub asset_id: Option<u64>,
-    /// Optional `creationContext.expectedPrice` (Robux).
-    pub expected_price: Option<u64>,
-    pub filename: &'a str,
-    pub mime: &'a str,
-    pub bytes: &'a [u8],
-    /// For `Decal` uploads, fetch the created Decal to resolve its underlying
-    /// Image asset ID (`image_asset_id`).
-    pub resolve_image_id: bool,
-}
-
-/// Confirmed result of an asset upload or version update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadedAsset {
-    pub asset_id: u64,
-    pub revision_id: Option<u64>,
-    pub image_asset_id: Option<u64>,
-}
-
-/// Extracts the underlying Image asset ID from a downloaded Roblox Decal asset
-/// (XML or uncompressed binary, optionally gzipped).
-pub fn extract_decal_image_id(raw: &[u8], decal_id: u64) -> Option<u64> {
-    let owned: Vec<u8>;
-    let bytes: &[u8] = if raw.starts_with(&[0x1f, 0x8b]) {
-        use std::io::Read;
-        let mut dec = flate2::read::GzDecoder::new(raw);
-        let mut out = Vec::new();
-        if dec.read_to_end(&mut out).is_ok() {
-            owned = out;
-            &owned
-        } else {
-            raw
-        }
-    } else {
-        raw
-    };
-    let text = String::from_utf8_lossy(bytes);
-    for needle in [
-        "roblox.com/asset/?id=",
-        "roblox.com/asset?id=",
-        "rbxassetid://",
-    ] {
-        let mut rest = text.as_ref();
-        while let Some(pos) = rest.find(needle) {
-            let after = &rest[pos + needle.len()..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<u64>() {
-                if id > 0 && id != decal_id {
-                    return Some(id);
-                }
-            }
-            rest = after;
-        }
+    pub fn upload_mesh(
+        &self,
+        display_name: &str,
+        description: &str,
+        group_id: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        self.upload_asset(
+            "Mesh",
+            display_name,
+            description,
+            group_id,
+            "mesh.mesh",
+            "application/octet-stream",
+            bytes,
+        )
     }
-    None
+
+    /// Resolves a Roblox Decal asset ID to its underlying Image asset ID by
+    /// fetching the Decal payload from AssetDelivery and extracting its inner
+    /// `Texture`/`TextureContent` URI. Returns `decal_asset_id` if the asset
+    /// is already raw image data.
+    pub fn resolve_decal_image_id(&self, decal_asset_id: u64) -> Result<u64> {
+        resolve_decal_image_id_at(&self.session, &self.ep.assetdelivery, decal_asset_id)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1267,89 +1912,59 @@ pub fn upload_asset(
     mime: &str,
     bytes: &[u8],
 ) -> Result<u64> {
-    let out = upload_asset_inner(
+    upload_asset_with_data(
         session,
         apis,
-        &AssetUploadRequest {
-            asset_type,
-            display_name,
-            description,
-            group_id,
-            asset_id: None,
-            expected_price: None,
-            filename,
-            mime,
-            bytes,
-            resolve_image_id: false,
-        },
-        asset_upload::MULTIPART_THRESHOLD,
-        asset_upload::MULTIPART_THRESHOLD,
-    )?;
-    Ok(out.asset_id)
+        "https://data.roblox.com",
+        "https://assetdelivery.roblox.com",
+        asset_type,
+        display_name,
+        description,
+        group_id,
+        filename,
+        mime,
+        bytes,
+    )
 }
 
-fn is_transient_upload_status(status: u16) -> bool {
-    matches!(status, 429 | 502 | 503 | 504)
-}
-
-fn upload_retry_delay(attempt: usize) -> Duration {
-    #[cfg(test)]
-    let ms = [25u64, 50, 100, 200][attempt.min(3)];
-    #[cfg(not(test))]
-    let ms = [1000u64, 2000, 4000, 8000][attempt.min(3)];
-    Duration::from_millis(ms)
-}
-
-fn upload_asset_inner(
+#[allow(clippy::too_many_arguments)]
+fn upload_asset_with_data(
     session: &Session,
     apis: &str,
-    req: &AssetUploadRequest<'_>,
-    multipart_threshold: usize,
-    chunk_size: usize,
-) -> Result<UploadedAsset> {
-    if req.bytes.is_empty() {
-        return Err(Error::new("Asset upload: file is empty"));
-    }
-    let mut creation_context = serde_json::Map::new();
-    let (method, url, request) = if let Some(target_id) = req.asset_id {
-        if let Some(price) = req.expected_price {
-            creation_context.insert("expectedPrice".into(), json!(price));
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("assetType".into(), json!(req.asset_type));
-        obj.insert("assetId".into(), json!(target_id));
-        if !req.display_name.is_empty() {
-            obj.insert("displayName".into(), json!(req.display_name));
-        }
-        if !req.description.is_empty() {
-            obj.insert("description".into(), json!(req.description));
-        }
-        obj.insert("creationContext".into(), Value::Object(creation_context));
-        (
-            "PATCH",
-            format!("{apis}{ASSETS_PATH}/{target_id}"),
-            Value::Object(obj),
-        )
+    data_base: &str,
+    assetdelivery_base: &str,
+    asset_type: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<u64> {
+    // Roblox's /assets/user-auth/v1/assets endpoint does not accept "Image" as
+    // an assetType (it returns HTTP 400); image textures must be uploaded as
+    // "Decal" and then unwrapped to their underlying Image asset ID.
+    let is_image_upload =
+        asset_type.eq_ignore_ascii_case("Image") || asset_type.eq_ignore_ascii_case("Decal");
+    let wire_asset_type = if asset_type.eq_ignore_ascii_case("Image") {
+        "Decal"
     } else {
-        let creator = match req.group_id {
-            Some(gid) => json!({ "groupId": gid.to_string() }),
-            None => json!({ "userId": session.profile.id.to_string() }),
-        };
-        creation_context.insert("creator".into(), creator);
-        if let Some(price) = req.expected_price {
-            creation_context.insert("expectedPrice".into(), json!(price));
-        }
-        (
-            "POST",
-            format!("{apis}{ASSETS_PATH}"),
-            json!({
-                "assetType": req.asset_type,
-                "displayName": req.display_name,
-                "description": req.description,
-                "creationContext": Value::Object(creation_context),
-            }),
-        )
+        asset_type
     };
+    let creator = match group_id {
+        Some(gid) => serde_json::json!({ "groupId": gid.to_string() }),
+        None => serde_json::json!({ "userId": session.profile.id.to_string() }),
+    };
+    let request = serde_json::json!({
+        "assetType": wire_asset_type,
+        "displayName": display_name,
+        "description": description,
+        "creationContext": {
+            "creator": creator,
+            "expectedPrice": 0,
+        },
+    });
+    let (content_type, body) = asset_upload::multipart(&request, filename, mime, bytes);
     let cookie = session.cookie();
     let error = |detail: String| {
         if cookie.appears_in(&detail) || session.cookie().appears_in(&detail) {
@@ -1366,73 +1981,418 @@ fn upload_asset_inner(
         let detail = error_message(&body).unwrap_or(body);
         Err(error(format!("HTTP {status}: {}", detail.trim())))
     };
-    const MAX_RETRIES: usize = 4;
-    let initial = if req.bytes.len() > multipart_threshold {
-        asset_upload::multipart_upload_chunks(
-            session,
-            apis,
-            method,
-            &format!("{url}:multipartUpload"),
-            &request,
-            req.mime,
-            req.bytes,
-            chunk_size,
-            error,
-            check_reply,
-        )?
-    } else {
-        let (content_type, body) = asset_upload::multipart(&request, req.filename, req.mime, req.bytes);
-        let mut attempt = 0;
-        loop {
-            let (status, text) = session
-                .send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)))
-                .map_err(|e| error(e.0))?;
-            if is_transient_upload_status(status) && attempt < MAX_RETRIES {
-                std::thread::sleep(upload_retry_delay(attempt));
-                attempt += 1;
-                continue;
+    // Uploading `assetType: "Model"` via Open Cloud v1 always creates a Package
+    // (which regular accounts cannot distribute on Creator Store). For `.rbxm`/`.rbxmx`
+    // models/kits, try `Data/Upload.ashx?type=Model` first so it publishes as a standard
+    // distributable Model, falling back to v1 if needed.
+    if asset_type.eq_ignore_ascii_case("Mesh") {
+        return upload_mesh_legacy_at(session, data_base, display_name, description, group_id, bytes);
+    }
+    if asset_type == "Model" && matches!(mime, "model/x-rbxm" | "model/x-rbxmx" | "application/octet-stream") {
+        match upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
+            Ok(id) => return Ok(id),
+            Err(legacy_err) => {
+                let reason = if cookie.appears_in(&legacy_err.0) || session.cookie().appears_in(&legacy_err.0) {
+                    "redacted"
+                } else {
+                    legacy_err.0.as_str()
+                };
+                eprintln!(
+                    "[rustudio-account] Warn: legacy Upload.ashx model upload failed ({reason}); falling back to Open Cloud v1"
+                );
             }
-            break check_reply(status, text)?;
         }
-    };
+    }
+    let url = format!("{apis}{ASSETS_PATH}");
+    let (status, text) = session
+        .send_csrf_with_timeout("POST", &url, &content_type, &body, Some(Duration::from_secs(120)))
+        .map_err(|e| error(e.0))?;
+    if asset_type == "Animation" && (400..500).contains(&status) && status != 401 {
+        return upload_animation_legacy_at(session, data_base, display_name, description, group_id, bytes)
+            .or_else(|legacy_err| {
+                let detail = error_message(&text).unwrap_or(text);
+                let primary_short: String = detail.trim().chars().take(140).collect();
+                Err(error(format!(
+                    "HTTP {status}: {primary_short} (legacy fallback failed: {})",
+                    legacy_err.0
+                )))
+            });
+    }
+    let initial = check_reply(status, text)?;
     let operation = asset_upload::wait_for_operation(
         &initial,
         &format!("{apis}{OPERATIONS_PATH}"),
-        |poll_url| {
-            let mut attempt = 0;
-            loop {
-                match session.get_with_timeout(poll_url, Some(Duration::from_secs(20))) {
-                    Ok((status, _)) if is_transient_upload_status(status) && attempt < MAX_RETRIES => {
-                        std::thread::sleep(upload_retry_delay(attempt));
-                        attempt += 1;
-                    }
-                    Ok((status, body)) => return check_reply(status, body),
-                    Err(_) if attempt < MAX_RETRIES => {
-                        std::thread::sleep(upload_retry_delay(attempt));
-                        attempt += 1;
-                    }
-                    Err(e) => return Err(error(e.0)),
-                }
-            }
+        |url| {
+            let (status, body) = session
+                .get_with_timeout(url, Some(Duration::from_secs(20)))
+                .map_err(|e| error(e.0))?;
+            check_reply(status, body)
         },
         error,
     )?;
-    let parse_u64 = |ptr: &str| {
-        operation
-            .pointer(ptr)
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-            .filter(|v| *v > 0)
-    };
-    let asset_id = parse_u64("/response/assetId")
-        .or_else(|| parse_u64("/response/id"))
-        .or(req.asset_id)
+    let asset_id = operation
+        .pointer("/response/assetId")
+        .or_else(|| operation.pointer("/response/id"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Asset upload: completed operation has no valid assetId"))?;
-    let revision_id = parse_u64("/response/revisionId");
-    Ok(UploadedAsset {
-        asset_id,
-        revision_id,
-        image_asset_id: None,
-    })
+    if is_image_upload {
+        if let Ok(image_id) = resolve_decal_image_id_at(session, assetdelivery_base, asset_id) {
+            if image_id > 0 {
+                return Ok(image_id);
+            }
+        }
+    }
+    Ok(asset_id)
+}
+
+/// Extracts the underlying Roblox Image asset ID from a Roblox Decal XML or
+/// binary asset payload (handling optional gzip compression and UTF-8 BOM).
+/// Returns `None` when `bytes` are already raw image bytes (PNG/JPEG/WebP/GIF/BMP)
+/// or contain no inner image asset URI.
+pub fn extract_image_id_from_decal_bytes(bytes: &[u8]) -> Option<u64> {
+    let owned;
+    let data: &[u8] = if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            owned = out;
+            &owned
+        } else {
+            bytes
+        }
+    } else {
+        bytes
+    };
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    // Raw image payloads are already Image assets, not Decal wrappers.
+    let is_raw_image = data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || data.starts_with(b"GIF8")
+        || data.starts_with(b"BM");
+    if is_raw_image {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(data);
+    // 1. Prefer explicit XML <url>...</url> and <uri>...</uri> elements.
+    for (open, close) in [("<url>", "</url>"), ("<uri>", "</uri>")] {
+        let mut rest = text.as_ref();
+        while let Some(idx) = rest.find(open) {
+            let after = &rest[idx + open.len()..];
+            if let Some(end) = after.find(close) {
+                let inner = after[..end].trim();
+                if let Some(id) = parse_asset_id_from_uri(inner) {
+                    return Some(id);
+                }
+                rest = &after[end + close.len()..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 2. Fallback scan (handles binary RBXM Decal assets or non-standard XML).
+    find_asset_id_in_text(&text)
+}
+
+fn parse_asset_id_from_uri(uri: &str) -> Option<u64> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id > 0 {
+            return Some(id);
+        }
+    }
+    find_asset_id_in_text(trimmed)
+}
+
+fn find_asset_id_in_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let parse_leading_u64 = |s: &str| -> Option<u64> {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok().filter(|&id| id > 0)
+    };
+
+    if let Some(pos) = lower.find("rbxassetid://") {
+        if let Some(id) = parse_leading_u64(&lower[pos + "rbxassetid://".len()..]) {
+            return Some(id);
+        }
+    }
+    for marker in ["asset/?", "asset?"] {
+        let mut search = lower.as_str();
+        while let Some(pos) = search.find(marker) {
+            let query = &search[pos + marker.len()..];
+            let query_end = query
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'' | '\0'))
+                .unwrap_or(query.len());
+            let q = &query[..query_end];
+            let normalized = q.replace("&amp;", "&");
+            for param in normalized.split('&') {
+                if let Some(val) = param.strip_prefix("id=") {
+                    if let Some(id) = parse_leading_u64(val) {
+                        return Some(id);
+                    }
+                }
+            }
+            search = &query[query_end..];
+        }
+    }
+    None
+}
+
+fn resolve_decal_image_id_at(
+    session: &Session,
+    assetdelivery_base: &str,
+    decal_asset_id: u64,
+) -> Result<u64> {
+    let url = format!("{assetdelivery_base}/v2/assetId/{decal_asset_id}");
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+        }
+        let (status, text) = match session.get_with_timeout(&url, Some(Duration::from_secs(15))) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if !(200..300).contains(&status) {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned HTTP {status}"
+            )));
+            if matches!(status, 404 | 409 | 429) || status >= 500 {
+                continue;
+            }
+            break;
+        }
+        let Some(v) = json(&text) else {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned non-JSON"
+            )));
+            continue;
+        };
+        let Some(location) = v.pointer("/locations/0/location").and_then(Value::as_str) else {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned no download location"
+            )));
+            continue;
+        };
+        let (dl_status, bytes) = match session.fetch_bytes(location, false) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if !(200..300).contains(&dl_status) {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} CDN fetch returned HTTP {dl_status}"
+            )));
+            continue;
+        }
+        if let Some(image_id) = extract_image_id_from_decal_bytes(&bytes) {
+            return Ok(image_id);
+        }
+        return Ok(decal_asset_id);
+    }
+    Err(last_err.unwrap_or_else(|| Error::new(format!("Could not resolve Decal {decal_asset_id}"))))
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut encoded = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Legacy fallback for uploading Animation assets via `data.roblox.com/Data/Upload.ashx`.
+pub fn upload_animation_legacy(
+    session: &Session,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_animation_legacy_at(
+        session,
+        "https://data.roblox.com",
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_legacy_asset_at(
+    session: &Session,
+    data_base: &str,
+    legacy_type: &str,
+    allow_comments: bool,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    let comments = if allow_comments { "True" } else { "False" };
+    let mut url = format!(
+        "{data_base}/Data/Upload.ashx?assetid=0&type={legacy_type}&name={}&description={}&ispublic=False&allowComments={comments}",
+        url_encode_query(display_name),
+        url_encode_query(description),
+    );
+    if let Some(gid) = group_id {
+        url.push_str(&format!("&groupId={gid}"));
+    }
+    let (status, text) = session
+        .send_csrf_with_timeout_and_user_agent(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+            Some(crate::session::ROBLOX_WININET_USER_AGENT),
+        )
+        .map_err(|e| Error::new(format!("{legacy_type} legacy upload failed: {}", e.0)))?;
+    if !(200..300).contains(&status) {
+        let detail = error_message(&text).unwrap_or(text);
+        return Err(Error::new(format!("{legacy_type} legacy upload HTTP {status}: {}", detail.trim())));
+    }
+    let trimmed = text.trim();
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id > 0 {
+            return Ok(id);
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(id) = v
+            .get("AssetId")
+            .or_else(|| v.get("assetId"))
+            .or_else(|| v.get("id"))
+            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+        {
+            if id > 0 {
+                return Ok(id);
+            }
+        }
+    }
+    Err(Error::new(format!("{legacy_type} legacy upload returned no valid assetId")))
+}
+
+fn upload_model_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Model",
+        true,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_mesh_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Mesh",
+        false,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_animation_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    let cookie = session.cookie();
+    let error = |detail: String| {
+        if cookie.appears_in(&detail) || session.cookie().appears_in(&detail) {
+            Error::new("Legacy animation upload failed")
+        } else {
+            let detail: String = detail.chars().take(300).collect();
+            Error::new(format!("Legacy animation upload: {detail}"))
+        }
+    };
+    let mut url = format!(
+        "{data_base}/Data/Upload.ashx?assetid=0&type=Animation&name={}&description={}&ispublic=False&allowComments=False",
+        url_encode_query(display_name),
+        url_encode_query(description),
+    );
+    if let Some(gid) = group_id {
+        url.push_str(&format!("&groupId={gid}"));
+    }
+    let (status, body) = session
+        .send_csrf_with_timeout(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+        )
+        .map_err(|e| error(e.0))?;
+    if !(200..300).contains(&status) {
+        let detail = error_message(&body).unwrap_or(body);
+        return Err(error(format!("HTTP {status}: {}", detail.trim())));
+    }
+    let trimmed = body.trim();
+    let asset_id = trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                v.as_u64()
+                    .or_else(|| {
+                        v.get("assetId")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+                    .or_else(|| {
+                        v.get("id")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+            })
+        })
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            error(format!(
+                "unexpected response: {}",
+                trimmed.chars().take(120).collect::<String>()
+            ))
+        })?;
+    Ok(asset_id)
 }
 
 pub(crate) fn upload_place(
@@ -1516,7 +2476,7 @@ pub(crate) fn upload_place(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Place Publishing: completed operation has no valid revisionId"))?;
-    if operation.pointer("/response/isPublished").and_then(Value::as_bool) != Some(published) {
+    if operation.pointer("/response/isPublished").and_then(Value::as_bool).unwrap_or(false) != published {
         return Err(Error::new(format!(
             "Place Publishing: revision {version} did not confirm isPublished={published}"
         )));
@@ -1632,7 +2592,8 @@ impl Default for PlaceCache {
 }
 
 fn is_xml(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"<roblox") && !bytes.starts_with(b"<roblox!")
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).trim_ascii_start();
+    !bytes.starts_with(b"<roblox!") && !trimmed.starts_with(b"<roblox!")
 }
 
 impl PlaceCache {
@@ -1738,6 +2699,208 @@ impl PlaceCache {
         std::fs::create_dir_all(&self.root)?;
         std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
         Ok(())
+    }
+
+    /// Updates cached place and/or experience names in `recent.json` (preserving
+    /// existing order and `opened_at`) and in any matching cached `origin.json`.
+    pub fn update_name(
+        &self,
+        place_id: u64,
+        universe_id: u64,
+        new_place_name: Option<&str>,
+        new_experience_name: Option<&str>,
+    ) -> Result<()> {
+        let place_name = new_place_name.map(str::trim).filter(|s| !s.is_empty());
+        let exp_name = new_experience_name.map(str::trim).filter(|s| !s.is_empty());
+        if place_name.is_none() && exp_name.is_none() {
+            return Ok(());
+        }
+
+        let mut origin_ids_to_sync = Vec::new();
+        if place_id > 0 {
+            origin_ids_to_sync.push(place_id);
+        }
+
+        let mut list = self.recent();
+        let mut recent_changed = false;
+        for entry in &mut list {
+            let mut entry_changed = false;
+            if let Some(exp) = exp_name {
+                if universe_id > 0 && entry.origin.universe_id == universe_id {
+                    if entry.origin.experience != exp {
+                        entry.origin.experience = exp.to_string();
+                        entry_changed = true;
+                    }
+                    if place_name.is_none()
+                        && entry.origin.root_place_id > 0
+                        && entry.origin.place_id == entry.origin.root_place_id
+                        && entry.origin.name != exp
+                    {
+                        entry.origin.name = exp.to_string();
+                        entry_changed = true;
+                    }
+                }
+            }
+            if let Some(name) = place_name {
+                if place_id > 0 && entry.origin.place_id == place_id && entry.origin.name != name {
+                    entry.origin.name = name.to_string();
+                    entry_changed = true;
+                }
+            }
+            if entry_changed {
+                recent_changed = true;
+                if entry.origin.place_id > 0 && !origin_ids_to_sync.contains(&entry.origin.place_id) {
+                    origin_ids_to_sync.push(entry.origin.place_id);
+                }
+            }
+        }
+
+        if recent_changed {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
+        }
+
+        for pid in origin_ids_to_sync {
+            let origin_path = self.dir(pid).join("origin.json");
+            let Ok(text) = std::fs::read_to_string(&origin_path) else {
+                continue;
+            };
+            let Ok(mut origin) = serde_json::from_str::<CloudOrigin>(&text) else {
+                continue;
+            };
+            let mut changed = false;
+            if let Some(exp) = exp_name {
+                if universe_id > 0 && origin.universe_id == universe_id {
+                    if origin.experience != exp {
+                        origin.experience = exp.to_string();
+                        changed = true;
+                    }
+                    if place_name.is_none()
+                        && origin.root_place_id > 0
+                        && origin.place_id == origin.root_place_id
+                        && origin.name != exp
+                    {
+                        origin.name = exp.to_string();
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(name) = place_name {
+                if place_id > 0 && origin.place_id == place_id && origin.name != name {
+                    origin.name = name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::write(&origin_path, serde_json::to_string_pretty(&origin)?);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Syncs cached `recent.json` and matching `origin.json` entries from a freshly
+    /// fetched list of [`Experience`] records (preserving order and `opened_at`).
+    /// Backfills missing `root_place_id` values on legacy entries and updates root-place
+    /// names whenever the authoritative experience name is non-placeholder.
+    pub fn sync_experience_names(&self, experiences: &[Experience]) -> Result<bool> {
+        use std::collections::HashMap;
+        let by_universe: HashMap<u64, (&str, Option<u64>)> = experiences
+            .iter()
+            .filter_map(|e| {
+                let name = e.name.trim();
+                if e.id == 0 || name.is_empty() {
+                    None
+                } else {
+                    Some((e.id, (name, e.root_place_id)))
+                }
+            })
+            .collect();
+        if by_universe.is_empty() {
+            return Ok(false);
+        }
+
+        let mut list = self.recent();
+        let mut recent_changed = false;
+        let mut synced_place_ids: Vec<(u64, String, Option<String>, Option<u64>)> = Vec::new();
+
+        for entry in &mut list {
+            let Some(&(exp_name, root_place_id)) = by_universe.get(&entry.origin.universe_id) else {
+                continue;
+            };
+            let mut entry_changed = false;
+            if entry.origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id.filter(|&r| r > 0) {
+                    entry.origin.root_place_id = rid;
+                    entry_changed = true;
+                }
+            }
+            if entry.origin.experience != exp_name {
+                entry.origin.experience = exp_name.to_string();
+                entry_changed = true;
+            }
+            let is_root = (entry.origin.root_place_id > 0
+                && entry.origin.place_id == entry.origin.root_place_id)
+                || root_place_id == Some(entry.origin.place_id);
+            let mut new_place_name = None;
+            if is_root
+                && !is_placeholder_place_name(exp_name)
+                && is_placeholder_place_name(&entry.origin.name)
+                && entry.origin.name != exp_name
+            {
+                entry.origin.name = exp_name.to_string();
+                new_place_name = Some(exp_name.to_string());
+                entry_changed = true;
+            }
+            if entry_changed {
+                recent_changed = true;
+                if entry.origin.place_id > 0 {
+                    synced_place_ids.push((
+                        entry.origin.place_id,
+                        exp_name.to_string(),
+                        new_place_name,
+                        root_place_id.filter(|&r| r > 0),
+                    ));
+                }
+            }
+        }
+
+        if recent_changed {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
+        }
+
+        for (pid, exp_name, new_place_name, root_place_id) in synced_place_ids {
+            let origin_path = self.dir(pid).join("origin.json");
+            let Ok(text) = std::fs::read_to_string(&origin_path) else {
+                continue;
+            };
+            let Ok(mut origin) = serde_json::from_str::<CloudOrigin>(&text) else {
+                continue;
+            };
+            let mut changed = false;
+            if origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id {
+                    origin.root_place_id = rid;
+                    changed = true;
+                }
+            }
+            if origin.experience != exp_name {
+                origin.experience = exp_name;
+                changed = true;
+            }
+            if let Some(pname) = new_place_name {
+                if origin.name != pname {
+                    origin.name = pname;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::write(&origin_path, serde_json::to_string_pretty(&origin)?);
+            }
+        }
+
+        Ok(recent_changed)
     }
 }
 
@@ -1956,7 +3119,11 @@ mod tests {
     #[test]
     fn creation_configures_metadata_and_reports_partial_failure() {
         let server = MockServer::start(Arc::new(|req: &MockRequest| {
-            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let body: Value = if req.body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&req.body).unwrap()
+            };
             match (req.method.as_str(), req.path.as_str()) {
                 ("POST", "/apis/universes/v1/universes/create" | "/apis/universes/v1/universes/create?groupId=314") => {
                     assert_eq!(body, json!({ "templatePlaceId": 95206881 }));
@@ -1966,6 +3133,10 @@ mod tests {
                     MockReply::json(200, r#"{"universeId":42,"rootPlaceId":100}"#)
                 }
                 ("PATCH", "/develop/v2/universes/42/configuration") => {
+                    assert_eq!(body, json!({ "name": "New experience", "description": "Test" }));
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/100") => {
                     assert_eq!(body, json!({ "name": "New experience", "description": "Test" }));
                     MockReply::json(200, "{}")
                 }
@@ -1991,40 +3162,12 @@ mod tests {
         assert!(err.0.contains("Place 101 was created in experience 42"));
         assert!(err.0.contains("Name rejected"));
         let requests = server.requests();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 11);
         for req in &requests[1..] {
-            assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
+            if req.method != "GET" {
+                assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
+            }
         }
-    }
-
-    #[test]
-    fn rename_place_updates_name_and_validates_inputs() {
-        let server = MockServer::start(Arc::new(|req| {
-            if req.header("x-csrf-token") != Some("mock-token") {
-                return MockReply::json(403, "{}").with_header("x-csrf-token", "mock-token");
-            }
-            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            match (req.method.as_str(), req.path.as_str()) {
-                ("PATCH", "/develop/v2/places/101") => {
-                    assert_eq!(body, json!({ "name": "Boss Arena" }));
-                    MockReply::json(200, r#"{"id":101,"name":"Boss Arena"}"#)
-                }
-                ("POST", "/apis/universes/v1/user/universes/42/places") => {
-                    MockReply::json(200, r#"{"placeId":102}"#)
-                }
-                ("PATCH", "/develop/v2/places/102") => {
-                    assert_eq!(body, json!({ "name": "Lobby" }));
-                    MockReply::json(200, r#"{"id":102,"name":"Lobby"}"#)
-                }
-                _ => MockReply::json(404, "{}"),
-            }
-        }))
-        .unwrap();
-        let a = api(&server, None);
-        assert!(a.rename_place(101, "   ").is_err());
-        assert!(a.rename_place(0, "Lobby").is_err());
-        a.rename_place(101, "  Boss Arena  ").unwrap();
-        assert_eq!(a.create_place(42, "  Lobby  ").unwrap(), 102);
     }
 
     #[test]
@@ -2216,482 +3359,973 @@ mod tests {
     }
 
     #[test]
-    fn set_universe_avatar_type_patches_legacy_and_engine_avatar_settings() {
-        // 1. Legacy universe config (no engineAvatarSettings): patches universeAvatarType = MorphToR6.
-        let s1 = MockServer::start(Arc::new(|r| match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/develop/v1/universes/42/configuration") => {
-                MockReply::json(200, r#"{"id":42,"universeAvatarType":"MorphToR15"}"#)
+    fn set_universe_avatar_type_sends_minimal_patch_and_retries_on_engine_avatar_settings_400() {
+        let s = MockServer::start(Arc::new(|r| {
+            assert_eq!(r.method, "PATCH");
+            assert_eq!(r.path, "/develop/v2/universes/28220420/configuration");
+            let body: Value = serde_json::from_slice(&r.body).expect("json body");
+            if body.get("engineAvatarSettings").is_some() {
+                assert_eq!(body, json!({ "universeAvatarType": "MorphToR6", "engineAvatarSettings": "{}" }));
+                MockReply::json(400, r#"{"errors":[{"code":1,"message":"Invalid engineAvatarSettings"}]}"#)
+            } else {
+                assert_eq!(body, json!({ "universeAvatarType": "MorphToR6" }));
+                MockReply::json(200, "{}")
             }
-            ("PATCH", "/develop/v2/universes/42/configuration") => {
-                MockReply::json(200, r#"{"id":42,"universeAvatarType":"MorphToR6"}"#)
-            }
-            _ => MockReply::json(404, "{}"),
-        }))
-        .unwrap();
-        api(&s1, None).set_universe_avatar_type(42, 0).unwrap();
-        let reqs1 = s1.requests();
-        assert_eq!(reqs1.len(), 2);
-        let body1: Value = serde_json::from_slice(&reqs1[1].body).unwrap();
-        assert_eq!(body1["universeAvatarType"], "MorphToR6");
-        assert!(body1.get("engineAvatarSettings").is_none());
-
-        // 2. Modern universe config with engineAvatarSettings: updates both universeAvatarType
-        //    and engineAvatarSettings while preserving other keys.
-        let s2 = MockServer::start(Arc::new(|r| match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/develop/v1/universes/77/configuration") => {
-                let engine = serde_json::json!({
-                    "AvatarSettings_RulesSchemaVersion": "3",
-                    "AvatarBodyRules_AvatarType": "1",
-                    "AvatarBodyRules_ScaleMode": "1",
-                })
-                .to_string();
-                MockReply::json(
-                    200,
-                    &serde_json::json!({
-                        "id": 77,
-                        "universeAvatarType": "MorphToR15",
-                        "engineAvatarSettings": engine,
-                    })
-                    .to_string(),
-                )
-            }
-            ("PATCH", "/develop/v2/universes/77/configuration") => MockReply::json(200, r#"{"id":77}"#),
-            _ => MockReply::json(404, "{}"),
-        }))
-        .unwrap();
-        api(&s2, None).set_universe_avatar_type(77, 0).unwrap();
-        let reqs2 = s2.requests();
-        assert_eq!(reqs2.len(), 2);
-        let body2: Value = serde_json::from_slice(&reqs2[1].body).unwrap();
-        assert_eq!(body2["universeAvatarType"], "MorphToR6");
-        let engine2: Value = serde_json::from_str(body2["engineAvatarSettings"].as_str().unwrap()).unwrap();
-        assert_eq!(engine2["AvatarBodyRules_AvatarType"], "0");
-        assert_eq!(engine2["AvatarBodyRules_ScaleMode"], "1");
-        assert_eq!(engine2["AvatarSettings_RulesSchemaVersion"], "3");
-
-        // 3. Already matching universe config: skips redundant PATCH.
-        let s3 = MockServer::start(Arc::new(|r| match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/develop/v1/universes/99/configuration") => {
-                let engine = serde_json::json!({
-                    "AvatarBodyRules_AvatarType": "0",
-                })
-                .to_string();
-                MockReply::json(
-                    200,
-                    &serde_json::json!({
-                        "id": 99,
-                        "universeAvatarType": "MorphToR6",
-                        "engineAvatarSettings": engine,
-                    })
-                    .to_string(),
-                )
-            }
-            _ => MockReply::json(500, "{}"),
-        }))
-        .unwrap();
-        api(&s3, None).set_universe_avatar_type(99, 0).unwrap();
-        assert_eq!(s3.requests().len(), 1);
+        })).unwrap();
+        let a = api(&s, None);
+        assert!(a.set_universe_avatar_type(0, 0).is_err());
+        assert!(s.requests().is_empty());
+        a.set_universe_avatar_type(28220420, 0).expect("retry without engineAvatarSettings");
+        assert_eq!(s.requests().len(), 2);
     }
 
     #[test]
-    fn extract_decal_image_id_handles_xml_gzip_and_rbxassetid() {
-        let xml = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=987654321</url></Content></Properties></Item></roblox>"#;
-        assert_eq!(extract_decal_image_id(xml, 111), Some(987654321));
-        assert_eq!(extract_decal_image_id(xml, 987654321), None);
-
-        let rbxasset = b"\x00\x01rbxassetid://445566\x00";
-        assert_eq!(extract_decal_image_id(rbxasset, 111), Some(445566));
-
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-        use std::io::Write;
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(xml).unwrap();
-        let gz_bytes = gz.finish().unwrap();
-        assert_eq!(extract_decal_image_id(&gz_bytes, 111), Some(987654321));
-
-        assert_eq!(extract_decal_image_id(b"no asset id here", 111), None);
+    fn patch_universe_config_sends_only_patch_fields_without_v1_get() {
+        let s = MockServer::start(Arc::new(|r| {
+            assert_eq!(r.method, "PATCH");
+            assert_eq!(r.path, "/develop/v2/universes/28220420/configuration");
+            let body: Value = serde_json::from_slice(&r.body).expect("json body");
+            assert_eq!(
+                body,
+                json!({
+                    "name": "My Game",
+                    "universeAvatarType": "MorphToR6",
+                    "engineAvatarSettings": "{}",
+                }),
+            );
+            MockReply::json(200, "{}")
+        })).unwrap();
+        api(&s, None)
+            .patch_universe_config(28220420, json!({ "name": "My Game", "universeAvatarType": "MorphToR6" }))
+            .expect("minimal patch");
+        assert_eq!(s.requests().len(), 1);
     }
 
     #[test]
-    fn upload_asset_create_decal_resolves_image_id_and_handles_csrf_and_group() {
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let base_ref = base_holder.clone();
-        let server = MockServer::start(Arc::new(move |r| {
-            match (r.method.as_str(), r.path.as_str()) {
-                ("POST", "/apis/assets/user-auth/v1/assets") if r.header("x-csrf-token") != Some("asset-csrf") => {
-                    MockReply::json(403, "{}").with_header("x-csrf-token", "asset-csrf")
-                }
-                ("POST", "/apis/assets/user-auth/v1/assets") => {
-                    MockReply::json(202, r#"{"path":"operations/op-decal-1"}"#)
-                }
-                ("GET", "/apis/assets/user-auth/v1/operations/op-decal-1") => {
-                    if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                        MockReply::json(200, r#"{"done":false}"#)
-                    } else {
-                        MockReply::json(
-                            200,
-                            r#"{"done":true,"response":{"assetId":"555001","revisionId":"1"}}"#,
-                        )
+    fn cloud_api_create_place_posts_and_patches_name_and_optional_description() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/user/universes/42/places") => {
+                    assert_eq!(body, json!({ "templatePlaceId": 95206881 }));
+                    if req.header("x-csrf-token").is_none() {
+                        return MockReply::json(403, "{}").with_header("x-csrf-token", "tok-place");
                     }
+                    MockReply::json(200, r#"{"placeId":555}"#)
                 }
-                ("GET", "/assetdelivery/v2/assetId/555001") => {
-                    let base = base_ref.lock().unwrap().clone();
-                    MockReply::json(
-                        200,
-                        &json!({"locations":[{"location": format!("{base}/cdn/decal-555001")}]}).to_string(),
-                    )
-                    .with_header("roblox-assetversionnumber", "1")
+                ("PATCH", "/develop/v2/places/555") => {
+                    assert_eq!(req.header("x-csrf-token"), Some("tok-place"));
+                    MockReply::json(200, "{}")
                 }
-                ("GET", "/cdn/decal-555001") => MockReply {
-                    status: 200,
-                    headers: vec![("Content-Type".into(), "application/xml".into())],
-                    body: b"<roblox version=\"4\"><Item class=\"Decal\"><Properties><Content name=\"Texture\"><url>http://www.roblox.com/asset/?id=555000</url></Content></Properties></Item></roblox>".to_vec(),
-                },
                 _ => MockReply::json(404, "{}"),
             }
         }))
         .unwrap();
-        *base_holder.lock().unwrap() = server.base.clone();
-
         let a = api(&server, None);
-        let out = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "Test Icon",
-                description: "desc",
-                group_id: Some(777),
-                asset_id: None,
-                expected_price: Some(0),
-                filename: "icon.png",
-                mime: "image/png",
-                bytes: b"\x89PNG\r\n\x1a\nfake",
-                resolve_image_id: true,
-            })
-            .unwrap();
-        assert_eq!(
-            out,
-            UploadedAsset {
-                asset_id: 555001,
-                revision_id: Some(1),
-                image_asset_id: Some(555000),
-            }
-        );
+
+        assert!(a.create_place(42, "   ", "desc").is_err());
+        assert!(a.create_place(0, "Lobby", "desc").is_err());
+        assert!(server.requests().is_empty());
+
+        let id1 = a.create_place(42, "Lobby", "Main hub area").unwrap();
+        assert_eq!(id1, 555);
+        let id2 = a.create_place(42, "Arena", "   ").unwrap();
+        assert_eq!(id2, 555);
 
         let reqs = server.requests();
-        // 403 CSRF challenge + POST retry + 2 GET polls + assetdelivery descriptor + CDN download
-        let post_retry = &reqs[1];
-        assert_eq!(post_retry.header("x-csrf-token"), Some("asset-csrf"));
-        assert_eq!(
-            multipart_request(post_retry),
-            json!({
-                "assetType": "Decal",
-                "displayName": "Test Icon",
-                "description": "desc",
-                "creationContext": {
-                    "creator": { "groupId": "777" },
-                    "expectedPrice": 0,
-                }
-            })
-        );
+        let patches: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.method == "PATCH" && r.path == "/develop/v2/places/555")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0], json!({ "name": "Lobby", "description": "Main hub area" }));
+        assert_eq!(patches[1], json!({ "name": "Arena" }));
     }
 
     #[test]
-    fn upload_asset_patch_updates_existing_model_version() {
-        let server = MockServer::start(Arc::new(|r| match (r.method.as_str(), r.path.as_str()) {
-            ("PATCH", "/apis/assets/user-auth/v1/assets/888001") => MockReply::json(
-                200,
-                r#"{"done":true,"response":{"assetId":"888001","revisionId":"4"}}"#,
-            ),
-            _ => MockReply::json(404, "{}"),
-        }))
-        .unwrap();
-        let a = api(&server, None);
-        let out = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Model",
-                display_name: "Updated Prop",
-                description: "",
-                group_id: None,
-                asset_id: Some(888001),
-                expected_price: None,
-                filename: "prop.rbxm",
-                mime: "model/x-rbxm",
-                bytes: b"<roblox!fake-model",
-                resolve_image_id: false,
-            })
-            .unwrap();
-        assert_eq!(
-            out,
-            UploadedAsset {
-                asset_id: 888001,
-                revision_id: Some(4),
-                image_asset_id: None,
-            }
-        );
-        let req = &server.requests()[0];
-        assert_eq!(req.method, "PATCH");
-        assert_eq!(
-            multipart_request(req),
-            json!({
-                "assetType": "Model",
-                "assetId": 888001,
-                "displayName": "Updated Prop",
-                "creationContext": {}
-            })
-        );
-    }
-
-    #[test]
-    fn upload_asset_chunked_multipart_flow() {
-        let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let base_ref = base_holder.clone();
-        let uploaded_chunks: Arc<Mutex<Vec<(usize, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
-        let chunks_ref = uploaded_chunks.clone();
-        let completed_etags: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let etags_ref = completed_etags.clone();
-
-        let server = MockServer::start(Arc::new(move |r| {
-            let base = base_ref.lock().unwrap().clone();
-            match (r.method.as_str(), r.path.as_str()) {
-                ("POST", "/apis/assets/user-auth/v1/assets:multipartUpload") => {
-                    let body: Value = serde_json::from_slice(&r.body).unwrap();
-                    let plan = body["file"]["chunkPlan"].as_array().unwrap();
-                    assert_eq!(plan.len(), 3);
-                    let mut start = 0usize;
-                    let mut urls = Vec::new();
-                    for (idx, len) in plan.iter().enumerate() {
-                        let l = len.as_u64().unwrap() as usize;
-                        urls.push(json!({
-                            "httpVerb": "PUT",
-                            "url": format!("{base}/s3/chunk/{}", idx + 1),
-                            "chunkNum": idx + 1,
-                            "contentStart": start,
-                            "contentLength": l,
-                        }));
-                        start += l;
-                    }
-                    MockReply::json(
-                        200,
-                        &json!({
-                            "operationPath": "operations/mp-op-1",
-                            "uploadUrls": urls,
-                        })
-                        .to_string(),
-                    )
-                }
-                ("PUT", p) if p.starts_with("/s3/chunk/") => {
-                    let num: usize = p.strip_prefix("/s3/chunk/").unwrap().parse().unwrap();
-                    chunks_ref.lock().unwrap().push((num, r.body.clone()));
-                    MockReply::json(200, "{}").with_header("etag", &format!("\"etag-{num}\""))
-                }
-                ("POST", "/apis/assets/user-auth/v1/operations/mp-op-1:multipartUploadChunkComplete") => {
-                    let body: Value = serde_json::from_slice(&r.body).unwrap();
-                    let num = body["chunkNum"].as_u64().unwrap() as usize;
-                    let etag = body["etag"].as_str().unwrap().to_string();
-                    etags_ref.lock().unwrap().push((num, etag));
-                    MockReply::json(200, "{}")
-                }
-                ("POST", "/apis/assets/user-auth/v1/operations/mp-op-1:multipartUploadComplete") => {
-                    MockReply::json(202, r#"{"path":"operations/mp-op-1"}"#)
-                }
-                ("GET", "/apis/assets/user-auth/v1/operations/mp-op-1") => MockReply::json(
+    fn cloud_api_get_place_config_and_places_parse_description() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/develop/v2/places/777") => MockReply::json(
                     200,
-                    r#"{"done":true,"response":{"assetId":"999123","revisionId":"1"}}"#,
+                    r#"{"id":777,"universeId":42,"name":"Boss Room","description":"Final stage","maxPlayerCount":24,"allowCopying":true}"#,
+                ),
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") => MockReply::json(
+                    200,
+                    r#"{"data":[{"id":777,"name":"Boss Room","description":"Final stage"},{"id":778,"name":"No Desc"}],"nextPageCursor":null}"#,
                 ),
                 _ => MockReply::json(404, "{}"),
             }
         }))
         .unwrap();
-        *base_holder.lock().unwrap() = server.base.clone();
-
-        let payload = b"abcdefghij"; // 10 bytes -> 3 chunks of [4, 4, 2]
         let a = api(&server, None);
-        let out = upload_asset_inner(
-            &a.session,
-            &a.ep.apis,
-            &AssetUploadRequest {
-                asset_type: "Model",
-                display_name: "Big Mesh",
-                description: "chunked",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "big.glb",
-                mime: "model/gltf-binary",
-                bytes: payload,
-                resolve_image_id: false,
-            },
-            5, // force chunked path
-            4, // 4-byte chunks -> [4, 4, 2]
-        )
-        .unwrap();
-        assert_eq!(out.asset_id, 999123);
-        assert_eq!(out.revision_id, Some(1));
+
+        assert!(a.get_place_config(0).is_err());
+        let cfg = a.get_place_config(777).unwrap();
         assert_eq!(
-            *uploaded_chunks.lock().unwrap(),
-            vec![
-                (1, b"abcd".to_vec()),
-                (2, b"efgh".to_vec()),
-                (3, b"ij".to_vec()),
-            ]
+            cfg,
+            PlaceConfig {
+                id: 777,
+                universe_id: 42,
+                name: "Boss Room".into(),
+                description: "Final stage".into(),
+                max_player_count: 24,
+                allow_copying: true,
+            }
         );
-        assert_eq!(
-            *completed_etags.lock().unwrap(),
-            vec![
-                (1, "\"etag-1\"".into()),
-                (2, "\"etag-2\"".into()),
-                (3, "\"etag-3\"".into()),
-            ]
-        );
+
+        let list = a.places(42).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].description, "Final stage");
+        assert_eq!(list[1].description, "");
     }
 
     #[test]
-    fn upload_asset_rejects_empty_and_scrubs_cookie_on_error() {
-        let server = MockServer::start(Arc::new(|_| {
-            MockReply::json(400, r#"{"message":"leaked mock-session-not-a-real-cookie"}"#)
+    fn cloud_api_update_place_patches_selected_fields_and_validates() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/develop/v2/places/777");
+            if req.header("x-csrf-token").is_none() {
+                return MockReply::json(403, "{}").with_header("x-csrf-token", "tok-upd");
+            }
+            MockReply::json(200, "{}")
         }))
         .unwrap();
         let a = api(&server, None);
-        let empty_err = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "Empty",
-                description: "",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "empty.png",
-                mime: "image/png",
-                bytes: b"",
-                resolve_image_id: false,
-            })
-            .unwrap_err();
-        assert!(empty_err.0.contains("empty"), "{empty_err}");
+
+        assert!(a.update_place(0, &PlaceUpdate { name: Some("X".into()), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { name: Some("  ".into()), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { max_player_count: Some(0), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { max_player_count: Some(701), ..Default::default() }).is_err());
+        a.update_place(777, &PlaceUpdate::default()).unwrap();
         assert!(server.requests().is_empty());
 
-        let leak_err = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "Bad",
-                description: "",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "bad.png",
-                mime: "image/png",
-                bytes: b"1234",
-                resolve_image_id: false,
+        a.update_place(
+            777,
+            &PlaceUpdate {
+                name: Some("Updated Room".into()),
+                description: Some("New desc".into()),
+                max_player_count: Some(100),
+                allow_copying: Some(true),
+            },
+        )
+        .unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "name": "Updated Room",
+                "description": "New desc",
+                "maxPlayerCount": 100,
+                "allowCopying": true,
             })
-            .unwrap_err();
-        assert_eq!(leak_err.0, "Asset upload failed");
-        assert!(!leak_err.0.contains("mock-session"));
+        );
     }
 
     #[test]
-    fn upload_asset_retries_on_429_and_503() {
-        let posts = std::sync::atomic::AtomicUsize::new(0);
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let server = MockServer::start(Arc::new(move |r| {
-            match (r.method.as_str(), r.path.as_str()) {
-                ("POST", "/apis/assets/user-auth/v1/assets") => {
-                    match posts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
-                        0 => MockReply::json(429, r#"{"message":"Too Many Requests"}"#),
-                        1 => MockReply::json(503, r#"{"message":"Service Unavailable"}"#),
-                        _ => MockReply::json(202, r#"{"path":"operations/op-retry-1"}"#),
-                    }
+    fn cloud_api_places_deduplicates_ids_and_guards_repeated_cursors() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") && !p.contains("cursor=") => {
+                    MockReply::json(
+                        200,
+                        r#"{"data":[{"id":10,"name":"Start","description":"Root"},{"id":20,"name":"Lobby","description":""},{"id":10,"name":"Start Dup","description":"Dup"}],"nextPageCursor":"cur1"}"#,
+                    )
                 }
-                ("GET", "/apis/assets/user-auth/v1/operations/op-retry-1") => {
-                    if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                        MockReply::json(429, r#"{"message":"Too Many Requests"}"#)
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") && p.contains("cursor=cur1") => {
+                    // Repeated cursor "cur1" plus overlapping place ID 20 must not loop or duplicate.
+                    MockReply::json(
+                        200,
+                        r#"{"data":[{"id":20,"name":"Lobby Dup","description":""},{"id":30,"name":"Arena","description":"PvP"}],"nextPageCursor":"cur1"}"#,
+                    )
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let list = a.places(42).unwrap();
+        assert_eq!(
+            list.iter().map(|p| (p.id, p.name.as_str())).collect::<Vec<_>>(),
+            vec![(10, "Start"), (20, "Lobby"), (30, "Arena")]
+        );
+        // Only 2 pages fetched; repeated "cur1" broke the pagination loop immediately.
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn create_place_retries_transient_patch_and_preserves_created_id_on_failure() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/user/universes/42/places") => {
+                    MockReply::json(200, r#"{"placeId":901}"#)
+                }
+                ("PATCH", "/develop/v2/places/901") => {
+                    let n = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(404, r#"{"errors":[{"message":"Not found yet"}]}"#)
                     } else {
-                        MockReply::json(
-                            200,
-                            r#"{"done":true,"response":{"assetId":"777123","revisionId":"1"}}"#,
-                        )
+                        MockReply::json(200, "{}")
+                    }
+                }
+                ("POST", "/apis/universes/v1/user/universes/43/places") => {
+                    MockReply::json(200, r#"{"placeId":902}"#)
+                }
+                ("PATCH", "/develop/v2/places/902") => {
+                    MockReply::json(503, r#"{"errors":[{"message":"Service unavailable"}]}"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let ok = a.create_place_with_outcome(42, "Retry Room", "").unwrap();
+        assert_eq!(ok.place_id, 901);
+        assert_eq!(ok.patch_warning, None);
+
+        let partial = a.create_place_with_outcome(43, "Still Created", "").unwrap();
+        assert_eq!(partial.place_id, 902);
+        assert!(partial.patch_warning.as_deref().unwrap_or("").contains("HTTP 503"));
+    }
+
+    #[test]
+    fn create_experience_retries_universe_patch_and_renames_root_place() {
+        let universe_patch_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let root_place_patched = Arc::new(Mutex::new(None::<String>));
+        let root_place_patched_srv = root_place_patched.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/universes/create") => {
+                    MockReply::json(200, r#"{"universeId":555,"rootPlaceId":777}"#)
+                }
+                ("PATCH", "/develop/v2/universes/555/configuration") => {
+                    let n = universe_patch_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(403, r#"{"errors":[{"message":"Forbidden while propagating"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                ("PATCH", "/develop/v2/places/777") => {
+                    *root_place_patched_srv.lock().unwrap() = Some(String::from_utf8_lossy(&req.body).into_owned());
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let (u, p) = create_experience(&a.session, &a.ep, "My Adventure", "Cool game", None).unwrap();
+        assert_eq!((u, p), (555, 777));
+        let patched_body = root_place_patched.lock().unwrap().clone().expect("root place patched");
+        let parsed: Value = serde_json::from_str(&patched_body).unwrap();
+        assert_eq!(parsed.get("name").and_then(Value::as_str), Some("My Adventure"));
+        assert_eq!(parsed.get("description").and_then(Value::as_str), Some("Cool game"));
+    }
+
+    #[test]
+    fn create_place_retries_403_falls_back_to_full_patch_on_400_and_v1_post() {
+        let p1_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let p2_patch_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let p2_patch_bodies_srv = p2_patch_bodies.clone();
+        let p3_v1_body = Arc::new(Mutex::new(None::<Value>));
+        let p3_v1_body_srv = p3_v1_body.clone();
+
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                // Case 1: 403 propagation lag then 200.
+                ("POST", "/apis/universes/v1/user/universes/10/places") => {
+                    MockReply::json(200, r#"{"placeId":1001}"#)
+                }
+                ("PATCH", "/develop/v2/places/1001") => {
+                    let n = p1_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(403, r#"{"errors":[{"message":"Auth lag"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                // Case 2: partial PATCH returns 400 -> GET existing -> full merged PATCH succeeds.
+                ("POST", "/apis/universes/v1/user/universes/11/places") => {
+                    MockReply::json(200, r#"{"placeId":1002}"#)
+                }
+                ("GET", "/develop/v2/places/1002") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":1002,"name":"Baseplate","description":"","maxPlayerCount":50,"allowCopying":false,"socialSlotType":"Automatic"}"#,
+                    )
+                }
+                ("PATCH", "/develop/v2/places/1002") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    let mut bodies = p2_patch_bodies_srv.lock().unwrap();
+                    bodies.push(body.clone());
+                    if body.get("maxPlayerCount").is_none() {
+                        MockReply::json(400, r#"{"errors":[{"message":"Missing required fields"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                // Case 3: v2 PATCH fails with 400 and GET fails -> fallback to POST /v1/places/{id}.
+                ("POST", "/apis/universes/v1/user/universes/12/places") => {
+                    MockReply::json(200, r#"{"placeId":1003}"#)
+                }
+                ("PATCH", "/develop/v2/places/1003") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Bad request"}]}"#)
+                }
+                ("GET", "/develop/v2/places/1003") => {
+                    MockReply::json(500, r#"{"errors":[{"message":"Internal error"}]}"#)
+                }
+                ("POST", "/develop/v1/places/1003") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    *p3_v1_body_srv.lock().unwrap() = Some(body);
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let r1 = a.create_place_with_outcome(10, "Arena", "").unwrap();
+        assert_eq!(r1.place_id, 1001);
+        assert_eq!(r1.patch_warning, None);
+
+        let r2 = a.create_place_with_outcome(11, "Castle", "Fortress").unwrap();
+        assert_eq!(r2.place_id, 1002);
+        assert_eq!(r2.patch_warning, None);
+        let bodies = p2_patch_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1].get("name").and_then(Value::as_str), Some("Castle"));
+        assert_eq!(bodies[1].get("description").and_then(Value::as_str), Some("Fortress"));
+        assert_eq!(bodies[1].get("maxPlayerCount").and_then(Value::as_u64), Some(50));
+        assert_eq!(bodies[1].get("socialSlotType").and_then(Value::as_str), Some("Automatic"));
+
+        let r3 = a.create_place_with_outcome(12, "Harbor", "Docks").unwrap();
+        assert_eq!(r3.place_id, 1003);
+        assert_eq!(r3.patch_warning, None);
+        let v1 = p3_v1_body.lock().unwrap().clone().expect("v1 fallback called");
+        assert_eq!(v1.get("name").and_then(Value::as_str), Some("Harbor"));
+        assert_eq!(v1.get("description").and_then(Value::as_str), Some("Docks"));
+    }
+
+    #[test]
+    fn resolve_prefers_custom_experience_name_over_placeholder_root_place_name() {
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/apis/universes/v1/places/301/universe") => {
+                    MockReply::json(200, r#"{"universeId":801}"#)
+                }
+                ("GET", "/develop/v1/universes/801") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":801,"name":"Starlight Quest","rootPlaceId":301,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=301") => {
+                    MockReply::json(200, r#"[{"placeId":301,"name":"goy_dev's Place: 12022"}]"#)
+                }
+                ("GET", "/apis/universes/v1/places/302/universe") => {
+                    MockReply::json(200, r#"{"universeId":802}"#)
+                }
+                ("GET", "/develop/v1/universes/802") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":802,"name":"Sky Island","rootPlaceId":302,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=302") => {
+                    MockReply::json(200, r#"[{"placeId":302,"name":"Baseplate"}]"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let o1 = a.resolve(301).unwrap();
+        assert_eq!(o1.name, "Starlight Quest");
+        assert_eq!(o1.experience, "Starlight Quest");
+
+        let o2 = a.resolve(302).unwrap();
+        assert_eq!(o2.name, "Sky Island");
+        assert_eq!(o2.experience, "Sky Island");
+    }
+
+    #[test]
+    fn place_cache_update_name_updates_recent_and_origin_without_reordering() {
+        let root = std::env::temp_dir().join(format!(
+            "rustudio-place-cache-rename-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = PlaceCache { root: root.clone() };
+        let o1 = CloudOrigin {
+            universe_id: 100,
+            place_id: 101,
+            version: 1,
+            name: "goy_dev's Place: 101".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 101,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        let o2 = CloudOrigin {
+            universe_id: 200,
+            place_id: 202,
+            version: 1,
+            name: "Subplace Old".into(),
+            experience: "Other Game".into(),
+            root_place_id: 201,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        cache.store(&o1, b"<roblox!dummy").unwrap();
+        cache.remember(&o1).unwrap();
+        cache.remember(&o2).unwrap();
+        let before = cache.recent();
+        assert_eq!(before.iter().map(|r| r.origin.place_id).collect::<Vec<_>>(), vec![202, 101]);
+        let before_times: Vec<u64> = before.iter().map(|r| r.opened_at).collect();
+
+        cache.update_name(101, 100, Some("Renamed Game"), Some("Renamed Game")).unwrap();
+        let after = cache.recent();
+        assert_eq!(after.iter().map(|r| r.origin.place_id).collect::<Vec<_>>(), vec![202, 101]);
+        assert_eq!(after.iter().map(|r| r.opened_at).collect::<Vec<_>>(), before_times);
+        assert_eq!(after[1].origin.name, "Renamed Game");
+        assert_eq!(after[1].origin.experience, "Renamed Game");
+
+        let (loaded, _, _) = cache.load(101, None).unwrap();
+        assert_eq!(loaded.name, "Renamed Game");
+        assert_eq!(loaded.experience, "Renamed Game");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_place_metadata_trims_and_rejects_empty_names_and_guards_v1_fallback() {
+        let seen_v2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v2_srv = seen_v2.clone();
+        let seen_v1 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v1_srv = seen_v1.clone();
+
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PATCH", "/develop/v2/places/501") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v2_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/502") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Bad request"}]}"#)
+                }
+                ("GET", "/develop/v2/places/502") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/502") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/503") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Invalid maxPlayerCount"}]}"#)
+                }
+                ("GET", "/develop/v2/places/503") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/503") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        // Whitespace-only name is rejected before any network call.
+        let mut empty_patch = serde_json::Map::new();
+        empty_patch.insert("name".into(), json!("   "));
+        assert!(patch_place_metadata(&a.session, &a.ep, 501, "Rename", &empty_patch).is_err());
+
+        // Leading/trailing whitespace is trimmed on v2 PATCH.
+        a.update_place(
+            501,
+            &PlaceUpdate {
+                name: Some("  Trimmed Lobby  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_v2.lock().unwrap().as_slice(), &[json!({ "name": "Trimmed Lobby" })]);
+
+        // v1 POST fallback trims name and succeeds when patch only has name/description.
+        a.update_place(
+            502,
+            &PlaceUpdate {
+                name: Some("  Harbor Bay  ".into()),
+                description: Some("Docks".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen_v1.lock().unwrap().as_slice(),
+            &[json!({ "name": "Harbor Bay", "description": "Docks" })]
+        );
+
+        // When patch also includes maxPlayerCount, v1 POST must NOT silently succeed and drop it.
+        let err = a.update_place(
+            503,
+            &PlaceUpdate {
+                name: Some("Arena".into()),
+                max_player_count: Some(20),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(seen_v1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_develop_v2_place_when_multiget_is_placeholder() {
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/apis/universes/v1/places/402/universe") => {
+                    MockReply::json(200, r#"{"universeId":900}"#)
+                }
+                ("GET", "/develop/v1/universes/900") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":900,"name":"Main Experience","rootPlaceId":401,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=402") => {
+                    MockReply::json(200, r#"[{"placeId":402,"name":"goy_dev's Place: 113020"}]"#)
+                }
+                ("GET", "/develop/v2/places/402") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":402,"universeId":900,"name":"Boss Arena","description":"","maxPlayerCount":20,"allowCopying":false}"#,
+                    )
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        let resolved = a.resolve(402).unwrap();
+        assert_eq!(resolved.name, "Boss Arena");
+        assert_eq!(resolved.experience, "Main Experience");
+    }
+
+    #[test]
+    fn place_cache_sync_experience_names_updates_legacy_recent_and_origin() {
+        let root = tmp("sync-exp-names");
+        let cache = PlaceCache { root: root.clone() };
+        // Legacy root-place entry with root_place_id == 0 and stale placeholder names.
+        let legacy_root = CloudOrigin {
+            universe_id: 700,
+            place_id: 701,
+            version: 2,
+            name: "goy_dev's Place: 113020".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 0,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        // Subplace entry under the same universe: should keep its own subplace name while updating experience.
+        let subplace = CloudOrigin {
+            universe_id: 700,
+            place_id: 702,
+            version: 1,
+            name: "Boss Arena".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 701,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        cache.store(&legacy_root, b"<roblox!root").unwrap();
+        cache.remember(&legacy_root).unwrap();
+        cache.remember(&subplace).unwrap();
+        let before_times: Vec<u64> = cache.recent().iter().map(|r| r.opened_at).collect();
+
+        let changed = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "  EXFIL [Release]  ".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(changed);
+
+        let after = cache.recent();
+        assert_eq!(after.iter().map(|r| r.opened_at).collect::<Vec<_>>(), before_times);
+        assert_eq!(after[0].origin.place_id, 702);
+        assert_eq!(after[0].origin.name, "Boss Arena");
+        assert_eq!(after[0].origin.experience, "EXFIL [Release]");
+        assert_eq!(after[1].origin.place_id, 701);
+        assert_eq!(after[1].origin.root_place_id, 701);
+        assert_eq!(after[1].origin.name, "EXFIL [Release]");
+        assert_eq!(after[1].origin.experience, "EXFIL [Release]");
+
+        let (loaded, _, _) = cache.load(701, None).unwrap();
+        assert_eq!(loaded.name, "EXFIL [Release]");
+        assert_eq!(loaded.experience, "EXFIL [Release]");
+        assert_eq!(loaded.root_place_id, 701);
+
+        // Second sync with identical data is a no-op.
+        let changed_again = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "EXFIL [Release]".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(!changed_again);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_asset_sends_expected_price_zero_and_group_id_creator() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            let body_str = String::from_utf8_lossy(&req.body);
+            let json_start = body_str
+                .find("Content-Type: application/json\r\n\r\n")
+                .expect("multipart request part")
+                + "Content-Type: application/json\r\n\r\n".len();
+            let json_end = body_str[json_start..]
+                .find("\r\n--")
+                .map(|i| json_start + i)
+                .expect("multipart boundary");
+            let payload: Value = serde_json::from_str(&body_str[json_start..json_end]).expect("request json");
+            assert_eq!(payload["assetType"], "Animation");
+            assert_eq!(payload["displayName"], "Walk Cycle");
+            assert_eq!(payload["description"], "Published from Rustudio");
+            assert_eq!(payload["creationContext"]["expectedPrice"], 0);
+            if body_str.contains("group_clip.rbxm") {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "groupId": "98765" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777001"}}"#)
+            } else {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "userId": "1" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777002"}}"#)
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let group_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                Some(98765),
+                "group_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("group animation upload");
+        assert_eq!(group_asset_id, 777001);
+
+        let user_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                None,
+                "user_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("personal animation upload");
+        assert_eq!(user_asset_id, 777002);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn upload_animation_falls_back_to_legacy_upload_ashx_with_group_id() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    MockReply::json(400, r#"{"message":"InvalidRequest"}"#)
+                }
+                ("POST", p) if p.starts_with("/data/Data/Upload.ashx?") => {
+                    assert!(p.contains("assetid=0"));
+                    assert!(p.contains("type=Animation"));
+                    assert!(p.contains("name=Run%20Fast"));
+                    assert!(p.contains("description=From%20RuANIMATOR"));
+                    assert!(p.contains("ispublic=False"));
+                    assert!(p.contains("allowComments=False"));
+                    assert!(p.contains("groupId=4242"));
+                    assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+                    assert_eq!(req.body.as_slice(), b"<roblox!legacy>");
+                    MockReply {
+                        status: 200,
+                        headers: vec![("Content-Type".into(), "text/plain".into())],
+                        body: b"99887766".to_vec(),
                     }
                 }
                 _ => MockReply::json(404, "{}"),
             }
         }))
         .unwrap();
+
         let a = api(&server, None);
-        let out = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "Retry Test",
-                description: "",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "retry.png",
-                mime: "image/png",
-                bytes: b"\x89PNG\r\n\x1a\n1234",
-                resolve_image_id: false,
-            })
-            .unwrap();
-        assert_eq!(out.asset_id, 777123);
-        assert_eq!(server.requests().len(), 5);
+        let id = a
+            .upload_asset(
+                "Animation",
+                "Run Fast",
+                "From RuANIMATOR",
+                Some(4242),
+                "Run_Fast.rbxm",
+                "model/x-rbxm",
+                b"<roblox!legacy>",
+            )
+            .expect("legacy Upload.ashx fallback");
+        assert_eq!(id, 99887766);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]
-    fn grant_universe_asset_permissions_batches_and_falls_back_per_asset() {
-        // 1. Batch route succeeds.
-        let server = MockServer::start(Arc::new(|req| {
-            let path = req.path.split('?').next().unwrap_or(&req.path);
-            match (req.method.as_str(), path) {
-                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(body["subjectType"], "Universe");
-                    assert_eq!(body["subjectId"], "4242");
-                    assert_eq!(body["action"], "Use");
-                    assert_eq!(
-                        body["requests"],
-                        json!([{ "assetId": 101 }, { "assetId": 202 }])
-                    );
-                    MockReply::json(200, "{}")
-                }
-                _ => MockReply::json(404, "{}"),
-            }
+    fn upload_animation_401_does_not_trigger_legacy_fallback() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            MockReply::json(401, r#"{"message":"Unauthorized"}"#)
         }))
         .unwrap();
-        let a = api(&server, None);
-        a.grant_universe_asset_permissions(4242, &[101, 0, 202, 101])
-            .unwrap();
-        assert_eq!(server.requests().len(), 1);
 
-        // 2. Batch route returns 404 -> falls back to per-asset PATCH.
-        let server2 = MockServer::start(Arc::new(|req| {
-            let path = req.path.split('?').next().unwrap_or(&req.path);
-            match (req.method.as_str(), path) {
-                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
-                    MockReply::json(404, "{}")
+        let err = api(&server, None)
+            .upload_asset(
+                "Animation",
+                "Idle",
+                "Desc",
+                None,
+                "Idle.rbxm",
+                "model/x-rbxm",
+                b"<roblox!>",
+            )
+            .expect_err("401 must fail without legacy fallback");
+        assert!(err.0.contains("401"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn patch_universe_config_studio_access_to_apis_only() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/develop/v2/universes/555123/configuration");
+            let body: Value = serde_json::from_slice(&req.body).expect("json body");
+            assert_eq!(body, json!({ "studioAccessToApisAllowed": true }));
+            MockReply::json(200, "{}")
+        }))
+        .unwrap();
+
+        api(&server, None)
+            .patch_universe_config(555123, json!({ "studioAccessToApisAllowed": true }))
+            .expect("studioAccessToApisAllowed patch");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn extract_image_id_from_decal_xml_gzip_binary_and_raw_png() {
+        let xml_url = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=88112233</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_url), Some(88112233));
+
+        let xml_uri = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="TextureContent"><uri>rbxassetid://99445566</uri></Content></Properties></Item></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_uri), Some(99445566));
+
+        let xml_query = br#"<roblox><Content name="Texture"><url>https://www.roblox.com/asset/?version=1&amp;id=77331100</url></Content></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_query), Some(77331100));
+
+        // Gzipped Decal XML
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(xml_url).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(extract_image_id_from_decal_bytes(&gz_bytes), Some(88112233));
+
+        // Binary RBXM payload containing rbxassetid://
+        let binary_decal = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00rbxassetid://55667788\x00";
+        assert_eq!(extract_image_id_from_decal_bytes(binary_decal), Some(55667788));
+
+        // Raw PNG bytes are already an image, not a Decal wrapper
+        let raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        assert_eq!(extract_image_id_from_decal_bytes(raw_png), None);
+    }
+
+    #[test]
+    fn upload_image_sends_decal_polls_operation_and_resolves_image_id() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    let body_str = String::from_utf8_lossy(&req.body);
+                    let json_start = body_str
+                        .find("Content-Type: application/json\r\n\r\n")
+                        .expect("multipart request part")
+                        + "Content-Type: application/json\r\n\r\n".len();
+                    let json_end = body_str[json_start..]
+                        .find("\r\n--")
+                        .map(|i| json_start + i)
+                        .expect("multipart boundary");
+                    let payload: Value =
+                        serde_json::from_str(&body_str[json_start..json_end]).expect("request json");
+                    // Must normalize "Image" -> "Decal" on the wire
+                    assert_eq!(payload["assetType"], "Decal");
+                    assert_eq!(payload["displayName"], "HeroAlbedo");
+                    MockReply::json(200, r#"{"path":"operations/img-op-42","done":false}"#)
                 }
-                (
-                    "PATCH",
-                    "/apis/asset-permissions-api/v1/assets/101/permissions"
-                    | "/apis/asset-permissions-api/v1/assets/202/permissions",
-                ) => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(
-                        body["requests"],
-                        json!([{
-                            "subjectType": "Universe",
-                            "subjectId": "4242",
-                            "action": "Use",
-                        }])
-                    );
-                    MockReply::json(200, "{}")
+                ("GET", "/apis/assets/user-auth/v1/operations/img-op-42") => {
+                    polls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    MockReply::json(
+                        200,
+                        r#"{"path":"operations/img-op-42","done":true,"response":{"assetId":"1000001"}}"#,
+                    )
+                }
+                ("GET", "/assetdelivery/v2/assetId/1000001") => {
+                    let host = req.header("host").unwrap_or("");
+                    MockReply::json(
+                        200,
+                        &format!(r#"{{"locations":[{{"location":"http://{host}/cdn/decal-1000001"}}]}}"#),
+                    )
+                }
+                ("GET", "/cdn/decal-1000001") => MockReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/xml".into())],
+                    body: br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=2000002</url></Content></Properties></Item></roblox>"#.to_vec(),
+                },
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let image_id = a
+            .upload_image(
+                "HeroAlbedo",
+                "Uploaded from Rustudio",
+                None,
+                "texture.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            )
+            .expect("upload_image should resolve decal to image id");
+        assert_eq!(image_id, 2000002);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn upload_decal_falls_back_to_decal_id_when_assetdelivery_unavailable() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    MockReply::json(200, r#"{"done":true,"response":{"assetId":"333444"}}"#)
+                }
+                ("GET", "/assetdelivery/v2/assetId/333444") => {
+                    MockReply::json(403, r#"{"errors":[{"message":"Forbidden"}]}"#)
                 }
                 _ => MockReply::json(404, "{}"),
             }
         }))
         .unwrap();
-        let a2 = api(&server2, None);
-        a2.grant_universe_asset_permissions(4242, &[101, 202])
-            .unwrap();
-        assert_eq!(server2.requests().len(), 3);
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset("Decal", "Icon", "", None, "icon.png", "image/png", b"\x89PNG\r\n\x1a\n")
+            .expect("should still succeed with fallback decal id");
+        assert_eq!(id, 333444);
+    }
+
+    #[test]
+    fn upload_model_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Model"));
+            assert!(req.path.contains("name=Starter%20Kit"));
+            assert!(req.path.contains("groupId=1234"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"<roblox!model>");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"44556677".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset(
+                "Model",
+                "Starter Kit",
+                "Published model",
+                Some(1234),
+                "Starter_Kit.rbxm",
+                "model/x-rbxm",
+                b"<roblox!model>",
+            )
+            .expect("legacy model upload should succeed");
+        assert_eq!(id, 44556677);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn upload_mesh_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Mesh"));
+            assert!(req.path.contains("name=CubeMesh"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"version 2.00\n");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"88990011".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_mesh("CubeMesh", "Uploaded from Rustudio", None, b"version 2.00\n")
+            .expect("legacy mesh upload should succeed");
+        assert_eq!(id, 88990011);
+        assert_eq!(server.requests().len(), 1);
     }
 }
 
@@ -2748,482 +4382,22 @@ mod live {
             println!("{} team create: {:?}", e.name, a.team_create(e.id));
         }
     }
+}
 
-    /// Real end-to-end upload smoke test against Roblox's live Assets API:
-    /// 1. Uploads a tiny 1x1 PNG as a Decal and resolves its underlying Image ID.
-    /// 2. Uploads a tiny valid `.rbxmx` Model (`POST`), then pushes a v2 update (`PATCH`).
-    /// Run explicitly with:
-    /// `cargo test -p rustudio-account -- --ignored --nocapture cloud::live::live_upload_decal_and_model_smoke`
-    #[test]
-    #[ignore]
-    fn live_upload_decal_and_model_smoke() {
-        let client = crate::Client::open(crate::AccountConfig::load().unwrap())
-            .unwrap_or_else(|e| panic!("no signed-in Roblox session: {}", e.describe()));
-        println!("signed in as {} ({})", client.session.profile.display(), client.session.profile.id);
-        let a = CloudApi::new(client.session.downloader(), Endpoints::default(), None);
-
-        // Minimal valid 1x1 opaque red PNG (69 bytes).
-        const PNG_1X1: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
-            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
-            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        let decal = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "rustudio_upload_test_1x1",
-                description: "automated rustudio uploader smoke test",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "test_1x1.png",
-                mime: "image/png",
-                bytes: PNG_1X1,
-                resolve_image_id: true,
-            })
-            .expect("decal upload failed");
-        println!("Decal uploaded: {decal:?}");
-        assert!(decal.asset_id > 0);
-        assert!(
-            decal.image_asset_id.is_some(),
-            "expected Decal upload to resolve underlying image_asset_id"
-        );
-
-        let model_v1 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV1</string></Properties></Item></roblox>"#;
-        let model = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Model",
-                display_name: "rustudio_upload_test_model",
-                description: "automated rustudio uploader smoke test v1",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "test_model.rbxmx",
-                mime: "model/x-rbxm",
-                bytes: model_v1,
-                resolve_image_id: false,
-            })
-            .expect("model create failed");
-        println!("Model v1 uploaded: {model:?}");
-        assert!(model.asset_id > 0);
-
-        let model_v2 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV2</string></Properties></Item></roblox>"#;
-        let updated = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Model",
-                display_name: "rustudio_upload_test_model",
-                description: "automated rustudio uploader smoke test v2",
-                group_id: None,
-                asset_id: Some(model.asset_id),
-                expected_price: None,
-                filename: "test_model.rbxmx",
-                mime: "model/x-rbxm",
-                bytes: model_v2,
-                resolve_image_id: false,
-            })
-            .expect("model PATCH update failed");
-        println!("Model v2 updated: {updated:?}");
-        assert_eq!(updated.asset_id, model.asset_id);
-        if let (Some(r1), Some(r2)) = (model.revision_id, updated.revision_id) {
-            assert!(r2 > r1, "expected revision to advance: {r1} -> {r2}");
-        }
+fn parse_roblox_error_msg(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if let Some(msg) = v
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .and_then(|a| a.first())
+        .and_then(|e| {
+            e.get("userFacingMessage")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| e.get("message").and_then(|m| m.as_str()))
+        })
+    {
+        return Some(msg.to_string());
     }
-
-    /// Builds a valid minimal glTF 2.0 binary (`.glb`) containing a unit triangle
-    /// mesh (positions + normals + indices) so live mesh upload benchmarks need
-    /// no external fixtures.
-    fn minimal_glb(seed: f32) -> Vec<u8> {
-        // 3 vertices (vec3 pos + vec3 normal) + 3 u16 indices = 72 + 6 (+2 pad) = 80 bytes
-        let mut bin = Vec::new();
-        let verts: [[f32; 3]; 3] = [
-            [0.0, 0.0, 0.0],
-            [1.0 + seed * 0.01, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ];
-        for v in &verts {
-            for f in v {
-                bin.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-        let norms: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
-        for n in &norms {
-            for f in n {
-                bin.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-        for idx in [0u16, 1, 2] {
-            bin.extend_from_slice(&idx.to_le_bytes());
-        }
-        while bin.len() % 4 != 0 {
-            bin.push(0);
-        }
-        let max_x = 1.0 + seed * 0.01;
-        let gltf = json!({
-            "asset": { "version": "2.0" },
-            "scene": 0,
-            "scenes": [{ "nodes": [0] }],
-            "nodes": [{ "mesh": 0, "name": "BenchTri" }],
-            "meshes": [{
-                "name": "BenchTri",
-                "primitives": [{
-                    "attributes": { "POSITION": 0, "NORMAL": 1 },
-                    "indices": 2
-                }]
-            }],
-            "buffers": [{ "byteLength": bin.len() }],
-            "bufferViews": [
-                { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 },
-                { "buffer": 0, "byteOffset": 36, "byteLength": 36, "target": 34962 },
-                { "buffer": 0, "byteOffset": 72, "byteLength": 6, "target": 34963 }
-            ],
-            "accessors": [
-                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [max_x, 1.0, 0.0] },
-                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
-                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" }
-            ]
-        });
-        let mut json_bytes = gltf.to_string().into_bytes();
-        while json_bytes.len() % 4 != 0 {
-            json_bytes.push(b' ');
-        }
-        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&0x46546C67u32.to_le_bytes()); // "glTF"
-        out.extend_from_slice(&2u32.to_le_bytes());          // version 2
-        out.extend_from_slice(&(total_len as u32).to_le_bytes());
-        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // "JSON"
-        out.extend_from_slice(&json_bytes);
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x004E4942u32.to_le_bytes()); // "BIN\0"
-        out.extend_from_slice(&bin);
-        out
-    }
-
-    /// Real live upload speed benchmark for Decals (PNG) and Meshes (`.glb`),
-    /// both single (cold + warm) and parallel batches.
-    /// `cargo test -p rustudio-account -- --ignored --nocapture cloud::live::live_bench_decals_and_meshes`
-    #[test]
-    #[ignore]
-    fn live_bench_decals_and_meshes() {
-        use std::time::Instant;
-
-        let client = crate::Client::open(crate::AccountConfig::load().unwrap())
-            .unwrap_or_else(|e| panic!("no signed-in Roblox session: {}", e.describe()));
-        println!("signed in as {} ({})", client.session.profile.display(), client.session.profile.id);
-        let a = CloudApi::new(client.session.downloader(), Endpoints::default(), None);
-
-        // Use a real PNG from the repo (24x24 icon) so it's not a trivial 1x1.
-        let png_bytes = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/rustudio-24.png"),
-        )
-        .expect("read rustudio-24.png");
-        println!("PNG size: {} bytes", png_bytes.len());
-
-        // 1. Cold Decal (includes CSRF acquisition + image_asset_id resolution)
-        let t0 = Instant::now();
-        let d_cold = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "bench_decal_cold",
-                description: "speed bench",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "icon.png",
-                mime: "image/png",
-                bytes: &png_bytes,
-                resolve_image_id: true,
-            })
-            .expect("cold decal");
-        println!("Decal 1 (cold + resolve): {:.0} ms -> {d_cold:?}", t0.elapsed().as_secs_f64() * 1000.0);
-
-        // 2. Warm Decal WITH resolve_image_id
-        let t0 = Instant::now();
-        let d_warm = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "bench_decal_warm",
-                description: "speed bench",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "icon.png",
-                mime: "image/png",
-                bytes: &png_bytes,
-                resolve_image_id: true,
-            })
-            .expect("warm decal");
-        println!("Decal 2 (warm + resolve): {:.0} ms -> {d_warm:?}", t0.elapsed().as_secs_f64() * 1000.0);
-
-        // 3. Warm Decal WITHOUT resolve_image_id
-        let t0 = Instant::now();
-        let d_nores = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "bench_decal_nores",
-                description: "speed bench",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "icon.png",
-                mime: "image/png",
-                bytes: &png_bytes,
-                resolve_image_id: false,
-            })
-            .expect("warm decal nores");
-        println!("Decal 3 (warm, no resolve): {:.0} ms -> {d_nores:?}", t0.elapsed().as_secs_f64() * 1000.0);
-
-        // 4. Parallel batch of 5 Decals (with resolve_image_id)
-        let t_batch = Instant::now();
-        let mut handles = Vec::new();
-        for i in 0..5 {
-            let sess = client.session.downloader();
-            let bytes = png_bytes.clone();
-            handles.push(std::thread::spawn(move || {
-                let api = CloudApi::new(sess, Endpoints::default(), None);
-                let ti = Instant::now();
-                let res = api.upload_asset_ex(&AssetUploadRequest {
-                    asset_type: "Decal",
-                    display_name: &format!("bench_decal_par_{i}"),
-                    description: "parallel bench",
-                    group_id: None,
-                    asset_id: None,
-                    expected_price: None,
-                    filename: "icon.png",
-                    mime: "image/png",
-                    bytes: &bytes,
-                    resolve_image_id: true,
-                });
-                (i, ti.elapsed().as_secs_f64() * 1000.0, res)
-            }));
-        }
-        let mut ok_decals = 0;
-        for h in handles {
-            let (i, ms, res) = h.join().unwrap();
-            match res {
-                Ok(u) => {
-                    ok_decals += 1;
-                    println!("  par decal {i}: {ms:.0} ms -> id={} img={:?}", u.asset_id, u.image_asset_id);
-                }
-                Err(e) => println!("  par decal {i}: FAILED in {ms:.0} ms -> {e}"),
-            }
-        }
-        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "Decals parallel x5: {ok_decals}/5 ok in {batch_ms:.0} ms ({:.2} decals/sec)",
-            ok_decals as f64 / (batch_ms / 1000.0)
-        );
-        assert_eq!(ok_decals, 5);
-
-        // 5. Mesh (.glb) single warm
-        let glb = minimal_glb(0.0);
-        println!("GLB size: {} bytes", glb.len());
-        let t0 = Instant::now();
-        let m1 = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Model",
-                display_name: "bench_mesh_glb_1",
-                description: "mesh bench",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "tri.glb",
-                mime: "model/gltf-binary",
-                bytes: &glb,
-                resolve_image_id: false,
-            })
-            .expect("glb mesh upload");
-        println!("Mesh .glb 1 (warm): {:.0} ms -> {m1:?}", t0.elapsed().as_secs_f64() * 1000.0);
-
-        // 6. Parallel batch of 3 Meshes (.glb)
-        let t_mbatch = Instant::now();
-        let mut mhandles = Vec::new();
-        for i in 0..3 {
-            let sess = client.session.downloader();
-            let bytes = minimal_glb((i + 1) as f32);
-            mhandles.push(std::thread::spawn(move || {
-                let api = CloudApi::new(sess, Endpoints::default(), None);
-                let ti = Instant::now();
-                let res = api.upload_asset_ex(&AssetUploadRequest {
-                    asset_type: "Model",
-                    display_name: &format!("bench_mesh_glb_par_{i}"),
-                    description: "parallel mesh bench",
-                    group_id: None,
-                    asset_id: None,
-                    expected_price: None,
-                    filename: "tri.glb",
-                    mime: "model/gltf-binary",
-                    bytes: &bytes,
-                    resolve_image_id: false,
-                });
-                (i, ti.elapsed().as_secs_f64() * 1000.0, res)
-            }));
-        }
-        let mut ok_meshes = 0;
-        for h in mhandles {
-            let (i, ms, res) = h.join().unwrap();
-            match res {
-                Ok(u) => {
-                    ok_meshes += 1;
-                    println!("  par mesh {i}: {ms:.0} ms -> id={} rev={:?}", u.asset_id, u.revision_id);
-                }
-                Err(e) => println!("  par mesh {i}: FAILED in {ms:.0} ms -> {e}"),
-            }
-        }
-        let mbatch_ms = t_mbatch.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "Meshes .glb parallel x3: {ok_meshes}/3 ok in {mbatch_ms:.0} ms ({:.2} meshes/sec)",
-            ok_meshes as f64 / (mbatch_ms / 1000.0)
-        );
-        assert_eq!(ok_meshes, 3);
-    }
-
-    /// Stress benchmark: 100 Decals uploaded via a worker pool (default 16
-    /// concurrent workers, override with `RUSTUDIO_UPLOAD_CONCURRENCY=N`).
-    /// `cargo test -p rustudio-account -- --ignored --nocapture cloud::live::live_bench_100_decals`
-    #[test]
-    #[ignore]
-    fn live_bench_100_decals() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        use std::time::Instant;
-
-        let client = crate::Client::open(crate::AccountConfig::load().unwrap())
-            .unwrap_or_else(|e| panic!("no signed-in Roblox session: {}", e.describe()));
-        println!("signed in as {} ({})", client.session.profile.display(), client.session.profile.id);
-
-        let png_bytes = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/rustudio-24.png"),
-        )
-        .expect("read rustudio-24.png");
-
-        let total = 100usize;
-        let workers: usize = std::env::var("RUSTUDIO_UPLOAD_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16);
-
-        // Warm CSRF once so all workers share the token immediately.
-        let warm_api = CloudApi::new(client.session.downloader(), Endpoints::default(), None);
-        let t_all = Instant::now();
-        let next = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(AtomicUsize::new(0));
-        let ok_count = Arc::new(AtomicUsize::new(0));
-        let img_count = Arc::new(AtomicUsize::new(0));
-        let latencies: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::with_capacity(total)));
-        let errors: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
-
-        // First upload warms CSRF before launching the pool.
-        let t0 = Instant::now();
-        match warm_api.upload_asset_ex(&AssetUploadRequest {
-            asset_type: "Decal",
-            display_name: "bench100_decal_0",
-            description: "100x bench",
-            group_id: None,
-            asset_id: None,
-            expected_price: None,
-            filename: "icon.png",
-            mime: "image/png",
-            bytes: &png_bytes,
-            resolve_image_id: true,
-        }) {
-            Ok(u) => {
-                ok_count.fetch_add(1, Ordering::Relaxed);
-                if u.image_asset_id.is_some() {
-                    img_count.fetch_add(1, Ordering::Relaxed);
-                }
-                latencies.lock().unwrap().push(t0.elapsed().as_secs_f64() * 1000.0);
-            }
-            Err(e) => errors.lock().unwrap().push((0, e.0)),
-        }
-        next.store(1, Ordering::Relaxed);
-        done.store(1, Ordering::Relaxed);
-
-        let mut handles = Vec::new();
-        for _ in 0..workers {
-            let sess = client.session.downloader();
-            let bytes = png_bytes.clone();
-            let next = next.clone();
-            let done = done.clone();
-            let ok_count = ok_count.clone();
-            let img_count = img_count.clone();
-            let latencies = latencies.clone();
-            let errors = errors.clone();
-            handles.push(std::thread::spawn(move || {
-                let api = CloudApi::new(sess, Endpoints::default(), None);
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= total {
-                        break;
-                    }
-                    let ti = Instant::now();
-                    let res = api.upload_asset_ex(&AssetUploadRequest {
-                        asset_type: "Decal",
-                        display_name: &format!("bench100_decal_{i}"),
-                        description: "100x bench",
-                        group_id: None,
-                        asset_id: None,
-                        expected_price: None,
-                        filename: "icon.png",
-                        mime: "image/png",
-                        bytes: &bytes,
-                        resolve_image_id: true,
-                    });
-                    let ms = ti.elapsed().as_secs_f64() * 1000.0;
-                    match res {
-                        Ok(u) => {
-                            ok_count.fetch_add(1, Ordering::Relaxed);
-                            if u.image_asset_id.is_some() {
-                                img_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                            latencies.lock().unwrap().push(ms);
-                        }
-                        Err(e) => {
-                            errors.lock().unwrap().push((i, e.0));
-                        }
-                    }
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n % 25 == 0 || n == total {
-                        println!(
-                            "  progress: {n}/{total} ({} ok, {} err, {:.1}s elapsed)",
-                            ok_count.load(Ordering::Relaxed),
-                            n - ok_count.load(Ordering::Relaxed),
-                            t_all.elapsed().as_secs_f64()
-                        );
-                    }
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let elapsed_s = t_all.elapsed().as_secs_f64();
-        let ok = ok_count.load(Ordering::Relaxed);
-        let imgs = img_count.load(Ordering::Relaxed);
-        let mut lats = latencies.lock().unwrap().clone();
-        lats.sort_by(|a, b| a.total_cmp(b));
-        let pct = |p: f64| -> f64 {
-            if lats.is_empty() {
-                return 0.0;
-            }
-            let idx = ((lats.len() - 1) as f64 * p).round() as usize;
-            lats[idx.min(lats.len() - 1)]
-        };
-        let errs = errors.lock().unwrap();
-        println!(
-            "RESULT 100 decals (workers={workers}): {ok}/{total} ok (img resolved: {imgs}/{ok}), {} err in {elapsed_s:.2}s -> {:.2} decals/sec | latency min={:.0}ms p50={:.0}ms p95={:.0}ms max={:.0}ms",
-            errs.len(),
-            ok as f64 / elapsed_s,
-            pct(0.0),
-            pct(0.5),
-            pct(0.95),
-            pct(1.0)
-        );
-        for (i, e) in errs.iter().take(10) {
-            println!("  err #{i}: {e}");
-        }
-    }
+    v.get("message").and_then(|m| m.as_str()).map(str::to_string)
 }

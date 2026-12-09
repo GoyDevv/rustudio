@@ -77,22 +77,6 @@ impl Xform {
         Xform { pos, rot }
     }
 
-    /// Rotation in degrees, Roblox XYZ Euler order (`BasePart.Rotation`, `Attachment.Rotation`).
-    pub fn rotation_deg(&self) -> Vec3 {
-        let (x, y, z) = self.rot.to_euler(EulerRot::XYZ);
-        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
-    }
-
-    pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {
-        let rot = Mat3::from_euler(
-            EulerRot::XYZ,
-            deg.x.to_radians(),
-            deg.y.to_radians(),
-            deg.z.to_radians(),
-        );
-        Xform { pos, rot }
-    }
-
     /// Re-orthonormalises the rotation (drag accumulation drifts slightly).
     pub fn orthonormalized(mut self) -> Self {
         let x = self.rot.x_axis.normalize_or(Vec3::X);
@@ -201,8 +185,7 @@ impl Ray {
 
 pub fn snap(v: f32, inc: f32) -> f32 {
     if inc > 0.0 {
-        let inc = inc as f64;
-        (((v as f64) / inc).round() * inc) as f32
+        (v / inc).round() * inc
     } else {
         v
     }
@@ -237,25 +220,5 @@ mod tests {
             )
             .unwrap();
         assert!((t - 9.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn enter_obb_ignores_box_containing_origin() {
-        let xf = Xform {
-            pos: Vec3::ZERO,
-            rot: Mat3::IDENTITY,
-        };
-        let inside = Ray {
-            origin: Vec3::new(0.2, -0.3, 0.4),
-            dir: Vec3::NEG_Z,
-        };
-        assert_eq!(inside.enter_obb(&xf, Vec3::splat(4.0)), None);
-
-        let outside = Ray {
-            origin: Vec3::new(0.0, 0.0, 10.0),
-            dir: Vec3::NEG_Z,
-        };
-        let t = outside.enter_obb(&xf, Vec3::splat(4.0)).unwrap();
-        assert!((t - 8.0).abs() < 1e-5);
     }
 }

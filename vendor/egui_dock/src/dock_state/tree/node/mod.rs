@@ -282,7 +282,7 @@ impl<Tab> Node<Tab> {
         match self {
             Node::Leaf(leaf) => leaf.collapsed = collapsed,
             Node::Vertical(split) | Node::Horizontal(split) => split.fully_collapsed = collapsed,
-            Node::Empty => panic!("node was empty"),
+            Node::Empty => {}
         }
     }
 
@@ -360,7 +360,7 @@ impl<Tab> Node<Tab> {
 
     /// Returns a new [`Node`] while mapping and filtering the tab type.
     /// If this [`Node`] remains empty, it will change to [`Node::Empty`].
-    pub fn filter_map_tabs<F, NewTab>(&self, mut function: F) -> Node<NewTab>
+    pub fn filter_map_tabs<F, NewTab>(&self, function: F) -> Node<NewTab>
     where
         F: FnMut(&Tab) -> Option<NewTab>,
     {
@@ -375,24 +375,15 @@ impl<Tab> Node<Tab> {
                     collapsed,
                     tab_bar_hidden,
                 } = leaf;
-                let mut new_tabs = Vec::with_capacity(tabs.len());
-                let mut new_active = 0usize;
-                for (i, tab) in tabs.iter().enumerate() {
-                    if let Some(mapped) = function(tab) {
-                        if i < active.0 {
-                            new_active += 1;
-                        }
-                        new_tabs.push(mapped);
-                    }
-                }
-                if new_tabs.is_empty() {
+                let tabs: Vec<_> = tabs.iter().filter_map(function).collect();
+                if tabs.is_empty() {
                     Node::Empty
                 } else {
                     Node::Leaf(LeafNode {
                         rect: *rect,
                         viewport: *viewport,
-                        active: TabIndex(new_active.min(new_tabs.len() - 1)),
-                        tabs: new_tabs,
+                        active: TabIndex(active.0.min(tabs.len() - 1)),
+                        tabs,
                         scroll: *scroll,
                         collapsed: *collapsed,
                         tab_bar_hidden: *tab_bar_hidden,

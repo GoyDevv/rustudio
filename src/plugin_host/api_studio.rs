@@ -131,15 +131,19 @@ fn csg(lua: &Lua, name: &str, parts: &[Ref]) -> mlua::Result<MultiValue> {
             for p in parts {
                 let parent = parent_of(lua, *p)?;
                 let is_neg = world(lua)?.d().class_of(*p).is_some_and(|c| c == "NegateOperation");
-                // Negating a negative part gives its original part(s) back.
-                if is_neg {
-                    out.extend(separate_one(lua, *p)?);
+                // Negating a negative part gives the part back.
+                let r = if is_neg {
+                    match separate_one(lua, *p)?.into_iter().next() {
+                        Some(x) => x,
+                        None => continue,
+                    }
                 } else {
                     let r = ops::editor_negate(lua, *p)?;
                     set_parent(lua, r, parent)?;
                     set_parent(lua, *p, Ref::none())?;
-                    out.push(r);
-                }
+                    r
+                };
+                out.push(r);
             }
             ret1(list_value(lua, &out)?)
         }
@@ -153,20 +157,25 @@ fn csg(lua: &Lua, name: &str, parts: &[Ref]) -> mlua::Result<MultiValue> {
     }
 }
 
-/// Separate: a union / negate's source parts (its ChildData2/ChildData rbxm,
-/// transformed to the operation's current CFrame and Size) back in its place;
-/// the operation leaves.
+/// Separate: a union / negate's source parts (its ChildData2 rbxm) back in
+/// its place; the operation leaves.
 fn separate_one(lua: &Lua, op: Ref) -> mlua::Result<Vec<Ref>> {
-    use rustudio_engine::runtime::domains::geometry::ops;
-    let (mut tmp, parent) = {
+    let (bytes, parent) = {
         let w = world(lua)?;
         let d = w.d();
-        if !ops::is_part_operation(d, op) {
+        let ok = d.class_of(op).is_some_and(|c| rustudio_core::doc::is_a(&c, "PartOperation"));
+        if !ok {
             return Ok(Vec::new());
         }
-        let parent = d.dom.get_by_ref(op).map(|i| i.parent()).unwrap_or_else(Ref::none);
-        let sub = ops::decode_separate_dom(d, op).map_err(rt_err)?;
-        (sub, parent)
+        let b = match d.dom.get_by_ref(op).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("ChildData2")).cloned()) {
+            Some(rbx_dom_weak::types::Variant::SharedString(s)) => s.data().to_vec(),
+            Some(rbx_dom_weak::types::Variant::BinaryString(s)) => AsRef::<[u8]>::as_ref(&s).to_vec(),
+            _ => Vec::new(),
+        };
+        (b, d.dom.get_by_ref(op).map(|i| i.parent()).unwrap_or_else(Ref::none))
+    };
+    let Ok(mut tmp) = rustudio_core::doc::Document::decode(&bytes) else {
+        return Err(rt_err("Separate failed: the union has no part data"));
     };
     let mut made = Vec::new();
     {

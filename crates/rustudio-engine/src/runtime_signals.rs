@@ -53,12 +53,7 @@ const ANCESTRY_EVENTS: &[&str] = &[
 
 impl SignalMode {
     /// Workspace.SignalBehavior of a loaded place (Default = Immediate).
-    /// AuthorityMode Server plays Deferred whatever the file says
-    /// (rustudio_core::authority).
     pub fn of(doc: &Document) -> Self {
-        if rustudio_core::authority::mode(doc) == rustudio_core::authority::Mode::Server {
-            return SignalMode::Deferred;
-        }
         let dom = &doc.dom;
         let Some(ws) = doc.find_child(dom.root_ref(), "Workspace") else {
             return SignalMode::Immediate;
@@ -235,17 +230,24 @@ fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
             || s.waiters.get(key).is_some_and(|v| !v.is_empty())
             || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
                 .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
+            || key.1 == "Destroying" && s.destroyed_destroying.get(&key.0)
+                .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
     })
 }
 
-/// Whether any event in `names` has a live connection or waiter on `r`.
-pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
+/// Whether a non-`Once` connection is still live (not disconnected by an earlier
+/// sibling handler during the same event delivery).
+fn conn_is_live(lua: &Lua, key: &(Ref, String), id: u64) -> bool {
     signals(lua).is_ok_and(|s| {
-        names.iter().any(|&name| {
-            let key = (r, name.to_string());
-            s.conns.get(&key).is_some_and(|v| !v.is_empty())
-                || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
-        })
+        s.conns.get(key).is_some_and(|v| v.iter().any(|c| c.id == id))
+            || (key.1 == "AncestryChanged"
+                && s.destroyed_ancestry
+                    .get(&key.0)
+                    .is_some_and(|(_, v)| v.iter().any(|c| c.id == id)))
+            || (key.1 == "Destroying"
+                && s.destroyed_destroying
+                    .get(&key.0)
+                    .is_some_and(|(_, v)| v.iter().any(|c| c.id == id)))
     })
 }
 
@@ -259,13 +261,13 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
+        let funcs: Vec<(u64, Function, u8, bool)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone()))
+                    .map(|c| (c.id, c.func.clone(), c.ident, c.once))
                     .collect()
             })
             .unwrap_or_default();
@@ -288,14 +290,14 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
-        super::prune_listener(lua, key.0);
+        super::prune_layout_listener(lua, key.0);
     }
-    for (f, ident, owner, env) in funcs {
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
-            super::security::set(th, ident);
-            super::security::set_script(lua, th, owner);
-            crate::globals_parity::set_thread_env(lua, th, env.as_ref());
-        });
+    for (id, f, ident, once) in funcs {
+        if !once && !conn_is_live(lua, &key, id) {
+            continue;
+        }
+        let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
+            .inspect(|th| super::security::set(th, ident));
         match th {
             Ok(th) => resume(lua, &th, args.to_vec()),
             Err(e) => report(lua, &e),
@@ -310,16 +312,36 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
+        let mut funcs: Vec<(u64, Function, u8, bool)> = s
             .conns
             .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())).collect())
+            .map(|v| {
+                v.iter()
+                    .filter(|c| c.id <= seq)
+                    .map(|c| (c.id, c.func.clone(), c.ident, c.once))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
         if key.1 == "AncestryChanged" {
             if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
                 if seq <= *cutoff {
-                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())));
+                    funcs.extend(
+                        v.iter()
+                            .filter(|c| c.id <= seq)
+                            .map(|c| (c.id, c.func.clone(), c.ident, c.once)),
+                    );
+                    s.remove_connections(key, true, |c| c.once && c.id <= seq);
+                }
+            }
+        } else if key.1 == "Destroying" {
+            if let Some((cutoff, v)) = s.destroyed_destroying.get(&key.0) {
+                if seq <= *cutoff {
+                    funcs.extend(
+                        v.iter()
+                            .filter(|c| c.id <= seq)
+                            .map(|c| (c.id, c.func.clone(), c.ident, c.once)),
+                    );
                     s.remove_connections(key, true, |c| c.once && c.id <= seq);
                 }
             }
@@ -335,10 +357,8 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         (funcs, now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>(), removed)
     };
     if removed {
-        super::prune_listener(lua, key.0);
+        super::prune_layout_listener(lua, key.0);
     }
-    // Work count for the bench: handlers and waiters resumed.
-    rustudio_core::bench::add("dis_resumes", 0.0, (funcs.len() + waiters.len()) as u64);
     // The edit DataModel (plugins) runs the most recently connected handler
     // first, as Studio's (measured in Studio, checks/plugins/ui/README.md U14:
     // two Click handlers of one PluginToolbarButton).
@@ -346,32 +366,24 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         funcs.reverse();
     }
-    for (f, ident, owner, env) in funcs {
-        // A handler runs at its connector's identity and script owner, not the firer's,
-        // on a spare thread when there is one (scene::handler_thread).
-        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
-            super::security::set_script(lua, th, owner);
-            crate::globals_parity::set_thread_env(lua, th, env.as_ref());
-        });
+    for (id, f, ident, once) in funcs {
+        if !once && !conn_is_live(lua, key, id) {
+            continue;
+        }
+        // A handler runs at its connector's identity, not the firer's.
+        let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
+            .inspect(|th| super::security::set(th, ident));
         match th {
-            Ok((th, reusable)) => {
-                if rustudio_core::bench::lua_prof_on() {
-                    rustudio_core::bench::lua_timed(
-                        f.to_pointer() as usize ^ name_key(&key.1),
-                        || format!("{} {}", function_label(&f), key.1),
-                        || resume(lua, &th, args.to_vec()),
-                    )
-                } else {
-                    crate::script_profiler::with_entry(
-                        crate::script_profiler::EntryKind::Event,
-                        || (Some(function_label(&f)), Some(key.1.to_string())),
-                        || resume(lua, &th, args.to_vec()),
-                    )
-                }
-                if reusable {
-                    domains::assets_cloud::scene::recycle(lua, th);
-                }
-            }
+            Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
+                f.to_pointer() as usize ^ name_key(&key.1),
+                || format!("{} {}", function_label(&f), key.1),
+                || resume(lua, &th, args.to_vec()),
+            ),
+            Ok(th) => crate::script_profiler::with_entry(
+                crate::script_profiler::EntryKind::Event,
+                || (Some(function_label(&f)), Some(key.1.to_string())),
+                || resume(lua, &th, args.to_vec()),
+            ),
             Err(e) => report(lua, &e),
         }
     }

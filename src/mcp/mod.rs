@@ -1,4 +1,4 @@
-//! Rustudio's built-in MCP server (round 19): an AI agent drives a window
+//! RuStudio's built-in MCP server (round 19): an AI agent drives a window
 //! that is already open — edit mode, Play, a live Team Create session —
 //! without restarting it.
 //!
@@ -18,43 +18,34 @@
 //!   and its panel; the settings persist (settings.rs).
 //!
 //! Calls arrive on connection threads and run on the UI thread between
-//! frames (`Editor::mcp_tick`, at the end of every frame, or from the event
-//! loop while the window is hidden and gets no frames): most answer at once,
-//! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
-//! tick until done.
+//! frames (`Editor::mcp_tick`, at the end of every frame): most answer at
+//! once, the rest (yielding Luau, Play, screenshots, loads, waits) are
+//! polled each frame until done.
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+pub mod eclipse;
 mod exec;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod native_relay;
-#[cfg(not(target_arch = "wasm32"))]
+mod exec_extra;
 pub mod project_apply;
 pub mod server;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
 pub mod settings;
 pub mod tools;
+pub mod tools_extra;
 pub mod tree;
+pub mod tunnel;
 pub mod ui;
-#[cfg(target_arch = "wasm32")]
-pub mod web_transport;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub use native_relay as web_transport;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustudio_core::log::{Level, LogLine};
-use rustudio_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 
-#[cfg(not(target_arch = "wasm32"))]
-use server::{Server, Shared};
-use server::{Job, ReplySink, ToolResult};
+use server::{Job, Server, Shared, ToolResult};
 use settings::{Confirm, Group, McpSettings};
 
 /// Calls kept in the activity log.
@@ -63,16 +54,6 @@ const ACTIVITY: usize = 200;
 const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
-/// `String::truncate` panics when the index falls inside a multi-byte character
-/// (Thai, emoji), which tool arguments and results are full of.
-pub(crate) fn clip_text(s: &mut String, max: usize) {
-    if s.len() > max {
-        s.truncate(s.floor_char_boundary(max));
-        s.push('…');
-    }
-}
 
 /// One call in the activity log.
 pub struct Activity {
@@ -123,7 +104,6 @@ impl OutputMirror {
                 crate::output_panel::Kind::Info => "info",
                 crate::output_panel::Kind::Warn => "warn",
                 crate::output_panel::Kind::Error => "error",
-                crate::output_panel::Kind::System => "system",
             };
             self.lines.push_back(OutLine { seq: self.next, at: l.at.clone(), level: l.level, kind, text: l.text.clone() });
             self.next += 1;
@@ -153,148 +133,21 @@ impl OutputMirror {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct UploadMeta {
-    pub display_name: String,
-    pub description: String,
-    pub asset_type: &'static str,
-    pub kind: crate::asset_manager::AssetKind,
-    pub group_id: Option<u64>,
-    pub user_id: u64,
-    pub updated: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct BatchUploadEntry {
-    pub file: PathBuf,
-    pub display_name: String,
-    pub description: String,
-    pub asset_type: &'static str,
-    pub kind: crate::asset_manager::AssetKind,
-    pub updated: bool,
-    pub ms: u128,
-    pub result: Result<rustudio_account::cloud::UploadedAsset, String>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct BatchUploadOutcome {
-    pub entries: Vec<BatchUploadEntry>,
-    pub skipped: Vec<String>,
-    pub elapsed_s: f64,
-    pub group_id: Option<u64>,
-    pub user_id: u64,
-    pub manifest_path: Option<PathBuf>,
-}
-
-/// Restores the global profiler and Luau script profiler settings when an MCP
-/// capture finishes, times out, or is cancelled.
-pub(crate) struct ProfileGuard {
-    active: bool,
-    prev_cfg: rustudio_core::profiler::Config,
-    was_paused: bool,
-    scripts_changed: bool,
-    prev_script_live: bool,
-    prev_script_recording: bool,
-    prev_script_exact: bool,
-    prev_sample_hz: u32,
-}
-
-impl ProfileGuard {
-    pub(crate) fn new(
-        prev_cfg: rustudio_core::profiler::Config,
-        was_paused: bool,
-        scripts_changed: bool,
-        prev_script_live: bool,
-        prev_script_recording: bool,
-        prev_script_exact: bool,
-        prev_sample_hz: u32,
-    ) -> Self {
-        Self {
-            active: true,
-            prev_cfg,
-            was_paused,
-            scripts_changed,
-            prev_script_live,
-            prev_script_recording,
-            prev_script_exact,
-            prev_sample_hz,
-        }
-    }
-
-    pub(crate) fn restore(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if self.scripts_changed {
-            if !self.prev_script_recording {
-                rustudio_engine::script_profiler::stop_recording();
-            }
-            rustudio_engine::script_profiler::set_exact(self.prev_script_exact);
-            rustudio_engine::script_profiler::set_live(self.prev_script_live);
-            rustudio_engine::script_profiler::set_sample_hz(self.prev_sample_hz);
-        }
-        rustudio_core::profiler::set_config(self.prev_cfg.clone());
-        if self.was_paused {
-            rustudio_core::profiler::pause();
-        } else {
-            rustudio_core::profiler::resume();
-        }
-        rustudio_core::profiler::disable();
-    }
-}
-
-impl Drop for ProfileGuard {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 pub(crate) enum Op {
     /// Luau running; `side` None = the edit DataModel.
     /// `done`: the outcome and frames since (prints arrive a frame or two later).
     Eval { side: Option<rustudio_engine::runtime::Side>, id: u64, out_from: u64, done: Option<(J, u32)> },
-    Shot {
-        save: Option<PathBuf>,
-        requested: bool,
-        settled: bool,
-        asked: Instant,
-        #[cfg(target_arch = "wasm32")]
-        readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
-    },
+    Shot { save: Option<PathBuf>, requested: bool, settled: bool, asked: Instant },
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
     /// `failed_before`: the session's sync_failed when the wait began.
     TcWait { quiet: f32, out_from: u64, failed_before: bool },
-    /// Asset upload running on a background thread.
-    #[cfg(not(target_arch = "wasm32"))]
-    Upload { rx: Receiver<Result<rustudio_account::cloud::UploadedAsset, String>>, meta: UploadMeta },
-    /// Batch asset upload running in a worker pool on background threads.
-    #[cfg(not(target_arch = "wasm32"))]
-    UploadBatch { rx: Receiver<BatchUploadOutcome> },
-    /// Live MicroProfiler + optional Script Profiler recording.
-    Profile {
-        started: Instant,
-        duration: Duration,
-        top: usize,
-        spikes: usize,
-        save_path: Option<PathBuf>,
-        capture_scripts: bool,
-        guard: ProfileGuard,
-    },
-    /// One-shot Pixel Path Inspector capture.
-    PixelInspect {
-        uv: [f32; 2],
-        include_shader_probe: bool,
-        requested: bool,
-        start_seq: u64,
-    },
 }
 
 pub(crate) struct Pending {
-    pub reply: ReplySink,
+    pub reply: Sender<ToolResult>,
     pub act: u64,
     pub op: Op,
     pub deadline: Instant,
@@ -303,16 +156,9 @@ pub(crate) struct Pending {
 pub struct Mcp {
     pub settings: McpSettings,
     /// Where the settings are kept (None: this run doesn't keep them).
-    #[cfg(not(target_arch = "wasm32"))]
     settings_file: Option<PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) server: Option<Server>,
-    #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<Mutex<Shared>>,
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    pub(crate) web: Option<web_transport::WebTransport>,
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    pub(crate) auth_requests: VecDeque<web_transport::PendingAuth>,
     /// Why the server isn't listening (port taken, …).
     pub error: Option<String>,
     pub activity: VecDeque<Activity>,
@@ -320,6 +166,7 @@ pub struct Mcp {
     /// Calls waiting for the person: (job, activity id, asked at).
     pub(crate) confirm: VecDeque<(Job, u64, Instant)>,
     pub panel_open: bool,
+    pub tunnel: Option<tunnel::PublicTunnel>,
     pub tab: ui::Tab,
     pub output: OutputMirror,
     next_id: u64,
@@ -328,11 +175,8 @@ pub struct Mcp {
     started: bool,
     /// `RUSTUDIO_MCP=<port>`: on for this run whatever the settings say.
     pub(crate) env_port: Option<u16>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     session_file: Option<PathBuf>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     session_json: String,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     session_t: Option<Instant>,
     /// (document id, revision) and when it last changed: edits reach a live
     /// server the frame the document changes, so this is when the last one
@@ -344,32 +188,23 @@ impl Default for Mcp {
     fn default() -> Self {
         Mcp {
             settings: McpSettings::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             settings_file: None,
-            #[cfg(not(target_arch = "wasm32"))]
             server: None,
-            #[cfg(not(target_arch = "wasm32"))]
             shared: Arc::new(Mutex::new(Shared::default())),
-            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-            web: None,
-            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-            auth_requests: VecDeque::new(),
             error: None,
             activity: VecDeque::new(),
             pending: Vec::new(),
             confirm: VecDeque::new(),
             panel_open: false,
+            tunnel: None,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
             next_id: 1,
             allow_all: false,
             started: false,
             env_port: None,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_file: None,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_json: String::new(),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_t: None,
             doc_rev: (0, 0, Instant::now()),
         }
@@ -378,7 +213,8 @@ impl Default for Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(target_os = "android")]
+        crate::android::jni::set_mcp_foreground_service_active(false);
         if let Some(f) = self.session_file.take() {
             let _ = std::fs::remove_file(f);
         }
@@ -393,67 +229,40 @@ impl Mcp {
             return;
         }
         self.started = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
-            self.settings = McpSettings::load(file.as_deref());
-            // A token made now is kept, so the snippet stays valid.
-            if let Some(f) = &file {
-                if !f.exists() {
-                    let _ = self.settings.save(f);
-                }
-            }
-            self.settings_file = file;
-            self.env_port = std::env::var("RUSTUDIO_MCP").ok().and_then(|v| match v.trim() {
-                "" | "0" => None,
-                "1" => Some(self.settings.port),
-                p => p.parse().ok(),
-            });
-            // RUSTUDIO_MCP_PANEL=1 | settings | connect | activity: the panel
-            // open from the start, on that page (screenshots).
-            if let Ok(v) = std::env::var("RUSTUDIO_MCP_PANEL") {
-                self.panel_open = !v.is_empty() && v != "0";
-                self.tab = match v.as_str() {
-                    "permissions" => ui::Tab::Permissions,
-                    "connect" => ui::Tab::Connect,
-                    "activity" => ui::Tab::Activity,
-                    _ => ui::Tab::Settings,
-                };
-            }
-            if let Ok(t) = std::env::var("RUSTUDIO_MCP_TOKEN") {
-                if !t.is_empty() {
-                    self.settings.token = t;
-                }
+        let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
+        let needs_persist = file.as_ref().is_some_and(|f| {
+            !f.exists()
+                || std::fs::read_to_string(f)
+                    .ok()
+                    .map(|raw| !raw.contains("\"connect_code\""))
+                    .unwrap_or(true)
+        });
+        self.settings = McpSettings::load(file.as_deref());
+        // Persist newly generated token / permanent connect code so snippets and links stay valid.
+        if let Some(f) = &file {
+            if needs_persist {
+                let _ = self.settings.save(f);
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = keep;
-            self.settings = McpSettings::load(None);
-            let _ = self.settings.save_web();
-            // Support `?mcp=1` or `?mcp_panel=1` URL query params for local testing.
-            if let Some(search) = web_sys::window().and_then(|w| w.location().search().ok()) {
-                for pair in search.trim_start_matches('?').split('&') {
-                    if pair == "mcp=1" || pair == "mcp=true" {
-                        self.settings.enabled = true;
-                    } else if let Some(p) = pair.strip_prefix("mcp_panel=") {
-                        self.panel_open = !p.is_empty() && p != "0";
-                        self.tab = match p {
-                            "permissions" => ui::Tab::Permissions,
-                            "connect" => ui::Tab::Connect,
-                            "activity" => ui::Tab::Activity,
-                            _ => ui::Tab::Settings,
-                        };
-                    } else if let Some(tok) = pair.strip_prefix("mcp_token=") {
-                        if !tok.is_empty() {
-                            self.settings.token = tok.to_string();
-                        }
-                    } else if let Some(sid) = pair.strip_prefix("mcp_session=") {
-                        if sid.len() >= 8 {
-                            self.settings.session_id = sid.to_string();
-                        }
-                    }
-                }
+        self.settings_file = file;
+        self.env_port = std::env::var("RUSTUDIO_MCP").ok().and_then(|v| match v.trim() {
+            "" | "0" => None,
+            "1" => Some(self.settings.port),
+            p => p.parse().ok(),
+        });
+        // RUSTUDIO_MCP_PANEL=1 | settings | connect | activity: the panel
+        // open from the start, on that page (screenshots).
+        if let Ok(v) = std::env::var("RUSTUDIO_MCP_PANEL") {
+            self.panel_open = !v.is_empty() && v != "0";
+            self.tab = match v.as_str() {
+                "connect" => ui::Tab::Connect,
+                "activity" => ui::Tab::Activity,
+                _ => ui::Tab::Settings,
+            };
+        }
+        if let Ok(t) = std::env::var("RUSTUDIO_MCP_TOKEN") {
+            if !t.is_empty() {
+                self.settings.token = t;
             }
         }
     }
@@ -462,123 +271,85 @@ impl Mcp {
         self.settings.enabled || self.env_port.is_some()
     }
 
-    /// True when MCP has an active transport or pending work that should keep
-    /// being serviced while the window is hidden or Android is suspended.
-    pub fn is_background_active(&self) -> bool {
-        if self.wanted() || !self.pending.is_empty() || !self.confirm.is_empty() {
-            return true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.server.is_some() {
-            return true;
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if self.web.is_some() || !self.auth_requests.is_empty() {
-            return true;
-        }
-        false
-    }
-
-    /// True when MCP has incoming jobs or in-flight ops that should be ticked
-    /// immediately rather than waiting for the idle background poll cadence.
-    pub fn has_urgent_work(&self) -> bool {
-        if !self.pending.is_empty() {
-            return true;
-        }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        if self.web.as_ref().is_some_and(|w| w.has_pending_work()) {
-            return true;
-        }
-        false
-    }
-
     /// Saves the settings (when this run keeps them).
     pub fn save_settings(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(f) = &self.settings_file {
             if let Err(e) = self.settings.save(f) {
                 self.error = Some(format!("Could not save the MCP settings: {e}"));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = self.settings.save_web();
+    }
+
+    pub fn toggle_public_tunnel(&mut self) {
+        if self.tunnel.is_some() {
+            self.tunnel = None;
+            self.sync_android_foreground_service();
+            return;
+        }
+        if let Some(port) = self.port() {
+            if !self.settings.require_token {
+                self.settings.require_token = true;
+                self.save_settings();
+            }
+            self.tunnel = Some(tunnel::PublicTunnel::start(
+                port,
+                self.settings.relay_url.clone(),
+                self.settings.connect_code.clone(),
+                self.settings.token.clone(),
+            ));
+            self.sync_android_foreground_service();
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_android_foreground_service(&self) {
+        #[cfg(target_os = "android")]
+        {
+            let active = self.server.is_some() || self.tunnel.is_some();
+            crate::android::jni::set_mcp_foreground_service_active(active);
+        }
+    }
+
+    pub fn has_urgent_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
+    }
+
+    /// Re-registers the active tunnel with the relay after `connect_code`,
+    /// `relay_url`, or `token` changes.
+    pub fn sync_tunnel_relay(&self) {
+        if let Some(t) = &self.tunnel {
+            t.update_relay(
+                self.settings.relay_url.clone(),
+                self.settings.connect_code.clone(),
+                self.settings.token.clone(),
+            );
+        }
+    }
+
+    /// Generates a new 100-character permanent connect code, persists it, and
+    /// re-registers with the relay if the public tunnel is active.
+    pub fn regenerate_connect_code(&mut self) {
+        self.settings.regenerate_connect_code();
+        self.save_settings();
+        self.sync_tunnel_relay();
+    }
+
+    pub fn tunnel_state(&self) -> tunnel::TunnelState {
+        self.tunnel.as_ref().map(|t| t.snapshot()).unwrap_or_default()
+    }
+
     pub fn port(&self) -> Option<u16> {
         self.server.as_ref().map(|s| s.port)
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn port(&self) -> Option<u16> {
-        None
-    }
-
-    /// Local loopback Streamable HTTP URL (`http://127.0.0.1:<port>/mcp`),
-    /// available on desktop, Android, and iOS (for Termux, local Android AI
-    /// clients, or PC via `adb forward`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn local_url(&self) -> String {
-        let p = self.port().unwrap_or(self.env_port.unwrap_or(self.settings.port));
-        format!("http://127.0.0.1:{p}/mcp")
-    }
-
     pub fn url(&self) -> Option<String> {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        {
-            self.port().map(|p| format!("http://127.0.0.1:{p}/mcp"))
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            self.web
-                .as_ref()
-                .and_then(|w| w.mcp_url())
-                .or_else(|| Some(web_transport::fallback_mcp_url(&self.settings.session_id)))
-        }
+        self.port().map(|p| format!("http://127.0.0.1:{p}/mcp"))
     }
 
     pub fn clients(&self) -> Vec<server::ClientInfo> {
-        let mut out = Vec::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(s) = self.shared.lock() {
-            out.extend(s.connected());
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if let Some(w) = &self.web {
-            out.extend(w.clients());
-        }
-        out
+        self.shared.lock().map(|s| s.connected()).unwrap_or_default()
     }
 
-    /// Reconnects the mobile cloud relay immediately after returning from background.
-    pub fn on_resumed(&self) {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        if let Some(w) = &self.web {
-            w.on_resumed();
-        }
-    }
-
-    fn deliver_reply(&self, reply: ReplySink, r: ToolResult) {
-        match reply {
-            #[cfg(not(target_arch = "wasm32"))]
-            ReplySink::Channel(tx) => {
-                let _ = tx.send(r);
-            }
-            ReplySink::Web { req_id, rpc_id } => {
-                #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-                if let Some(w) = &self.web {
-                    w.send_tool_result(&req_id, &rpc_id, &r);
-                }
-                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-                let _ = (req_id, rpc_id, r);
-            }
-        }
-    }
-
-    /// Starts or stops the local `127.0.0.1` HTTP server to match the settings.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Starts or stops listening to match the settings.
     fn sync_server(&mut self, ctx: &egui::Context) {
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
@@ -590,26 +361,16 @@ impl Mcp {
         }
         // A port change restarts it.
         if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
-            self.server = None;
-            self.shared.lock().unwrap().clients.clear();
+            self.stop_server();
         }
         if want && self.server.is_none() && self.error.is_none() {
             match Server::start(port, settings::PORT_TRIES, self.shared.clone()) {
                 Ok(s) => {
-                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                    {
-                        self.error = None;
-                    }
+                    self.error = None;
                     self.server = Some(s);
+                    self.sync_android_foreground_service();
                 }
-                Err(e) => {
-                    #[cfg(any(target_os = "ios", target_os = "android"))]
-                    log::warn!(target: "rustudio::mcp", "local 127.0.0.1 MCP bind failed: {e}");
-                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                    {
-                        self.error = Some(e);
-                    }
-                }
+                Err(e) => self.error = Some(e),
             }
         } else if !want && self.server.is_some() {
             self.stop_server();
@@ -619,68 +380,22 @@ impl Mcp {
         }
     }
 
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    fn sync_server_web(&mut self, ctx: &egui::Context, info: &J) {
-        let want = self.wanted();
-        if self
-            .web
-            .as_ref()
-            .is_some_and(|w| w.session_id() != self.settings.session_id)
-        {
-            self.stop_server();
-        }
-        if want && self.web.is_none() && self.error.is_none() {
-            self.web = Some(web_transport::WebTransport::start(
-                self.settings.session_id.clone(),
-                self.settings.token.clone(),
-                self.settings.require_token,
-                info.clone(),
-                ctx.clone(),
-            ));
-        } else if !want && self.web.is_some() {
-            self.stop_server();
-        }
-        if let Some(w) = &mut self.web {
-            w.sync_settings(&self.settings.token, self.settings.require_token, info, ctx);
-            w.tick(ctx);
-            if let web_transport::WebState::Error(e) = w.state() {
-                self.error = Some(e);
-            } else {
-                self.error = None;
-            }
-        }
-        if !want {
-            self.error = None;
-        }
-    }
-
     fn stop_server(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.server = None;
-            self.shared.lock().unwrap().clients.clear();
-        }
+        self.tunnel = None;
+        self.server = None;
+        self.sync_android_foreground_service();
+        self.shared.lock().unwrap().clients.clear();
         // Calls still queued or running get an answer.
-        let pending = std::mem::take(&mut self.pending);
-        for p in pending {
-            self.deliver_reply(p.reply, ToolResult::error("rustudio's MCP server was turned off"));
+        for p in self.pending.drain(..) {
+            let _ = p.reply.send(ToolResult::error("rustudio's MCP server was turned off"));
         }
-        let confirm = std::mem::take(&mut self.confirm);
-        for (job, _, _) in confirm {
-            self.deliver_reply(job.reply, ToolResult::error("rustudio's MCP server was turned off"));
+        for (job, _, _) in self.confirm.drain(..) {
+            let _ = job.reply.send(ToolResult::error("rustudio's MCP server was turned off"));
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            self.auth_requests.clear();
-            self.web = None;
+        if let Some(f) = self.session_file.take() {
+            let _ = std::fs::remove_file(f);
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        {
-            if let Some(f) = self.session_file.take() {
-                let _ = std::fs::remove_file(f);
-            }
-            self.session_json.clear();
-        }
+        self.session_json.clear();
     }
 
     /// Retries listening after an error (the panel's button, a port change).
@@ -693,7 +408,10 @@ impl Mcp {
         let id = self.next_id;
         self.next_id += 1;
         let mut args = job.args.to_string();
-        clip_text(&mut args, 300);
+        if args.len() > 300 {
+            args.truncate(args.floor_char_boundary(300));
+            args.push('…');
+        }
         self.activity.push_front(Activity {
             id,
             at: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -713,7 +431,10 @@ impl Mcp {
         if let Some(a) = self.activity.iter_mut().find(|a| a.id == id) {
             a.ok = Some(!r.is_error);
             let mut s = r.summary();
-            clip_text(&mut s, 2000);
+            if s.len() > 2000 {
+                s.truncate(s.floor_char_boundary(2000));
+                s.push('…');
+            }
             a.result = s;
             a.ms = Some(a.started.elapsed().as_millis());
         }
@@ -724,7 +445,7 @@ impl Mcp {
         self.next_id
     }
 
-    /// Calls still running or waiting for the person to allow them.
+    /// Calls still running or waiting for user confirmation.
     pub(crate) fn has_work(&self) -> bool {
         !self.pending.is_empty() || !self.confirm.is_empty()
     }
@@ -747,61 +468,23 @@ impl crate::app::Editor {
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
-        #[cfg(not(target_arch = "wasm32"))]
         self.mcp.sync_server(ctx);
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            let info = self.mcp_session_json(0);
-            self.mcp.sync_server_web(ctx, &info);
-        }
         self.mcp.output.sync(&self.game.log, self.game.log_drained);
         let rev = (self.game.doc.id, self.game.doc.revision);
         if (self.mcp.doc_rev.0, self.mcp.doc_rev.1) != rev {
             self.mcp.doc_rev = (rev.0, rev.1, Instant::now());
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.mcp_publish_session();
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            if let Some(w) = &mut self.mcp.web {
-                for a in w.drain_auth_requests() {
-                    self.mcp.auth_requests.push_back(a);
-                }
-            }
-            while self
-                .mcp
-                .auth_requests
-                .front()
-                .is_some_and(|a| a.asked.elapsed() > CONFIRM_TIMEOUT)
-            {
-                if let Some(a) = self.mcp.auth_requests.pop_front() {
-                    if let Some(w) = &self.mcp.web {
-                        w.send_auth_decision(&a.auth_id, false);
-                    }
-                }
+        if self.mcp.panel_open {
+            let ts = self.mcp.tunnel_state();
+            if ts.running && (ts.connecting || (!ts.relay_registered && ts.relay_error.is_none())) {
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
-        let mut any_transport = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            any_transport |= self.mcp.server.is_some();
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            any_transport |= self.mcp.web.is_some();
-        }
-        if !any_transport {
+        if self.mcp.server.is_none() {
             return;
         }
-        let mut jobs: Vec<Job> = Vec::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(s) = &self.mcp.server {
-            jobs.extend(s.jobs.try_iter());
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if let Some(w) = &mut self.mcp.web {
-            jobs.extend(w.drain_jobs());
-        }
+        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().collect()).unwrap_or_default();
         for job in jobs {
             let act = self.mcp.log_start(&job);
             match self.mcp_gate(&job) {
@@ -834,15 +517,11 @@ impl crate::app::Editor {
         } else if !self.mcp.confirm.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if !self.mcp.auth_requests.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
     }
 
-    pub(crate) fn mcp_finish(&mut self, reply: ReplySink, act: u64, r: ToolResult) {
+    pub(crate) fn mcp_finish(&mut self, reply: Sender<ToolResult>, act: u64, r: ToolResult) {
         self.mcp.log_end(act, &r);
-        self.mcp.deliver_reply(reply, r);
+        let _ = reply.send(r);
     }
 
     /// Runs a call (allowed, confirmed).
@@ -903,7 +582,6 @@ impl crate::app::Editor {
     }
 
     /// Keeps this window's entry in the sessions folder current.
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn mcp_publish_session(&mut self) {
         let Some(port) = self.mcp.port() else { return };
         if self.mcp.session_t.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -929,6 +607,9 @@ impl crate::app::Editor {
 
     pub(crate) fn mcp_mode(&self) -> &'static str {
         use rustudio_engine::runtime::RunMode;
+        if self.game.is_starting_play() {
+            return "starting";
+        }
         match self.game.play.as_ref().map(|p| p.mode) {
             None => "edit",
             Some(RunMode::Run) => "run",
@@ -939,21 +620,10 @@ impl crate::app::Editor {
     fn mcp_session_json(&self, port: u16) -> J {
         let doc = &self.game.doc;
         let live = self.live_team_create_ids();
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let url = format!("http://127.0.0.1:{port}/mcp");
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        let url = {
-            let _ = port;
-            self.mcp.url().unwrap_or_default()
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let pid = std::process::id();
-        #[cfg(target_arch = "wasm32")]
-        let pid = 0u32;
         json!({
-            "pid": pid,
+            "pid": std::process::id(),
             "port": port,
-            "url": url,
+            "url": format!("http://127.0.0.1:{port}/mcp"),
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "place_id": doc.cloud.as_ref().map(|o| o.place_id),
@@ -970,26 +640,6 @@ mod tests {
 
     fn line(at: &str, text: &str) -> LogLine {
         LogLine { at: at.into(), level: Level::Info, text: text.into() }
-    }
-
-    #[test]
-    fn clip_text_keeps_char_boundaries() {
-        // Thai is three bytes: 2000 falls inside the 667th character.
-        let mut thai = "ก".repeat(1000);
-        clip_text(&mut thai, 2000);
-        assert_eq!(thai.chars().count(), 667);
-        assert!(thai.ends_with('…'));
-
-        // Emoji are four bytes: 401 falls inside the 101st.
-        let mut emoji = "😀".repeat(101);
-        clip_text(&mut emoji, 401);
-        assert_eq!(emoji.chars().count(), 101);
-        assert!(emoji.ends_with('…'));
-
-        // Fits: untouched, no ellipsis.
-        let mut short = "สวัสดี".to_string();
-        clip_text(&mut short, 300);
-        assert_eq!(short, "สวัสดี");
     }
 
     #[test]

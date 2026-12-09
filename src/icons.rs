@@ -4,8 +4,9 @@ use egui::{Painter, Rect, Sense, Vec2};
 
 /// The same embedded artwork is used in the chrome and native window icon.
 const LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-256.png");
-/// Compact 64x64 December logo variant (~8 KB) used for the corner logo and window icon.
-const CHRISTMAS_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-christmas-64.png");
+
+/// Rare splash-screen logo Easter egg (lazily decoded only when triggered).
+const RARE_SPLASH_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-splash-rare.png");
 
 pub fn paint_logo(p: &Painter, r: Rect) {
     let id = egui::Id::new("rustudio-app-icon");
@@ -31,86 +32,57 @@ pub fn paint_logo(p: &Painter, r: Rect) {
 }
 
 pub fn logo(ui: &mut egui::Ui, size: f32) {
-    let festive = crate::christmas::is_active();
-    let sense = if festive { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint_logo(ui.painter(), r);
-    if festive {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            crate::christmas::trigger(ui.ctx());
-        }
-    }
+}
+
+/// Rare loading-screen logo variant, allocating the exact same square footprint
+/// as `logo()` and lazily decoding/caching the texture only when called.
+#[allow(dead_code)]
+pub fn rare_splash_logo(ui: &mut egui::Ui, size: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p = ui.painter();
+    let id = egui::Id::new("rustudio-rare-splash-icon");
+    let texture = p
+        .ctx()
+        .data_mut(|data| data.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let rgba = image::load_from_memory(RARE_SPLASH_LOGO_PNG)
+                .expect("embedded rare splash icon must be a valid PNG")
+                .to_rgba8();
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let texture = p.ctx().load_texture(
+                "rustudio-rare-splash-icon",
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            p.ctx()
+                .data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        });
+    p.image(
+        texture.id(),
+        r,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
 }
 
 /// RGBA pixels of the logo for the window icon.
 pub fn logo_rgba(size: u32) -> Vec<u8> {
-    let bytes = if crate::christmas::is_active() { CHRISTMAS_LOGO_PNG } else { LOGO_PNG };
-    let image = image::load_from_memory(bytes)
+    let image = image::load_from_memory(LOGO_PNG)
         .expect("embedded Rustudio icon must be a valid PNG")
         .to_rgba8();
-    if image.width() == size && image.height() == size {
-        return image.into_raw();
-    }
     image::imageops::resize(&image, size, size, image::imageops::FilterType::Lanczos3).into_raw()
 }
 
-/// Monotonic visual revision bumped when the active Icon Pack changes.
-#[inline]
-pub fn rev() -> u64 {
-    rustudio_engine::ti::icon_pack_rev()
-}
-
-/// Small icon for a class in the Explorer and dialogs: checks active Icon Pack
-/// overrides first (bitmap PNG, sprite-sheet atlas cell, or glyph/color remap),
-/// else bundled primitive artwork or its Tabler glyph in its family's colour.
+/// Small icon for a class in the Explorer and dialogs: its own Tabler glyph
+/// in its family's colour (src/class_icons.rs).
 pub fn paint_class_icon(p: &Painter, r: Rect, class: &str) {
-    paint_instance_icon(p, r, class, None);
-}
-
-/// Paints an instance icon in Explorer, checking active Icon Pack overrides
-/// first (including runtime Modern/Classic Studio icons) before falling back to
-/// RusTudio's bundled primitive shape artwork and Tabler class glyphs.
-pub fn paint_instance_icon(p: &Painter, r: Rect, class: &str, shape: Option<u32>) {
-    if let Some(ov) = crate::addons::resolve_class_icon(class) {
-        match ov {
-            crate::addons::ClassIconOverride::Bitmap { rev, key, bytes } => {
-                if rustudio_engine::ti::paint_cached_bitmap(
-                    p,
-                    r,
-                    "addon-class-icon",
-                    rev,
-                    &key,
-                    &bytes,
-                ) {
-                    return;
-                }
-            }
-            crate::addons::ClassIconOverride::AtlasCell { rev, key, bytes, index } => {
-                if rustudio_engine::ti::paint_cached_atlas_cell(
-                    p,
-                    r,
-                    "addon-class-atlas",
-                    rev,
-                    &key,
-                    &bytes,
-                    index,
-                ) {
-                    return;
-                }
-            }
-            crate::addons::ClassIconOverride::Glyph { glyph, color } => {
-                let (default_name, default_color) = crate::class_icons::icon_for(class);
-                let name = glyph.as_deref().unwrap_or(default_name);
-                let col = color.unwrap_or(default_color);
-                rustudio_engine::ti::paint(p, r.expand(1.0), name, col);
-                return;
-            }
-        }
-    }
-    if paint_part_icon(p, r, class, shape) { return; }
+    if paint_part_icon(p, r, class, None) { return; }
     let (name, color) = crate::class_icons::icon_for(class);
     rustudio_engine::ti::paint(p, r.expand(1.0), name, color);
 }
@@ -146,4 +118,18 @@ fn part_artwork(class: &str, shape: Option<u32>) -> Option<(&'static str, &'stat
         ("Part", Some(2)) => ("Cylinder", include_bytes!("../assets/icons/parts/Cylinder.png")),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rare_splash_logo_decodes_to_256x256_rgba() {
+        let rgba = image::load_from_memory(RARE_SPLASH_LOGO_PNG)
+            .expect("embedded rare splash icon must decode as a valid PNG")
+            .to_rgba8();
+        assert_eq!(rgba.dimensions(), (256, 256));
+        assert_eq!(rgba.as_raw().len(), 256 * 256 * 4);
+    }
 }

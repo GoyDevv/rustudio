@@ -24,21 +24,56 @@ pub fn platform_locks() -> bool {
 }
 
 static LOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static CAPTURE_FN: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+static CURSOR_VISIBLE_FN: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Installs the platform pointer-capture callback (Android API 26+ View.requestPointerCapture).
+pub fn install_capture(f: fn(bool)) {
+    let _ = CAPTURE_FN.set(f);
+}
+
+/// Engages or releases platform pointer capture when a capture hook is installed.
+pub fn set_captured(on: bool) {
+    if let Some(f) = CAPTURE_FN.get() {
+        f(on);
+    }
+}
+
+/// Installs the platform cursor-visibility callback (Android virtual cursor).
+pub fn install_cursor_visible(f: fn(bool)) {
+    let _ = CURSOR_VISIBLE_FN.set(f);
+}
+
+/// Updates virtual cursor visibility when a hook is installed.
+pub fn set_cursor_visible(visible: bool) {
+    if let Some(f) = CURSOR_VISIBLE_FN.get() {
+        f(visible);
+    }
+}
 
 /// The window's real backend, once it exists (app.rs, from its raw window
 /// handle): Some(true) on Wayland. Better than the environment guess (a
 /// failed Wayland connection falls back to X11).
 pub fn note_window(wayland: Option<bool>) {
     if let Some(w) = wayland {
-        let _ = LOCKS.set(w || cfg!(target_os = "macos"));
+        // (Android: no cursor at all; detect_locks' answer stands, else a
+        // game grab would fall back to Confined and send a cursor position
+        // every frame, which winit rejects with a logged warning each)
+        let _ = LOCKS.set(w || cfg!(target_os = "macos") || cfg!(target_os = "android"));
     }
 }
 
 fn detect_locks() -> bool {
-    if cfg!(target_os = "macos") || cfg!(target_arch = "wasm32") {
+    if cfg!(target_os = "macos") {
         return true;
     }
-    if cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))) {
+    // Android: no cursor to lock or confine; a finger's travel must never
+    // be taken for a lock that failed (the look would end up Confined and
+    // re-centring a pointer that isn't there).
+    if cfg!(target_os = "android") {
+        return true;
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) {
         return wayland_session(
             std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
             std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()),

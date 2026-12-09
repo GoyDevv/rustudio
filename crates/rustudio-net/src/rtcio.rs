@@ -9,16 +9,12 @@
 //!   77-byte ping the server echoes. DATAGRAM frames carry
 //!   `<u8 2><QUIC varint seq><u8 0>` + an unreliable replicator message.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{NetError, Result};
 
 pub const CH_CONTROL0: u8 = 0;
 pub const CH_REPLICATION: u8 = 4;
 pub const CH_PING: u8 = 6;
 pub const TAG_CTRL: [u8; 4] = *b"ctrl";
-/// Client-to-server unreliable datagram lane id bound to `(CH_REPLICATION, lane 3)`.
-/// Carries `0x83 0x05/0x06` replicator ping / ping-back items [verified: capture].
-pub const DATAGRAM_LANE_REP_PING: u8 = 2;
 
 pub fn lane_tag(seq: u32) -> [u8; 4] {
     seq.to_be_bytes()
@@ -32,13 +28,7 @@ pub fn frame(msg: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Build a lane's 7-byte header: `06 01 <channel> <4-byte tag>`.
-pub fn lane_header(channel: u8, tag: [u8; 4]) -> [u8; 7] {
-    [6, 1, channel, tag[0], tag[1], tag[2], tag[3]]
-}
-
 /// Open a client lane and write its header.
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn open_lane(
     conn: &quinn::Connection,
     channel: u8,
@@ -48,7 +38,7 @@ pub async fn open_lane(
         .open_uni()
         .await
         .map_err(|e| NetError::Other(format!("open stream: {e}")))?;
-    let hdr = lane_header(channel, tag);
+    let hdr = [6, 1, channel, tag[0], tag[1], tag[2], tag[3]];
     s.write_all(&hdr)
         .await
         .map_err(|e| NetError::Other(format!("write: {e}")))?;
@@ -60,7 +50,6 @@ pub async fn open_lane(
 pub static BYTES_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BYTES_RECEIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn send(s: &mut quinn::SendStream, msg: &[u8]) -> Result<()> {
     BYTES_SENT.fetch_add(msg.len() as u64 + 4, std::sync::atomic::Ordering::Relaxed);
     s.write_all(&frame(msg))
@@ -69,7 +58,6 @@ pub async fn send(s: &mut quinn::SendStream, msg: &[u8]) -> Result<()> {
 }
 
 /// Read a server lane's 7-byte header: (channel, tag).
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn read_header(r: &mut quinn::RecvStream) -> Option<(u8, [u8; 4])> {
     let mut h = [0u8; 7];
     r.read_exact(&mut h).await.ok()?;
@@ -81,7 +69,6 @@ pub async fn read_header(r: &mut quinn::RecvStream) -> Option<(u8, [u8; 4])> {
 
 /// Read the next message from a lane, preserving QUIC reset/finish errors for
 /// diagnostics. Callers that only need `Option` can use [`read_msg`].
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn read_msg_result(r: &mut quinn::RecvStream) -> Result<Vec<u8>> {
     let mut l = [0u8; 4];
     r.read_exact(&mut l)
@@ -97,7 +84,6 @@ pub async fn read_msg_result(r: &mut quinn::RecvStream) -> Result<Vec<u8>> {
 }
 
 /// Read the next message from a lane, `None` at the end.
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn read_msg(r: &mut quinn::RecvStream) -> Option<Vec<u8>> {
     read_msg_result(r).await.ok()
 }

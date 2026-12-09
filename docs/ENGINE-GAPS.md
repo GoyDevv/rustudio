@@ -69,54 +69,6 @@ UIModifier is a second button held with UIButton, context Priority and Sink
 apply as for keys, and a press that never gets its MouseButton1Up ends when
 the left mouse button comes up or the button leaves the game.
 
-## Device Simulator (the device's input and screen)
-
-Scripts always saw a desktop: UserInputService's TouchEnabled / GamepadEnabled
-were false, PreferredInput KeyboardAndMouse, IsTenFootInterface false,
-CurrentScreenOrientation LandscapeLeft, ViewportDisplaySize Medium, and the
-ScreenInsets only knew the top bar. With Test > Device Simulator (or
-`--device ID`) they now answer for the simulated device, with the numbers
-measured in Studio's Play for each of its 43 presets (docs/MECHANICS.md,
-Device Simulator):
-
-| Member | Status |
-|---|---|
-| UserInputService TouchEnabled, KeyboardEnabled, MouseEnabled, GamepadEnabled, PreferredInput | **done**: the device's own flags; Changed fires on a switch mid-Play, in Studio's order |
-| GuiService:IsTenFootInterface() | **done**: true on Xbox / PlayStation |
-| PlayerGui.CurrentScreenOrientation | **done**: Portrait / LandscapeRight on a device, a frame after the view turns |
-| GuiService.ViewportDisplaySize | **done**: the device's own |
-| ScreenInsets None / DeviceSafeInsets, GuiService:GetInsetArea, Camera.ViewportSize | **done**: the safe area, and the whole screen under the notch for None |
-| Camera:ViewportPointToRay / WorldToViewportPoint on a device | **done**: projected over the whole screen, from the safe area's corner |
-| UserInputService.GamepadConnected / GamepadDisconnected for the device's own pad | **done**: consoles, headsets, the handhelds and the TV hold Gamepad1 |
-| Edit-mode ScreenGui insets and view size on a device | estimate: the edit view's GUIs keep covering the safe area; flags are the device's (measured) |
-| UserInputService TouchStarted / TouchMoved / TouchEnded, TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchSwipe, TouchPinch, TouchRotate; InputBegan / Changed / Ended with UserInputType Touch (UserInputService, bound actions and GuiObjects) | **done** (mouse-as-touch on a simulated phone or tablet): one InputObject per finger; Roblox's PlayerModule thumbstick and jump button work from it |
-| Input action system KeyCode TouchPosition (with a UIModifier), TouchDelta, TouchPinch | **done**: Roblox's Input Action System player scripts (Workspace.PlayerScriptsUseInputActionSystem) get their DynamicThumbstick, touch camera and pinch zoom from fingers; which fingers count and the pinch's units are estimates |
-| Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
-| GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
-
-## Server Authority
-
-Workspace.AuthorityMode was loaded and saved and nothing read it: a Server
-Authority place played as a classic one. Measured against Studio 0.749 with
-small test places (details in docs/MECHANICS.md, Server
-Authority):
-
-| Member | Status |
-|---|---|
-| AuthorityMode and its five settings (NextGenerationReplication, PlayerScriptsUseInputActionSystem, SignalBehavior, UseFixedSimulation, StreamingEnabled) | **done**: setting Server in Properties sets the five in the same undo step; Play runs a Server place with them whatever the file says (estimate); the PlayerModule's ServerAuthority scripts run (measured) |
-| UseFixedSimulation | **done**: 60 Hz simulation frames, four world ticks each, at most 4 a rendered frame (measured); the Humanoid controller and the Animators step per simulation frame |
-| RunService:BindToSimulation / BindToAnimation at a fixed StepFrequency, priority | **done** under fixed simulation (Studio 0.749's order, deltaTime and tie rule, measured); without it they keep running once a rendered frame, as Studio does (measured in Studio 0.749) |
-| `time()` fixed-step under fixed simulation | **done**: frame / 60 in single precision on both sides (measured in Studio 0.749) |
-| Simulation access errors in BindToSimulation / BindToAnimation callbacks | **done**: Studio 0.749's rule and messages (measured) |
-| InputAction state replication (actions under the Player) | **done**: client → server each simulation frame; the server copy's events fire on a change (estimate) |
-| ControlState replication (Owner = the player) | **done**: the owner's fields become the server's state each simulation frame, no extra frame of delay |
-| Player:GetCameraState | **done** (1:1 Studio RE, exact error strings and defaults) |
-| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (1:1 Studio RE, : warnings, assembly propagation, snapshot history, exact physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
-| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` 1:1 RE); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` exact Studio SA errors |
-| Instance stitching (Instance.new / Clone / fromExisting in simulation callbacks) | **done**: deterministic GUID hash, same-frame chained stitching, default-reset + `Attributes`/`Tags` reconciliation, rollback preservation, resimulation recycling, and confirmed-frame expiry |
-| Attribute limits under NextGenerationReplication | **done** on the server (1:1 Studio RE, : UTF-8 byte limits, exact type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
-| Workspace.AuthorityMode read by game scripts | **done**: readable on both sides (measured; the API dump still says RobloxScriptSecurity), not writable |
-
 ## Round 19: the whole corpus, and what was wrong rather than missing
 
 Ranked by `RUSTUDIO_GAPS` calls summed over the six fidelity places (Place A's
@@ -176,7 +128,7 @@ documented one (create.roblox.com/docs/reference/engine/classes/…).
 | 16 | 2 | ScriptContext.Error | event-unwired | Fires when a script errors: (message, stackTrace, script) | Place A DevErrors, Main | **done**: fired for every script error on that side, with the script when its name resolves |
 | 17 | 2 | StudioTestService.GetTestArgs | missing | The arguments a test run was started with (ExecuteRunModeAsync / ExecutePlayModeAsync); nil for a plain Play | Place A DevTest, Progression | **done**: nil |
 | 18 | 1 | UserInputService.GamepadDisconnected | event-unwired | Fires when a gamepad is unplugged, with its UserInputType | Place A GameInput | open: no gamepad input yet |
-| 19 | 1 | UserInputService.LastInputTypeChanged | event-unwired | Fires when the kind of input the player last used changes (keyboard, mouse movement, a button…), with the new UserInputType | Place A GameInput | **done**: from the input stream; GetLastInputType() follows it |
+| 19 | 1 | UserInputService.LastInputTypeChanged | event-unwired | Fires when the kind of input the player last used changes (keyboard, mouse movement, a button…), with the new UserInputType | Place A GameInput | **done**: from the input stream; GetLastInputType() follows it, and before any input answers the device's kind (Touch on a touch screen, Keyboard on a desktop) as Roblox does — the PlayerModule picks its touch controls from that first answer |
 
 After the fixes the same runs touch: Place A 3 open gaps (GuiService.MenuOpened,
 Humanoid.Seated, UserInputService.GamepadDisconnected), demo and control 6
@@ -219,7 +171,7 @@ E / F), with `RUSTUDIO_GAPS` (`../checks/coverage/gaps-*-r14.json`):
 | 2 | 18 | TweenBase.PlaybackState | default-only | Place B | **done**: Begin / Delayed / Playing / Paused / Completed / Cancelled from the tween's run |
 | 3 | 7 | Model.WorldPivot (write) | write-ignored | newer Place A build (Bo3Map) | **done**: with a PrimaryPart, sets its PivotOffset = PrimaryPart.CFrame⁻¹ · pivot; else the model's WorldPivotData; GetPivot / WorldPivot read it back |
 | 4 | 2 | UIGridStyleLayout.AbsoluteContentSize | default-only | Godelz RPG | **done**: the extent of the visible GuiObjects it lays out, as drawn last frame (UDim2 rects before) |
-| 5 | 2 | UserInputService.GamepadDisconnected | event-unwired | Place A, newer Place A | **done**: Play scans the joystick devices (/dev/input/by-id/*-event-joystick; Linux only, none on macOS or Windows yet) about once a second and fires GamepadConnected / GamepadDisconnected with Gamepad1…8; GetConnectedGamepads / GetNavigationGamepads / GetGamepadConnected answer from it. Since then host pads are read through gilrs on every platform, buttons and sticks included (crates/rustudio-player/src/gamepad.rs) |
+| 5 | 2 | UserInputService.GamepadDisconnected | event-unwired | Place A, newer Place A | **done**: Play scans the joystick devices (/dev/input/by-id/*-event-joystick; Linux only, none on macOS or Windows yet) about once a second and fires GamepadConnected / GamepadDisconnected with Gamepad1…8; GetConnectedGamepads / GetNavigationGamepads / GetGamepadConnected answer from it (buttons and sticks: not yet) |
 | 6 | 2 | Mouse.Icon | stub default | PlayerModule (shift-lock) | **done**: UserInputService.MouseIcon, else the PlayerMouse's Icon, is drawn centred on the pointer over the game view in place of the system arrow |
 
 After these, a stub-hit count from the noise of unset object properties
@@ -289,6 +241,59 @@ Not API gaps but engine bugs the Place A match exposed (enemies never spawned):
   shapes (Place A's headroom probes rely on it: a turned brush's or a terrain
   chunk's box covers far more than the part). Now exact: box vs box by
   separating axes, box vs mesh triangles (crates/rustudio-physics/src/query_shapes.rs).
+- **A layout inside a Folder laid out nothing**: `gui_walk.rs` flattened a
+  Folder's GuiObjects into its parent's children and looked for a
+  UIListLayout / UIGridLayout / UIPageLayout among the parent's own
+  children only, so LBG's skill bar — `Skills.Container.Buttons`, a
+  Folder holding the UIListLayout and the skill buttons cloned into it as
+  skills are added — drew every button at the Container's top-left, one on
+  top of the other. Now each group of GuiObjects (the parent's own, each
+  Folder's) is placed by the layout beside it, inside the parent's
+  content, as Roblox does (`children`: `place_children` once for the
+  parent and once per Folder; test `list_layout_in_a_folder`). Not done:
+  an AutomaticSize parent measuring a Folder-held list's lines.
+- **A short Team Create join played as if whole**: `rustudio_net`'s
+  `Ready` is 1.5 s without an instance batch, not the server's end of
+  transfer, and a child parked for a parent that never arrived left no
+  trace. The Output now counts the parked instances at Ready (a few
+  named) and asks to reopen the place, or open a saved .rbxl, before
+  playing (`cloud_ui.rs` on `model.rs`'s `parked_count` /
+  `parked_sample`). (The LBG `BeanWind.Mesh` failure once blamed on this was
+  the constructor-name gap, now closed upstream: the saved file holds
+  154,682 instances, not the 160,078 claimed, so the join had been complete.) Not done: the
+  protocol's own end-of-join signal; a join that stalls under QUIC flow
+  control while the phone is busy applying batches can still pass for
+  quiet.
+- **A server script's `Player.Character = rig` left the player with no
+  controls.** Roblox treats the write as a spawn (the class page; staff on
+  the DevForum, 2024: the old character is removed "the way things have
+  worked since the beginning"): the old character's `CharacterRemoving`,
+  then it goes, `Changed("Character")`, `CharacterAdded` with the rig on
+  the server and on each client, the camera's `CameraSubject` on its
+  Humanoid, the PlayerModule rebinding its controls to it — the custom-rig
+  pattern games use (`CharacterAutoLoads = false`, a rig cloned from
+  storage into Workspace, `player.Character = rig`). rustudio stored the
+  property like any other: no event, so the camera and controls stayed on
+  the old model (which the game then destroyed) and the rig stood in
+  Workspace as an NPC, dead to input. Now the property's setter
+  (crates/rustudio-engine/src/runtime.rs `newindex_routed`, Play's server)
+  fires the old character's `CharacterRemoving` and `Changed` and hands
+  the pair to the session, which makes the rig the character from where
+  it stands, facing where it faces (crates/rustudio-player/src/play.rs
+  `adopt_character`): out of the NPCs, Studio's limb collisions on its
+  standard parts, the controller on it, the server's `CharacterAdded`,
+  the old model out of Workspace and destroyed after it (a respawn's
+  order), then the client's half once the rig has replicated
+  (`character_client_half`: the property, the camera's `CameraSubject`,
+  `CharacterAdded`, the rig's own LocalScripts started after it, as after
+  a spawn). `Character = nil` leaves the player without one, the old
+  character gone the same way. As on Roblox, nothing is cloned into the
+  rig (no StarterCharacterScripts, Animate or Health — a custom rig brings
+  its own) and the Backpack and PlayerGui stay: that is `LoadCharacter`'s
+  work. Writing the model that is already the character changes nothing.
+  Test `server_set_character_is_the_player_character` (rig from
+  ReplicatedStorage, events on both sides, camera, the rig's LocalScript
+  once, `Player:Move` walks it, then nil).
 
 ## Coverage of Studio's API
 
@@ -367,17 +372,6 @@ rustudio's `os.clock` now counts like Studio's (from the process start) and
 the harness passes Studio's reading at Play (`RUSTUDIO_CLOCK_BASE`): Place A
 camera 75 → 100 with the 2° tolerance unchanged.
 
-## Studio-side services plugins call
-
-StudioDeviceSimulatorService:GetDeviceAsync (a cloud plugin's
-`Photo.SceneControl` emulatorEnforcement errored "not a valid member" on
-Play) answers `"default"` when no device is emulated
-(`crates/rustudio-engine/src/domains/testing_studio.rs`). Still open: the service's other 16 members
-(GetDeviceInfoAsync, GetDeviceListAsync, SetDeviceAsync, Get/Set
-Orientation / Resolution / PixelDensity / ScalingMode `…Async`,
-Create/Remove/UpdateDeviceAsync, StopSimulationAsync, ConfigurationChanged),
-not implemented.
-
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well
@@ -389,5 +383,27 @@ not implemented.
    most NPC games.
 3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
-5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
+5. Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+7. ~~Touch for games~~ (Android, docs/ANDROID.md "Fingers in Play"): on a
+   touch screen `UserInputService.TouchEnabled` / `TouchScreenEnabled` /
+   `PreferredInput == Touch`, one InputObject per finger through
+   `InputBegan / Changed / Ended` and `TouchStarted / Moved / Ended`,
+   ContextActionService `UserInputType.Touch` bindings and the
+   touch-button CoreScript's feed (`BoundActionAdded / Removed / Changed`,
+   `GetActionButtonEvent`, `FireActionButtonFoundSignal`: ContextActionTouch
+   draws `createTouchButton` buttons when the CoreScripts run), the input action
+   system's `TouchPosition / TouchDelta / TouchPinch` with `UIButton` /
+   `UIModifier`, GuiObject `InputBegan(Touch)` / `TouchTap`, the gestures
+   (`TouchTap`, `TouchTapInWorld`, `TouchLongPress`, `TouchPan`,
+   `TouchPinch`, `TouchRotate`, `TouchSwipe`) and the motion sensors
+   (`AccelerometerEnabled` / `GyroscopeEnabled`, `GetDeviceAcceleration /
+   Gravity / Rotation`, `Device*Changed`). Still open: GuiObject
+   `TouchLongPress / Pan / Pinch / Rotate / Swipe` (only
+   UserInputService's fire), `UserInputService.TouchDrag`, and the
+   gestures on a desktop (no finger reaches the game there: the editor's
+   mouse path stays). The soft keyboard over a game's TextBox:
+   `OnScreenKeyboardVisible / Position / Size` in the game's
+   coordinates and `TextBox.ReturnPressedFromOnScreenKeyboard`
+   (src/viewport.rs `keyboard_pan`, crates/rustudio-engine/src/runtime_ext.rs `device_prop`;
+   zero and never on a desktop, as in Studio).

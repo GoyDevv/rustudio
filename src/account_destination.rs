@@ -4,11 +4,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use egui::{Button, Color32, RichText};
 use rustudio_account::{
     cloud::{CloudPlace, GroupInfo},
-    Client, CloudApi, CreatorKind, Error, Experience, ExperienceSource, VersionType,
+    Client, CloudApi, Error, Experience, ExperienceSource, VersionType,
 };
 
 use super::{client_snapshot, divider, theme, Editor, SessionState};
 use rustudio_core::{assets::SharedClient, doc::DocKind};
+
+
 
 #[derive(Clone)]
 struct Target {
@@ -40,7 +42,6 @@ enum Reply {
 }
 
 impl Request {
-    #[cfg(not(target_arch = "wasm32"))]
     fn execute(self, client: Client) -> rustudio_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
@@ -77,49 +78,6 @@ impl Request {
                         api.group_search_experiences(id).map(Reply::Experiences)
                     }
                     Self::Places(id) => api.places(id).map(Reply::Places),
-                    Self::CreateExperience(..) | Self::CreatePlace(..) => unreachable!(),
-                }
-            }
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn execute_async(self, client: Client) -> rustudio_account::Result<Reply> {
-        match self {
-            Self::CreateExperience(name, description, group) => {
-                let (universe, place) = client
-                    .create_experience_async(&name, &description, group)
-                    .await?;
-                Ok(Reply::Created(Target {
-                    universe,
-                    place,
-                    experience_name: name.clone(),
-                    place_name: name,
-                }))
-            }
-            Self::CreatePlace(experience, name) => {
-                let place = client.create_place_async(experience.id, &name).await?;
-                Ok(Reply::Created(Target {
-                    universe: experience.id,
-                    place,
-                    experience_name: experience.name,
-                    place_name: name,
-                }))
-            }
-            request => {
-                let api = CloudApi::new(client.session, Default::default(), None);
-                match request {
-                    Self::Experiences(ExperienceSource::Mine) => {
-                        api.my_experiences_async().await.map(Reply::Experiences)
-                    }
-                    Self::Experiences(ExperienceSource::Shared) => {
-                        api.shared_experiences_async().await.map(Reply::Experiences)
-                    }
-                    Self::Experiences(ExperienceSource::Group(id)) => api
-                        .group_search_experiences_async(id)
-                        .await
-                        .map(Reply::Experiences),
-                    Self::Places(id) => api.places_async(id).await.map(Reply::Places),
                     Self::CreateExperience(..) | Self::CreatePlace(..) => unreachable!(),
                 }
             }
@@ -182,31 +140,9 @@ impl Picker {
             request,
             Request::CreateExperience(..) | Request::CreatePlace(..)
         );
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.worker = Some(self.fetch(ctx, client, move |client| request.execute(client)));
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let (tx, rx) = mpsc::channel();
-            let owner = self.owner;
-            let ctx = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let result = match client_snapshot(&client) {
-                    Ok(client) if Some(client.user_id()) != owner => Err(Error::new(
-                        "The Roblox account changed. Choose the destination again.",
-                    )),
-                    Ok(client) => request.execute_async(client).await,
-                    Err(e) => Err(e),
-                };
-                let _ = tx.send(result);
-                ctx.request_repaint();
-            });
-            self.worker = Some(rx);
-        }
+        self.worker = Some(self.fetch(ctx, client, move |client| request.execute(client)));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn fetch<T: Send + 'static>(
         &self,
         ctx: &egui::Context,
@@ -232,41 +168,6 @@ impl Picker {
             ctx.request_repaint();
         });
         rx
-    }
-
-    fn fetch_groups(
-        &self,
-        ctx: &egui::Context,
-        client: SharedClient,
-    ) -> Receiver<rustudio_account::Result<Vec<GroupInfo>>> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.fetch(ctx, client, |client| {
-                CloudApi::new(client.session, Default::default(), None).publish_groups()
-            })
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let (tx, rx) = mpsc::channel();
-            let owner = self.owner;
-            let ctx = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let result = match client_snapshot(&client) {
-                    Ok(client) if Some(client.user_id()) != owner => Err(Error::new(
-                        "The Roblox account changed. Choose the destination again.",
-                    )),
-                    Ok(client) => {
-                        CloudApi::new(client.session, Default::default(), None)
-                            .groups_async()
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                let _ = tx.send(result);
-                ctx.request_repaint();
-            });
-            rx
-        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) -> Option<Target> {
@@ -340,15 +241,15 @@ impl Picker {
     }
 
     fn fetch_place_thumbnails(&mut self, ctx: &egui::Context, ids: Vec<u64>) {
+        use rustudio_account::characters::{thumbnails, Thumb};
+
         if ids.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.thumbnail_worker = Some(rx);
         let ctx = ctx.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
-            use rustudio_account::characters::{thumbnails, Thumb};
             for batch in ids.chunks(12) {
                 let Ok(images) = thumbnails(Thumb::Asset, batch) else {
                     continue;
@@ -357,32 +258,7 @@ impl Picker {
                     let Ok(img) = image::load_from_memory(&bytes) else {
                         continue;
                     };
-                    let img = img.thumbnail(256, 256).to_rgba8();
-                    let size = [img.width() as usize, img.height() as usize];
-                    if tx
-                        .send((
-                            id,
-                            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
-                        ))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                ctx.request_repaint();
-            }
-        });
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(async move {
-            for batch in ids.chunks(12) {
-                let Ok(images) = CloudApi::asset_thumbnails_async(batch).await else {
-                    continue;
-                };
-                for (id, bytes) in images {
-                    let Ok(img) = image::load_from_memory(&bytes) else {
-                        continue;
-                    };
-                    let img = img.thumbnail(256, 256).to_rgba8();
+                    let img = img.thumbnail(128, 128).to_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
                     if tx
                         .send((
@@ -427,44 +303,6 @@ impl Picker {
         self.search.clear();
         self.error = None;
     }
-
-    fn group_can_edit(&self, group_id: u64) -> bool {
-        self.groups
-            .as_ref()
-            .and_then(|res| res.as_ref().ok())
-            .and_then(|groups| groups.iter().find(|g| g.id == group_id))
-            .is_some_and(|g| g.can_edit == Some(true))
-    }
-
-    fn can_create_experience(&self) -> bool {
-        match self.source {
-            ExperienceSource::Mine => true,
-            ExperienceSource::Shared => false,
-            ExperienceSource::Group(id) => self.group_can_edit(id),
-        }
-    }
-
-    fn can_add_place(&self, experience: &Experience) -> bool {
-        match self.source {
-            ExperienceSource::Mine => true,
-            ExperienceSource::Shared => {
-                experience.creator_type == CreatorKind::User
-                    && self.owner.is_some_and(|uid| uid == experience.creator_id)
-            }
-            ExperienceSource::Group(id) => self.group_can_edit(id),
-        }
-    }
-
-    fn add_place_disabled_hint(&self) -> &'static str {
-        match self.source {
-            ExperienceSource::Group(_) => {
-                "Only the owner or a group manager with edit permission can add new places. You can still overwrite an existing place."
-            }
-            _ => {
-                "Only the experience owner can add new places. You can still overwrite an existing place."
-            }
-        }
-    }
 }
 
 enum PlaceChoice {
@@ -493,7 +331,6 @@ impl Editor {
         };
         if self.cloud_upload_result().is_some_and(Result::is_ok) {
             self.account_destination = None;
-            self.asset_manager.places.loaded = false;
             self.close_cloud_upload();
             return;
         }
@@ -515,7 +352,9 @@ impl Editor {
         let client = self.game.account.shared_client();
         if let Some(client) = &client {
             if picker.groups.is_none() && picker.group_worker.is_none() {
-                picker.group_worker = Some(picker.fetch_groups(ctx, client.clone()));
+                picker.group_worker = Some(picker.fetch(ctx, client.clone(), |client| {
+                    CloudApi::new(client.session, Default::default(), None).publish_groups()
+                }));
             }
             if matches!(picker.page, Page::Experiences)
                 && picker.experiences.is_none()
@@ -553,13 +392,14 @@ impl Editor {
         let width = (ctx.content_rect().width() - 64.0).clamp(250.0, max_width);
         let body_height = (ctx.content_rect().height() - 220.0).clamp(100.0, max_body_height);
         let mut visible_icons = Vec::new();
+        let pal = theme::current();
         let modal = egui::Modal::new(egui::Id::new("roblox_destination"))
-            .backdrop_color(theme::bg().gamma_multiply_u8(100))
+            .backdrop_color(pal.overlay_scrim)
             .frame(egui::Frame::new()
                 .inner_margin(egui::Margin::same(20))
-                .fill(theme::panel())
-                .stroke(egui::Stroke::new(1.0, theme::divider()))
-                .corner_radius(10))
+                .fill(pal.panel)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(12))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
@@ -573,7 +413,7 @@ impl Editor {
                     });
                 });
                 ui.add_space(6.0);
-                ui.label(RichText::new(self.game.account.status_short()).color(theme::text_dim()));
+                ui.label(RichText::new(self.game.account.status_short()).color(pal.text_muted));
                 ui.add_space(12.0);
                 divider(ui);
                 ui.add_space(12.0);
@@ -595,7 +435,7 @@ impl Editor {
                             if matches!(&picker.place_choice, Some(PlaceChoice::Existing(target)) if Some(target.place) == copy_source)
                                 && matches!(picker.page, Page::Places(_))
                             {
-                                ui.label(RichText::new("Overwriting this Team Create place replaces its server version with your local copy.").color(theme::warn()));
+                                ui.label(RichText::new("Overwriting this Team Create place replaces its server version with your local copy.").color(pal.warning));
                             }
                         } else if matches!(self.game.account.state, SessionState::Checking(_)) {
                             ui.spinner();
@@ -613,7 +453,7 @@ impl Editor {
                     picker.submitted == Some((target.universe, target.place))));
                 if let Some(error) = picker.error.as_deref().or(target_error) {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(error).color(theme::error()));
+                    ui.label(RichText::new(error).color(pal.danger));
                 }
                 ui.add_space(10.0);
                 divider(ui);
@@ -671,19 +511,15 @@ impl Editor {
                     picker.search.clear();
                     picker.load_page(ctx, client);
                 }
-                Action::NewExperience if picker.can_create_experience() => {
-                    picker.page = Page::NewExperience;
+                Action::NewExperience | Action::NewPlace(_) => {
+                    picker.page = match action {
+                        Action::NewPlace(experience) => Page::NewPlace(experience),
+                        _ => Page::NewExperience,
+                    };
                     picker.name.clone_from(&self.game.doc.title);
                     picker.description.clear();
                     picker.error = None;
                 }
-                Action::NewPlace(experience) if picker.can_add_place(&experience) => {
-                    picker.page = Page::NewPlace(experience);
-                    picker.name.clone_from(&self.game.doc.title);
-                    picker.description.clear();
-                    picker.error = None;
-                }
-                Action::NewExperience | Action::NewPlace(_) => {}
                 Action::Create(request) => picker.start(ctx, client, request),
                 Action::Submit(target) => {
                     picker.submitted = Some((target.universe, target.place));
@@ -801,7 +637,7 @@ impl Picker {
                                             .on_hover_text(error.to_string());
                                     } else {
                                         ui.label(
-                                            RichText::new("Loading groups…").color(theme::text_dim()),
+                                            RichText::new("Loading groups…").color(theme::current().text_muted),
                                         );
                                     }
                                 });
@@ -870,12 +706,6 @@ impl Picker {
                         .on_hover_text(&experience.name);
                 });
                 ui.add_space(7.0);
-                let can_add_place = self.can_add_place(experience);
-                let add_place_hint = (!can_add_place).then(|| self.add_place_disabled_hint());
-                if let Some(hint) = add_place_hint {
-                    ui.label(RichText::new(hint).small().color(theme::text_dim()));
-                    ui.add_space(6.0);
-                }
                 let places = self.places.as_deref().unwrap_or_default();
                 let is_root = |place: &CloudPlace| Some(place.id) == experience.root_place_id;
                 let root = places.iter().find(|place| is_root(place));
@@ -896,7 +726,6 @@ impl Picker {
                                 subtitle: if root { "Current Start Place" } else { "" },
                                 image: self.thumbnails.get(&place.id).or(experience_icon.as_ref()),
                                 selected: Some(selected),
-                                hover_hint: None,
                             },
                         )
                     } else {
@@ -904,19 +733,15 @@ impl Picker {
                             ui,
                             TileId::NewPlace,
                             width,
-                            available && can_add_place,
+                            available,
                             Tile {
                                 name: "Add as a new place",
-                                subtitle: if can_add_place { "" } else { "Owner only" },
-                                selected: Some(
-                                    can_add_place && matches!(self.place_choice, Some(PlaceChoice::New)),
-                                ),
-                                hover_hint: add_place_hint,
+                                selected: Some(matches!(self.place_choice, Some(PlaceChoice::New))),
                                 ..Tile::default()
                             },
                         )
                     };
-                    if tile.clicked() && (place.is_some() || can_add_place) {
+                    if tile.clicked() {
                         self.error = None;
                         self.place_choice = Some(match place {
                             Some(place) => PlaceChoice::Existing(Target {
@@ -939,7 +764,7 @@ impl Picker {
                 };
                 ui.label(RichText::new(title).size(18.0).strong());
                 if let Page::NewPlace(experience) = &self.page {
-                    ui.label(RichText::new(&experience.name).color(theme::text_dim()));
+                    ui.label(RichText::new(&experience.name).color(theme::current().text_muted));
                 } else {
                     let creator = match self.source {
                         ExperienceSource::Group(id) => self
@@ -951,7 +776,7 @@ impl Picker {
                             .unwrap_or("Selected group"),
                         _ => personal_creator.unwrap_or("Personal account"),
                     };
-                    ui.label(RichText::new(format!("Creator · {creator}")).color(theme::text_dim()));
+                    ui.label(RichText::new(format!("Creator · {creator}")).color(theme::current().text_muted));
                 }
                 ui.add_space(14.0);
                 ui.label("Name");
@@ -974,7 +799,7 @@ impl Picker {
             }
             Page::Created { target, .. } => {
                 ui.label(RichText::new(&target.place_name).size(18.0).strong());
-                ui.label(RichText::new(&target.experience_name).color(theme::text_dim()));
+                ui.label(RichText::new(&target.experience_name).color(theme::current().text_muted));
                 if !uploading {
                     ui.add_space(12.0);
                     ui.label("The destination was created. Select Retry to upload to this place.");
@@ -1009,17 +834,15 @@ impl Picker {
         uploading: bool,
     ) -> Option<Action> {
         let action = match &self.page {
-            Page::Experiences if self.can_create_experience() => {
+            Page::Experiences if self.source != ExperienceSource::Shared => {
                 Some(("New Experience", Action::NewExperience))
             }
             Page::Places(experience) => match &self.place_choice {
-                Some(PlaceChoice::New) if self.can_add_place(experience) => {
-                    Some(("Next", Action::NewPlace(experience.clone())))
-                }
+                Some(PlaceChoice::New) => Some(("Next", Action::NewPlace(experience.clone()))),
                 Some(PlaceChoice::Existing(target)) => {
                     Some(("Overwrite", Action::Submit(target.clone())))
                 }
-                _ => None,
+                None => None,
             },
             Page::NewExperience if !self.name.trim().is_empty() => Some((
                 self.create_label(),
@@ -1089,13 +912,16 @@ impl Picker {
 }
 
 fn footer_button(label: &str, primary: bool) -> Button<'_> {
-    let text = RichText::new(label).size(14.0);
+    let pal = theme::current();
+    let text = RichText::new(label).size(13.5);
     let button = if primary {
-        Button::new(text.color(theme::text_on(theme::accent()))).fill(theme::accent())
+        Button::new(text.strong().color(pal.text_on_accent)).fill(pal.accent)
     } else {
-        Button::new(text.color(theme::text()))
+        Button::new(text.color(pal.text))
+            .fill(pal.pill_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
     };
-    button.min_size(egui::vec2(118.0, 32.0)).corner_radius(5)
+    button.min_size(egui::vec2(118.0, 34.0)).corner_radius(8)
 }
 
 fn tile_grid<T>(
@@ -1103,8 +929,8 @@ fn tile_grid<T>(
     items: impl IntoIterator<Item = T>,
     mut show_tile: impl FnMut(&mut egui::Ui, f32, T),
 ) {
-    const GAP: f32 = 10.0;
-    const MIN_TILE_WIDTH: f32 = 148.0;
+    const GAP: f32 = 8.0;
+    const MIN_TILE_WIDTH: f32 = 150.0;
     let width = ui.available_width().max(1.0);
     let columns = ((width + GAP) / (MIN_TILE_WIDTH + GAP)).floor().max(1.0) as usize;
     let tile_width = ((width + GAP) / columns as f32 - GAP).floor();
@@ -1126,7 +952,6 @@ struct Tile<'a> {
     subtitle: &'a str,
     image: Option<&'a egui::TextureHandle>,
     selected: Option<bool>,
-    hover_hint: Option<&'a str>,
 }
 
 #[derive(Debug, Hash)]
@@ -1136,30 +961,6 @@ enum TileId {
     NewPlace,
 }
 
-fn cover_uv(tex_size: egui::Vec2, rect: egui::Rect) -> egui::Rect {
-    let tw = tex_size.x.max(1.0);
-    let th = tex_size.y.max(1.0);
-    let rw = rect.width().max(1.0);
-    let rh = rect.height().max(1.0);
-    let tex_aspect = tw / th;
-    let rect_aspect = rw / rh;
-    if rect_aspect > tex_aspect {
-        let v_span = (tex_aspect / rect_aspect).clamp(0.05, 1.0);
-        let v_top = (1.0 - v_span) * 0.5;
-        egui::Rect::from_min_max(
-            egui::pos2(0.0, v_top),
-            egui::pos2(1.0, (v_top + v_span).min(1.0)),
-        )
-    } else {
-        let u_span = (rect_aspect / tex_aspect).clamp(0.05, 1.0);
-        let u_left = (1.0 - u_span) * 0.5;
-        egui::Rect::from_min_max(
-            egui::pos2(u_left, 0.0),
-            egui::pos2((u_left + u_span).min(1.0), 1.0),
-        )
-    }
-}
-
 fn destination_tile(
     ui: &mut egui::Ui,
     id: TileId,
@@ -1167,10 +968,7 @@ fn destination_tile(
     enabled: bool,
     tile: Tile<'_>,
 ) -> egui::Response {
-    let has_sub = !tile.subtitle.is_empty();
-    let thumb_h = width;
-    let footer_h = if has_sub { 52.0 } else { 38.0 };
-    let (_, rect) = ui.allocate_space(egui::vec2(width, thumb_h + footer_h));
+    let (_, rect) = ui.allocate_space(egui::vec2(width, 110.0));
     let response = ui.interact(
         rect,
         egui::Id::new("roblox_destination_tile").with(&id),
@@ -1181,93 +979,56 @@ fn destination_tile(
         },
     );
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter_at(rect.expand(1.0));
+        let pal = theme::current();
+        let painter = ui.painter_at(rect);
         let selected = tile.selected == Some(true);
-        let hovered = enabled && response.hovered();
-        let radius: u8 = 10;
-        let cr = egui::CornerRadius::same(radius);
-        let card_base = if theme::is_dark() {
-            theme::panel_dark()
-        } else {
-            theme::panel()
-        };
         let (fill, outline) = if selected {
-            (theme::select_bg(), egui::Stroke::new(2.0, theme::select()))
-        } else if hovered {
-            (theme::hover_bg(), egui::Stroke::new(1.5, theme::accent()))
+            (pal.selection, egui::Stroke::new(2.0, pal.accent))
+        } else if response.hovered() {
+            (pal.card_hover, egui::Stroke::new(1.5, pal.accent))
         } else {
-            (
-                card_base,
-                egui::Stroke::new(
-                    1.0,
-                    theme::divider().gamma_multiply(if theme::is_dark() { 0.78 } else { 0.9 }),
-                ),
-            )
+            (pal.card, egui::Stroke::new(1.0, pal.border))
         };
-        painter.rect_filled(rect, cr, fill);
-
-        let image_bounds = egui::Rect::from_min_size(rect.min, egui::vec2(width, thumb_h));
-        let is_new_place = matches!(id, TileId::NewPlace);
-        paint_thumbnail(
-            &painter.with_clip_rect(image_bounds),
-            tile.image,
-            image_bounds,
-            radius,
-            is_new_place,
-            hovered || selected,
-            enabled,
-            tile.name,
-        );
-
-        painter.rect_stroke(rect, cr, outline, egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 10.0, fill);
+        painter.rect_stroke(rect, 10.0, outline, egui::StrokeKind::Inside);
         if response.has_focus() {
             painter.rect_stroke(
                 rect.shrink(3.0),
-                egui::CornerRadius::same(radius.saturating_sub(2)),
+                4.0,
                 ui.visuals().selection.stroke,
                 egui::StrokeKind::Inside,
             );
         }
-
-        let left = rect.left() + 10.0;
-        let text_w = (width - 20.0).max(20.0);
-        let title_col = if selected {
-            theme::text_on(theme::select_bg())
-        } else if enabled {
-            theme::text()
+        let thumbnail_size = (width - 16.0).clamp(0.0, 56.0);
+        let image_bounds = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.top() + 36.0),
+            egui::Vec2::splat(thumbnail_size),
+        );
+        let placeholder = if matches!(id, TileId::NewPlace) {
+            "plus"
         } else {
-            theme::text_dim()
+            "map"
         };
-        let sub_col = if selected {
-            theme::text_on(theme::select_bg()).gamma_multiply(0.78)
-        } else if enabled {
-            theme::text_dim()
-        } else {
-            theme::text_dim().gamma_multiply(0.78)
-        };
-        let title_y = if has_sub {
-            image_bounds.bottom() + 17.0
-        } else {
-            image_bounds.bottom() + footer_h * 0.5
-        };
+        paint_thumbnail(ui, &painter, tile.image, image_bounds, placeholder);
+        let left = rect.left() + 8.0;
         paint_tile_label(
             ui,
             &painter,
             tile.name,
-            egui::pos2(left, title_y),
-            text_w,
-            13.5,
-            title_col,
+            egui::pos2(left, rect.top() + 78.0),
+            width - 16.0,
+            14.0,
+            if selected { pal.selection_text } else { pal.text },
         );
-        if has_sub {
+        if !tile.subtitle.is_empty() {
             paint_tile_label(
                 ui,
                 &painter,
                 tile.subtitle,
-                egui::pos2(left, image_bounds.bottom() + 36.0),
-                text_w,
-                11.5,
-                sub_col,
+                egui::pos2(left, rect.top() + 96.0),
+                width - 16.0,
+                12.0,
+                pal.text_muted,
             );
         }
     }
@@ -1287,107 +1048,28 @@ fn destination_tile(
         if !tile.subtitle.is_empty() {
             ui.label(tile.subtitle);
         }
-        if let Some(hint) = tile.hover_hint {
-            ui.label(RichText::new(hint).small().color(theme::text_dim()));
-        }
     })
 }
 
 fn paint_thumbnail(
+    ui: &egui::Ui,
     painter: &egui::Painter,
     texture: Option<&egui::TextureHandle>,
     bounds: egui::Rect,
-    radius: u8,
-    is_new_place: bool,
-    active: bool,
-    enabled: bool,
-    name: &str,
+    placeholder: &str,
 ) {
-    let top_cr = egui::CornerRadius {
-        nw: radius,
-        ne: radius,
-        sw: 0,
-        se: 0,
-    };
     if let Some(texture) = texture {
-        let uv = cover_uv(texture.size_vec2(), bounds);
-        painter.add(
-            egui::epaint::RectShape::filled(bounds, top_cr, Color32::WHITE)
-                .with_texture(texture.id(), uv),
-        );
-    } else if is_new_place {
-        let bg = if theme::is_dark() {
-            theme::panel_alt().gamma_multiply(0.75)
-        } else {
-            theme::faint_bg()
-        };
-        painter.rect_filled(bounds, top_cr, bg);
-        let (circle_bg, icon_fg) = if !enabled {
-            (
-                theme::divider().gamma_multiply(0.35),
-                theme::text_dim().gamma_multiply(0.65),
-            )
-        } else if active {
-            (theme::accent(), theme::text_on(theme::accent()))
-        } else {
-            (
-                theme::accent().gamma_multiply(if theme::is_dark() { 0.22 } else { 0.14 }),
-                theme::accent(),
-            )
-        };
-        painter.circle_filled(bounds.center(), 22.0, circle_bg);
+        egui::Image::new(texture).corner_radius(6.0).paint_at(ui, bounds);
+    } else {
+        let pal = theme::current();
+        painter.rect_filled(bounds, 6.0, pal.pill_bg);
         rustudio_engine::ti::paint(
             painter,
-            egui::Rect::from_center_size(bounds.center(), egui::Vec2::splat(20.0)),
-            "plus",
-            icon_fg,
-        );
-    } else {
-        // Full-bleed deterministic tinted fallback tile while real artwork loads
-        // (matching the mobile Start Page's 1:1 square artwork aesthetic).
-        let h = name
-            .bytes()
-            .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        let hue = (h % 360) as f32 / 360.0;
-        let base: Color32 = egui::ecolor::Hsva::new(
-            hue,
-            if theme::is_dark() { 0.40 } else { 0.44 },
-            if theme::is_dark() { 0.36 } else { 0.60 },
-            1.0,
-        )
-        .into();
-        painter.rect_filled(bounds, top_cr, base);
-        let top_half = egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.max.x, bounds.center().y));
-        painter.rect_filled(top_half, top_cr, Color32::from_white_alpha(18));
-        let initials: String = name
-            .split_whitespace()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .flat_map(|c| c.to_uppercase())
-            .collect();
-        let label = if initials.is_empty() {
-            "?".to_string()
-        } else {
-            initials
-        };
-        painter.text(
-            bounds.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional((bounds.height() * 0.28).clamp(22.0, 34.0)),
-            Color32::WHITE,
+            bounds.shrink(bounds.width() * 0.28),
+            placeholder,
+            pal.text_muted,
         );
     }
-    painter.line_segment(
-        [
-            egui::pos2(bounds.min.x, bounds.max.y),
-            egui::pos2(bounds.max.x, bounds.max.y),
-        ],
-        egui::Stroke::new(
-            1.0,
-            theme::divider().gamma_multiply(if theme::is_dark() { 0.5 } else { 0.7 }),
-        ),
-    );
 }
 
 fn paint_tile_label(
@@ -1409,77 +1091,4 @@ fn paint_tile_label(
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let origin = left_center - egui::vec2(0.0, galley.size().y * 0.5);
     painter.galley(origin, galley, color);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_experience(creator_type: CreatorKind, creator_id: u64) -> Experience {
-        Experience {
-            id: 100,
-            name: "Demo".into(),
-            root_place_id: Some(200),
-            creator_type,
-            creator_id,
-            creator_name: "Creator".into(),
-            updated: String::new(),
-            team_create: Some(true),
-        }
-    }
-
-    #[test]
-    fn add_place_and_create_experience_require_owner_or_editable_group() {
-        let mut picker = Picker::new(VersionType::Published, 1);
-        picker.owner = Some(42);
-        picker.groups = Some(Ok(vec![
-            GroupInfo {
-                id: 10,
-                name: "Editable Group".into(),
-                role: "Admin".into(),
-                can_edit: Some(true),
-            },
-            GroupInfo {
-                id: 11,
-                name: "Read-only Group".into(),
-                role: "Member".into(),
-                can_edit: Some(false),
-            },
-            GroupInfo {
-                id: 12,
-                name: "Unknown Group".into(),
-                role: "Dev".into(),
-                can_edit: None,
-            },
-        ]));
-
-        let own_exp = sample_experience(CreatorKind::User, 42);
-        let shared_exp = sample_experience(CreatorKind::User, 999);
-        let group_exp = sample_experience(CreatorKind::Group, 11);
-
-        // Mine: can always create experience & add place.
-        picker.source = ExperienceSource::Mine;
-        assert!(picker.can_create_experience());
-        assert!(picker.can_add_place(&own_exp));
-
-        // Shared: cannot create experience, cannot add place to someone else's experience.
-        picker.source = ExperienceSource::Shared;
-        assert!(!picker.can_create_experience());
-        assert!(!picker.can_add_place(&shared_exp));
-        assert!(!picker.can_add_place(&group_exp));
-
-        // Group with can_edit == Some(true): allowed.
-        picker.source = ExperienceSource::Group(10);
-        assert!(picker.can_create_experience());
-        assert!(picker.can_add_place(&sample_experience(CreatorKind::Group, 10)));
-
-        // Group with can_edit == Some(false) or None: blocked from adding new places / experiences.
-        picker.source = ExperienceSource::Group(11);
-        assert!(!picker.can_create_experience());
-        assert!(!picker.can_add_place(&group_exp));
-
-        picker.source = ExperienceSource::Group(12);
-        assert!(!picker.can_create_experience());
-        assert!(!picker.can_add_place(&sample_experience(CreatorKind::Group, 12)));
-    }
 }

@@ -211,34 +211,42 @@ fn ray_tri(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3)> {
     Some((e2.dot(q) * inv, e1.cross(e2).normalize_or_zero()))
 }
 
-static BVH_CACHE: Mutex<Option<HashMap<String, Option<Arc<MeshBvh>>>>> = Mutex::new(None);
+static CACHE: Mutex<Option<HashMap<String, Option<Arc<MeshBvh>>>>> = Mutex::new(None);
+static UNION_OFFSET_CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
 
-/// Drops cached mesh BVHs under mobile/iOS memory pressure (rebuilt on demand).
+/// Clears the process-wide mesh BVH and union offset caches to reclaim memory.
 pub fn clear_cache() {
-    if let Ok(mut g) = BVH_CACHE.lock() {
+    {
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = g.as_mut() {
             m.clear();
+            m.shrink_to_fit();
+        }
+    }
+    if let Ok(mut g) = UNION_OFFSET_CACHE.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+            m.shrink_to_fit();
         }
     }
 }
 
 /// The BVH of a mesh content id (built once, shared).
 pub fn for_mesh(id: &str) -> Option<Arc<MeshBvh>> {
-    if let Some(hit) = BVH_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
+    if let Some(hit) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(id)
+    {
         return hit.clone();
     }
     let tris = crate::assets::mesh_triangles(id);
     // A mesh still downloading isn't cached as missing.
     let tris = tris?;
     let bvh = Some(Arc::new(MeshBvh::build(tris)));
-    if let Ok(mut g) = BVH_CACHE.lock() {
-        let map = g.get_or_insert_with(HashMap::new);
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        if map.len() >= 128 {
-            map.clear();
-        }
-        map.insert(id.to_string(), bvh.clone());
-    }
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).insert(id.to_string(), bvh.clone());
     bvh
 }
 
@@ -300,72 +308,27 @@ mod tests {
 /// by this × Size. Only union meshes (`rbxtemp://rustudio/union/…`) and
 /// GeometryService's MeshParts (`rbxtemp://rustudio/geometry/…`: fragments
 /// keep the source part's CFrame the same way).
-fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
-    let is_generated = id.starts_with("rbxtemp://rustudio/union/") || id.starts_with("rbxtemp://rustudio/geometry/");
-    if !is_generated && !allow_cloud {
-        return None;
+pub fn union_offset(id: &str) -> Vec3 {
+    if !id.starts_with("rbxtemp://rustudio/union/") && !id.starts_with("rbxtemp://rustudio/geometry/") {
+        return Vec3::ZERO;
     }
-    static CACHE: Mutex<Option<HashMap<String, Option<(Vec3, Vec3)>>>> = Mutex::new(None);
-    if let Some(v) = CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
+    if let Some(v) = UNION_OFFSET_CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
         return v;
     }
-    static MISS_AT: Mutex<Option<HashMap<String, crate::time::Instant>>> = Mutex::new(None);
-    let bytes: std::sync::Arc<Vec<u8>> = if is_generated {
-        crate::assets::generated(id)?
-    } else {
-        // Cloud union assets (AssetId / SolidModelContent): throttle repeated disk
-        // probes while an asset is still downloading, and only lock the parsed
-        // result into CACHE once bytes are available.
-        let now = crate::time::Instant::now();
-        if let Ok(g) = MISS_AT.lock() {
-            if let Some(t) = g.as_ref().and_then(|m| m.get(id)) {
-                if now.saturating_duration_since(*t) < std::time::Duration::from_secs(1) {
-                    return None;
-                }
-            }
-        }
-        match crate::assets::cached_bytes(id, None) {
-            Some(b) => {
-                if let Ok(mut g) = MISS_AT.lock() {
-                    if let Some(m) = g.as_mut() {
-                        m.remove(id);
-                    }
-                }
-                std::sync::Arc::new(b)
-            }
-            None => {
-                if let Ok(mut g) = MISS_AT.lock() {
-                    g.get_or_insert_with(HashMap::new).insert(id.to_string(), now);
-                }
-                return None;
-            }
-        }
-    };
+    let Some(bytes) = crate::assets::generated(id) else { return Vec3::ZERO };
     // Text (an OBJ in MeshData: test fixtures, imports) is fitted as before.
     let text = bytes.iter().take(64).all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
-    let bounds = crate::mesh::parse(&bytes).ok().filter(|_| !text).map(|m| (m.min, m.max));
-    if let Ok(mut g) = CACHE.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), bounds);
-    }
-    bounds
-}
-
-pub fn union_offset(id: &str) -> Vec3 {
-    offset_from_bounds(union_bounds(id, false), None)
-}
-
-pub fn union_offset_for_initial(id: &str, initial_size: Option<Vec3>, allow_cloud: bool) -> Vec3 {
-    offset_from_bounds(union_bounds(id, allow_cloud), initial_size)
-}
-
-fn offset_from_bounds(bounds: Option<(Vec3, Vec3)>, initial_size: Option<Vec3>) -> Vec3 {
-    let Some((min, max)) = bounds else { return Vec3::ZERO };
-    let ext = max - min;
-    let c = (max + min) * 0.5;
-    let denom = match initial_size {
-        Some(init) if init.is_finite() && init.min_element() > 1e-4 => init,
-        _ => ext,
+    let v = match crate::mesh::parse(&bytes).ok().filter(|_| !text) {
+        Some(m) => {
+            let ext = m.max - m.min;
+            let c = (m.max + m.min) * 0.5;
+            let f = |c: f32, e: f32| if e > 1e-6 && (c / e).abs() > 1e-5 { c / e } else { 0.0 };
+            Vec3::new(f(c.x, ext.x), f(c.y, ext.y), f(c.z, ext.z))
+        }
+        None => Vec3::ZERO,
     };
-    let f = |c: f32, e: f32| if e > 1e-6 && (c / e).abs() > 1e-5 { c / e } else { 0.0 };
-    Vec3::new(f(c.x, denom.x), f(c.y, denom.y), f(c.z, denom.z))
+    if let Ok(mut g) = UNION_OFFSET_CACHE.lock() {
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), v);
+    }
+    v
 }

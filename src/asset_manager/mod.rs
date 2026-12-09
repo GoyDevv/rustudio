@@ -14,30 +14,25 @@ pub mod api;
 pub mod glue;
 pub mod ui;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
-#[cfg(target_arch = "wasm32")]
-use std::sync::{Arc, Mutex};
-use rustudio_core::time::{Duration, Instant};
+use std::time::{Duration, Instant};
 
 /// The longest the In-Experience list lags edits (`scan_document`).
 const EXPERIENCE_RESCAN: Duration = Duration::from_secs(1);
 
+/// How long optimistic place creations and edits override stale server listings.
+const OPTIMISTIC_PLACE_TTL: Duration = Duration::from_secs(25);
+
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_account::cloud::CloudPlace;
+use rustudio_account::cloud::{CloudPlace, CreatePlaceOutcome, PlaceConfig, PlaceUpdate};
 use rustudio_core::doc::Document;
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::toolbox::api::{AnonHttp, Failure, Http, OfflineHttp, SessionHttp};
-#[cfg(target_arch = "wasm32")]
-use crate::toolbox::api::{Failure, WebHttp};
 use crate::toolbox::categories::Kind;
 use crate::toolbox::model::Asset;
 use crate::toolbox::thumbs::Thumbs;
@@ -284,7 +279,7 @@ impl AssetEntry {
             creator_verified: false,
             created: String::new(),
             updated: String::new(),
-            description: String::new(),
+            description: p.description.clone(),
             is_start_place,
             usages: Vec::new(),
             is_creation: true,
@@ -300,7 +295,7 @@ impl AssetEntry {
             id: self.id,
             name: self.name.clone(),
             description: self.description.clone(),
-            type_id: self.kind.asset_type_id(),
+            type_id: 0,
             creator: crate::toolbox::model::Creator {
                 id: self.creator_id,
                 name: self.creator_name.clone(),
@@ -309,7 +304,7 @@ impl AssetEntry {
             },
             created: self.created.clone(),
             updated: self.updated.clone(),
-            detailed: true,
+            detailed: false,
             ..Default::default()
         }
     }
@@ -416,8 +411,6 @@ impl Default for Columns {
 #[derive(Debug, Clone)]
 pub struct ImportItem {
     pub path: PathBuf,
-    /// In-memory file contents when imported via browser picker (None on native disk paths).
-    pub bytes: Option<Vec<u8>>,
     pub display_name: String,
     pub description: String,
     pub asset_type: &'static str,
@@ -499,6 +492,9 @@ pub struct PlacesCache {
     pub loading: bool,
     pub error: Option<String>,
     pub loaded: bool,
+    pub generation: u64,
+    pub pending_created: Vec<(AssetEntry, Instant)>,
+    pub pending_edits: HashMap<u64, (String, String, Instant)>,
 }
 
 /// Worker thread messages returned to the UI thread.
@@ -506,19 +502,8 @@ pub enum Msg {
     Groups(Result<Vec<(u64, String)>, Failure>),
     Places {
         universe_id: u64,
-        result: Result<(Vec<CloudPlace>, Option<u64>), String>,
-    },
-    PlaceCreated {
-        universe_id: u64,
-        name: String,
-        open_after: bool,
-        result: Result<u64, String>,
-    },
-    PlaceRenamed {
-        universe_id: u64,
-        place_id: u64,
-        name: String,
-        result: Result<(), String>,
+        generation: u64,
+        result: Result<Vec<CloudPlace>, String>,
     },
     InventoryBatch {
         root: String,
@@ -535,12 +520,27 @@ pub enum Msg {
         index: usize,
         result: Result<u64, String>,
     },
+    PlaceCreated {
+        universe_id: u64,
+        name: String,
+        description: String,
+        result: Result<CreatePlaceOutcome, String>,
+    },
+    PlaceConfigLoaded {
+        place_id: u64,
+        result: Result<PlaceConfig, String>,
+    },
+    PlaceUpdated {
+        universe_id: u64,
+        place_id: u64,
+        name: String,
+        description: String,
+        result: Result<(), String>,
+    },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 type Task = Box<dyn FnOnce(&dyn Http) -> Option<Msg> + Send>;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct Pool {
     queue: Arc<(Mutex<VecDeque<Task>>, Condvar)>,
     http: Arc<Mutex<Arc<dyn Http>>>,
@@ -550,7 +550,6 @@ pub struct Pool {
     pub busy: Arc<AtomicUsize>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for Pool {
     fn default() -> Self {
         let (tx, rx) = channel();
@@ -565,7 +564,6 @@ impl Default for Pool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Pool {
     pub fn set_http(&mut self, h: Arc<dyn Http>) {
         *self.http.lock().unwrap() = h;
@@ -574,7 +572,8 @@ impl Pool {
     pub fn spawn(&mut self, task: impl FnOnce(&dyn Http) -> Option<Msg> + Send + 'static) {
         if !self.started {
             self.started = true;
-            for n in 0..3 {
+            let workers = if cfg!(target_os = "android") { 1 } else { 3 };
+            for n in 0..workers {
                 let q = self.queue.clone();
                 let http = self.http.clone();
                 let tx = self.tx.clone();
@@ -608,71 +607,6 @@ impl Pool {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub struct Pool {
-    http: Arc<Mutex<Arc<WebHttp>>>,
-    tx: Sender<Msg>,
-    pub rx: Receiver<Msg>,
-    pub busy: Arc<AtomicUsize>,
-    ctx: Arc<Mutex<Option<egui::Context>>>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Default for Pool {
-    fn default() -> Self {
-        let (tx, rx) = channel();
-        Pool {
-            http: Arc::new(Mutex::new(Arc::new(WebHttp::anon()))),
-            tx,
-            rx,
-            busy: Arc::new(AtomicUsize::new(0)),
-            ctx: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Pool {
-    pub fn set_http(&mut self, h: Arc<WebHttp>) {
-        if let Ok(mut g) = self.http.lock() {
-            *g = h;
-        }
-    }
-
-    pub fn http(&self) -> Arc<WebHttp> {
-        self.http.lock().map(|g| g.clone()).unwrap_or_else(|_| Arc::new(WebHttp::anon()))
-    }
-
-    pub fn set_ctx(&self, ctx: &egui::Context) {
-        if let Ok(mut g) = self.ctx.lock() {
-            if g.is_none() {
-                *g = Some(ctx.clone());
-            }
-        }
-    }
-
-    pub fn spawn_web<F>(&self, f: impl FnOnce(Arc<WebHttp>) -> F + 'static)
-    where
-        F: std::future::Future<Output = Option<Msg>> + 'static,
-    {
-        let h = self.http();
-        let tx = self.tx.clone();
-        let busy = self.busy.clone();
-        let ctx = self.ctx.lock().ok().and_then(|g| g.clone());
-        busy.fetch_add(1, Ordering::Relaxed);
-        wasm_bindgen_futures::spawn_local(async move {
-            let out = f(h).await;
-            busy.fetch_sub(1, Ordering::Relaxed);
-            if let Some(m) = out {
-                let _ = tx.send(m);
-            }
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-        });
-    }
-}
-
 /// Modal state for creating or renaming a folder.
 #[derive(Debug, Clone)]
 pub enum FolderDialog {
@@ -680,33 +614,11 @@ pub enum FolderDialog {
     Rename { folder_id: String, name: String },
 }
 
-/// Modal state for creating a new sub-place or renaming an existing place.
-#[derive(Debug, Clone)]
-pub enum PlaceDialog {
-    Create {
-        universe_id: u64,
-        name: String,
-        open_after: bool,
-        submitting: bool,
-        error: Option<String>,
-        focus_requested: bool,
-    },
-    Rename {
-        universe_id: u64,
-        place_id: u64,
-        name: String,
-        submitting: bool,
-        error: Option<String>,
-        focus_requested: bool,
-    },
-}
-
 /// Actions queued by the UI and executed by `glue.rs` against `Editor`.
 #[derive(Debug, Clone)]
 pub enum Action {
     Insert { entry: AssetEntry, into_selection: bool },
     OpenPlace(u64),
-    PlaceRenamed { place_id: u64, name: String },
     SelectInstances(Vec<Ref>),
     CopyText(String, String),
     OpenImportDialog,
@@ -715,7 +627,8 @@ pub enum Action {
     PreviewAudio(u64),
     StopAudio,
     OpenUrl(String),
-    ImportLocalModel { index: usize, path: PathBuf, bytes: Option<Vec<u8>> },
+    ImportLocalModel(PathBuf),
+    PlaceRenamed { universe_id: u64, place_id: u64, name: String },
 }
 
 pub struct AssetManager {
@@ -732,10 +645,7 @@ pub struct AssetManager {
     pub recent_expanded: bool,
 
     // Session & networking
-    #[cfg(not(target_arch = "wasm32"))]
     pub http: Arc<dyn Http>,
-    #[cfg(target_arch = "wasm32")]
-    pub http: Arc<WebHttp>,
     pub session: Option<rustudio_account::session::Session>,
     pub user_id: u64,
     pub user_name: String,
@@ -757,14 +667,17 @@ pub struct AssetManager {
     pub experience_scanned: Option<Instant>,
     pub lookup_cache: HashMap<u64, Option<AssetEntry>>,
     pub lookup_inflight: HashSet<u64>,
+    pub create_place_inflight: bool,
+    pub update_place_inflight: HashSet<u64>,
 
     // Popups / modals / transient UI state
     pub filter_popup: bool,
     pub sort_popup: bool,
     pub view_popup: bool,
     pub folder_dialog: Option<FolderDialog>,
-    pub place_dialog: Option<PlaceDialog>,
     pub import_modal: Option<ImportModal>,
+    pub create_place_modal: Option<CreatePlaceModal>,
+    pub edit_place_modal: Option<EditPlaceModal>,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -778,6 +691,28 @@ pub struct ImportModal {
     pub target_group: Option<u64>,
     pub target_folder: Option<String>,
     pub uploading: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePlaceModal {
+    pub universe_id: u64,
+    pub name: String,
+    pub description: String,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditPlaceModal {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub name: String,
+    pub description: String,
+    pub max_player_count: u32,
+    pub allow_copying: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub error: Option<String>,
 }
 
 impl Default for AssetManager {
@@ -801,10 +736,7 @@ impl Default for AssetManager {
             inventories_expanded: true,
             groups_expanded: true,
             recent_expanded: true,
-            #[cfg(not(target_arch = "wasm32"))]
             http: Arc::new(AnonHttp),
-            #[cfg(target_arch = "wasm32")]
-            http: Arc::new(WebHttp::anon()),
             session: None,
             user_id: 0,
             user_name: String::new(),
@@ -822,12 +754,15 @@ impl Default for AssetManager {
             experience_scanned: None,
             lookup_cache: HashMap::new(),
             lookup_inflight: HashSet::new(),
+            create_place_inflight: false,
+            update_place_inflight: HashSet::new(),
             filter_popup: false,
             sort_popup: false,
             view_popup: false,
             folder_dialog: None,
-            place_dialog: None,
             import_modal: None,
+            create_place_modal: None,
+            edit_place_modal: None,
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
@@ -838,50 +773,18 @@ impl Default for AssetManager {
 }
 
 impl AssetManager {
+    /// Whether any Asset Manager modal dialog is currently open.
+    pub fn has_modal_open(&self) -> bool {
+        self.folder_dialog.is_some()
+            || self.import_modal.is_some()
+            || self.create_place_modal.is_some()
+            || self.edit_place_modal.is_some()
+    }
+
     pub fn mark_dirty(&mut self) {
         if self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
         }
-    }
-
-    /// Records a completed upload (e.g. from MCP) into Recent Uploads and the
-    /// user inventory cache so it appears in the Asset Manager immediately.
-    pub fn record_upload(
-        &mut self,
-        id: u64,
-        name: String,
-        description: String,
-        kind: AssetKind,
-        group_id: Option<u64>,
-    ) {
-        let entry = AssetEntry {
-            id,
-            name,
-            kind,
-            creator_name: if group_id.is_some() { String::new() } else { self.user_name.clone() },
-            creator_id: group_id.unwrap_or(self.user_id),
-            creator_verified: false,
-            created: now_iso(),
-            updated: now_iso(),
-            description,
-            is_start_place: false,
-            usages: Vec::new(),
-            is_creation: true,
-            raw: None,
-        };
-        self.persist.recent_uploads.retain(|a| a.id != entry.id);
-        self.persist.recent_uploads.insert(0, entry.clone());
-        if self.persist.recent_uploads.len() > 200 {
-            self.persist.recent_uploads.truncate(200);
-        }
-        if group_id.is_none() {
-            if let Some(cache) = self.inventories.get_mut("user") {
-                if !cache.items.iter().any(|a| a.id == entry.id) {
-                    cache.items.insert(0, entry);
-                }
-            }
-        }
-        self.mark_dirty();
     }
 
     pub fn save_if_changed(&mut self, force: bool) {
@@ -894,7 +797,6 @@ impl AssetManager {
     }
 
     pub fn set_session(&mut self, session: Option<(rustudio_account::session::Session, u64)>) {
-        #[cfg(not(target_arch = "wasm32"))]
         let offline = std::env::var_os("RUSTUDIO_TOOLBOX_OFFLINE").is_some();
         let new_uid = session.as_ref().map(|(_, u)| *u).unwrap_or(0);
         let new_signed = session.is_some();
@@ -914,16 +816,10 @@ impl AssetManager {
             })
             .unwrap_or_default();
         self.session = session.as_ref().map(|(s, _)| s.downloader());
-        #[cfg(not(target_arch = "wasm32"))]
         let h: Arc<dyn Http> = match session {
             Some((_, u)) if offline => Arc::new(OfflineHttp(u)),
             Some((s, _)) => Arc::new(SessionHttp(s)),
             None => Arc::new(AnonHttp),
-        };
-        #[cfg(target_arch = "wasm32")]
-        let h: Arc<WebHttp> = match session {
-            Some((s, _)) => Arc::new(WebHttp::from_session(s)),
-            None => Arc::new(WebHttp::anon()),
         };
         self.http = h.clone();
         self.pool.set_http(h.clone());
@@ -932,7 +828,10 @@ impl AssetManager {
         self.groups_loading = false;
         self.inventories.clear();
         self.places = PlacesCache::default();
-        self.place_dialog = None;
+        self.create_place_modal = None;
+        self.edit_place_modal = None;
+        self.create_place_inflight = false;
+        self.update_place_inflight.clear();
         if new_signed {
             self.fetch_groups();
         }
@@ -978,12 +877,7 @@ impl AssetManager {
             return;
         }
         self.groups_loading = true;
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(|h| Some(Msg::Groups(crate::toolbox::api::fetch_groups(h))));
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(|h| async move {
-            Some(Msg::Groups(crate::toolbox::api::fetch_groups_async(&h).await))
-        });
     }
 
     pub fn ensure_places(&mut self, universe_id: u64, force: bool) {
@@ -993,109 +887,146 @@ impl AssetManager {
         if !force && self.places.universe_id == universe_id && (self.places.loaded || self.places.loading) {
             return;
         }
+        if self.places.universe_id != universe_id {
+            self.places.places.clear();
+            self.places.pending_created.clear();
+            self.places.pending_edits.clear();
+            self.places.loaded = false;
+        }
         self.places.universe_id = universe_id;
+        self.places.generation = self.places.generation.wrapping_add(1);
+        let generation = self.places.generation;
         self.places.loading = true;
         self.places.error = None;
         let Some(sess) = self.session.as_ref().map(|s| s.downloader()) else {
             self.places.loading = false;
             return;
         };
-        let known_root = self.places.root_place_id;
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |_| {
-            let res = api::fetch_places(&sess, universe_id, known_root);
-            Some(Msg::Places { universe_id, result: res })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |_| async move {
-            let res = api::fetch_places_async(&sess, universe_id, known_root).await;
-            Some(Msg::Places { universe_id, result: res })
+            let res = api::fetch_places(&sess, universe_id);
+            Some(Msg::Places { universe_id, generation, result: res })
         });
     }
 
-    pub fn open_create_place_dialog(&mut self, universe_id: u64) {
+    pub fn sync_root_place_id(&mut self, root_place_id: Option<u64>) {
+        if self.places.root_place_id == root_place_id {
+            return;
+        }
+        self.places.root_place_id = root_place_id;
+        for (i, p) in self.places.places.iter_mut().enumerate() {
+            p.is_start_place = root_place_id.map_or(i == 0, |root| p.id == root);
+        }
+    }
+
+    pub fn open_create_place_modal(&mut self, universe_id: u64) {
         if universe_id == 0 || !self.signed_in {
             return;
         }
-        self.place_dialog = Some(PlaceDialog::Create {
+        self.create_place_modal = Some(CreatePlaceModal {
             universe_id,
-            name: "New Place".into(),
-            open_after: false,
+            name: String::new(),
+            description: String::new(),
             submitting: false,
             error: None,
-            focus_requested: false,
         });
     }
 
-    pub fn open_rename_place_dialog(&mut self, universe_id: u64, place_id: u64, current_name: String) {
-        if universe_id == 0 || place_id == 0 || !self.signed_in {
+    pub fn open_edit_place_modal(&mut self, universe_id: u64, entry: &AssetEntry) {
+        if !self.signed_in {
             return;
         }
-        self.place_dialog = Some(PlaceDialog::Rename {
+        let place_id = entry.id;
+        let has_session = self.session.is_some();
+        self.edit_place_modal = Some(EditPlaceModal {
             universe_id,
             place_id,
-            name: current_name,
-            submitting: false,
-            error: None,
-            focus_requested: false,
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            max_player_count: 50,
+            allow_copying: false,
+            loading: has_session,
+            saving: false,
+            error: if has_session {
+                None
+            } else {
+                Some("Sign in to edit place settings.".into())
+            },
         });
+        if let Some(sess) = self.session.as_ref().map(|s| s.downloader()) {
+            self.pool.spawn(move |_| {
+                let result = api::fetch_place_config(&sess, place_id);
+                Some(Msg::PlaceConfigLoaded { place_id, result })
+            });
+        }
     }
 
-    pub fn submit_create_place(&mut self, universe_id: u64, name: String, open_after: bool) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            if let Some(PlaceDialog::Create { error, submitting, .. }) = &mut self.place_dialog {
-                *submitting = false;
-                *error = Some("Enter a name for the place.".into());
-            }
+    pub fn submit_create_place(&mut self, universe_id: u64, name: String, description: String) {
+        if self.create_place_inflight {
             return;
         }
         let Some(sess) = self.session.as_ref().map(|s| s.downloader()) else {
-            if let Some(PlaceDialog::Create { error, submitting, .. }) = &mut self.place_dialog {
-                *submitting = false;
-                *error = Some("Sign in to your Roblox account to create a sub-place.".into());
+            if let Some(m) = &mut self.create_place_modal {
+                m.submitting = false;
+                m.error = Some("Sign in to create a place.".into());
             }
             return;
         };
-        let req_name = name.clone();
-        #[cfg(not(target_arch = "wasm32"))]
+        self.create_place_inflight = true;
         self.pool.spawn(move |_| {
-            let result = api::create_place(&sess, universe_id, &req_name);
-            Some(Msg::PlaceCreated { universe_id, name, open_after, result })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |_| async move {
-            let result = api::create_place_async(&sess, universe_id, &req_name).await;
-            Some(Msg::PlaceCreated { universe_id, name, open_after, result })
+            let result = api::create_place(&sess, universe_id, &name, &description);
+            Some(Msg::PlaceCreated { universe_id, name, description, result })
         });
     }
 
-    pub fn submit_rename_place(&mut self, universe_id: u64, place_id: u64, name: String) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            if let Some(PlaceDialog::Rename { error, submitting, .. }) = &mut self.place_dialog {
-                *submitting = false;
-                *error = Some("Enter a name for the place.".into());
+    /// Updates a place's cached name in the Places tab (e.g. after renaming an
+    /// experience and its root place in Experience Settings).
+    pub fn rename_place(&mut self, universe_id: u64, place_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if place_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        if universe_id > 0 && self.places.universe_id > 0 && self.places.universe_id != universe_id {
+            return;
+        }
+        let mut description = String::new();
+        if let Some(existing) = self.places.places.iter_mut().find(|p| p.id == place_id) {
+            existing.name = trimmed.to_string();
+            description = existing.description.clone();
+        }
+        for (pending_entry, _) in &mut self.places.pending_created {
+            if pending_entry.id == place_id {
+                pending_entry.name = trimmed.to_string();
+                if description.is_empty() {
+                    description = pending_entry.description.clone();
+                }
             }
+        }
+        if let Some((_, prev_desc, _)) = self.places.pending_edits.get(&place_id) {
+            if description.is_empty() {
+                description = prev_desc.clone();
+            }
+        }
+        self.places
+            .pending_edits
+            .insert(place_id, (trimmed.to_string(), description, Instant::now()));
+    }
+
+    pub fn submit_update_place(&mut self, universe_id: u64, place_id: u64, name: String, patch: PlaceUpdate) {
+        if self.update_place_inflight.contains(&place_id) {
             return;
         }
         let Some(sess) = self.session.as_ref().map(|s| s.downloader()) else {
-            if let Some(PlaceDialog::Rename { error, submitting, .. }) = &mut self.place_dialog {
-                *submitting = false;
-                *error = Some("Sign in to your Roblox account to rename a place.".into());
+            if let Some(m) = &mut self.edit_place_modal {
+                m.saving = false;
+                m.error = Some("Sign in to save place settings.".into());
             }
             return;
         };
-        let req_name = name.clone();
-        #[cfg(not(target_arch = "wasm32"))]
+        let description = patch.description.clone().unwrap_or_default();
+        self.update_place_inflight.insert(place_id);
         self.pool.spawn(move |_| {
-            let result = api::rename_place(&sess, place_id, &req_name);
-            Some(Msg::PlaceRenamed { universe_id, place_id, name, result })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |_| async move {
-            let result = api::rename_place_async(&sess, place_id, &req_name).await;
-            Some(Msg::PlaceRenamed { universe_id, place_id, name, result })
+            let result = api::update_place(&sess, place_id, &patch);
+            Some(Msg::PlaceUpdated { universe_id, place_id, name, description, result })
         });
     }
 
@@ -1116,20 +1047,8 @@ impl AssetManager {
         }
         let root_owned = root.to_string();
         let cancel = self.cancel.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let (items, cursors, err) = api::fetch_inventory_first_page(h, group_id, &|| cancel.load(Ordering::Relaxed));
-            Some(Msg::InventoryBatch {
-                root: root_owned,
-                append: false,
-                items,
-                cursors,
-                error: err,
-            })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let (items, cursors, err) = api::fetch_inventory_first_page_async(&h, group_id, &cancel).await;
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: false,
@@ -1152,22 +1071,9 @@ impl AssetManager {
         let cursors = cache.cursors.clone();
         let root_owned = root.to_string();
         let cancel = self.cancel.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let (items, next_cursors, err) =
                 api::fetch_inventory_next_page(h, group_id, &cursors, &|| cancel.load(Ordering::Relaxed));
-            Some(Msg::InventoryBatch {
-                root: root_owned,
-                append: true,
-                items,
-                cursors: next_cursors,
-                error: err,
-            })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let (items, next_cursors, err) =
-                api::fetch_inventory_next_page_async(&h, group_id, &cursors, &cancel).await;
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: true,
@@ -1182,14 +1088,8 @@ impl AssetManager {
         if id == 0 || !self.signed_in || self.lookup_cache.contains_key(&id) || !self.lookup_inflight.insert(id) {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let res = api::lookup_asset(h, id);
-            Some(Msg::LookupAsset { id, result: res })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let res = api::lookup_asset_async(&h, id).await;
             Some(Msg::LookupAsset { id, result: res })
         });
     }
@@ -1203,87 +1103,61 @@ impl AssetManager {
                     self.groups_loading = false;
                     self.groups = Some(res);
                 }
-                Msg::Places { universe_id, result } => {
-                    if self.places.universe_id == universe_id {
+                Msg::Places { universe_id, generation, result } => {
+                    if self.places.universe_id == universe_id && self.places.generation == generation {
                         self.places.loading = false;
                         self.places.loaded = true;
                         match result {
-                            Ok((list, fetched_root)) => {
+                            Ok(list) => {
                                 self.places.error = None;
-                                // Prefer an authoritative rootPlaceId from the universe endpoint
-                                // or document metadata. Never assume `i == 0` is the Start Place
-                                // because Roblox's `/universes/{id}/places` endpoint sorts by
-                                // PlaceId ascending, so newer/lower-ID sub-places appear first.
-                                let root_id = fetched_root
-                                    .filter(|&id| id > 0)
-                                    .or(self.places.root_place_id.filter(|&id| id > 0));
-                                self.places.root_place_id = root_id;
-                                self.places.places = list
-                                    .iter()
-                                    .map(|p| {
-                                        let is_start = root_id.map_or(list.len() == 1, |root| p.id == root);
-                                        AssetEntry::from_place(p, is_start)
-                                    })
-                                    .collect();
+                                let now = Instant::now();
+                                self.places
+                                    .pending_created
+                                    .retain(|(_, ts)| now.saturating_duration_since(*ts) < OPTIMISTIC_PLACE_TTL);
+                                self.places
+                                    .pending_edits
+                                    .retain(|_, (_, _, ts)| now.saturating_duration_since(*ts) < OPTIMISTIC_PLACE_TTL);
+
+                                let root_id = self.places.root_place_id;
+                                let mut seen = HashSet::new();
+                                let mut merged = Vec::with_capacity(list.len());
+                                for p in &list {
+                                    if !seen.insert(p.id) {
+                                        continue;
+                                    }
+                                    let is_start = root_id.map_or(merged.is_empty(), |root| p.id == root);
+                                    let mut entry = AssetEntry::from_place(p, is_start);
+                                    if let Some((pending_name, pending_desc, _)) = self.places.pending_edits.get(&entry.id) {
+                                        if entry.name == *pending_name && entry.description == *pending_desc {
+                                            self.places.pending_edits.remove(&entry.id);
+                                        } else {
+                                            entry.name = pending_name.clone();
+                                            entry.description = pending_desc.clone();
+                                        }
+                                    }
+                                    merged.push(entry);
+                                }
+
+                                let mut remaining_created = Vec::new();
+                                for (mut entry, ts) in std::mem::take(&mut self.places.pending_created) {
+                                    if seen.contains(&entry.id) {
+                                        continue;
+                                    }
+                                    if let Some((pending_name, pending_desc, _)) = self.places.pending_edits.get(&entry.id) {
+                                        entry.name = pending_name.clone();
+                                        entry.description = pending_desc.clone();
+                                    }
+                                    entry.is_start_place = root_id.map_or(merged.is_empty(), |root| entry.id == root);
+                                    seen.insert(entry.id);
+                                    merged.push(entry.clone());
+                                    remaining_created.push((entry, ts));
+                                }
+                                self.places.pending_created = remaining_created;
+                                self.places.places = merged;
                             }
                             Err(e) => {
                                 self.places.error = Some(e);
                             }
-                        }
-                    }
-                }
-                Msg::PlaceCreated { universe_id, name, open_after, result } => {
-                    match result {
-                        Ok(place_id) => {
-                            self.place_dialog = None;
-                            if self.places.universe_id == universe_id {
-                                let is_start = self.places.root_place_id == Some(place_id)
-                                    || (self.places.root_place_id.is_none() && self.places.places.is_empty());
-                                if !self.places.places.iter().any(|p| p.id == place_id) {
-                                    self.places.places.push(AssetEntry::from_place(
-                                        &CloudPlace { id: place_id, universe_id, name: name.clone() },
-                                        is_start,
-                                    ));
-                                }
-                                self.selected = vec![place_id];
-                                self.anchor = Some(place_id);
-                            }
-                            self.ensure_places(universe_id, true);
-                            self.log.push((false, format!("Created sub-place \"{name}\" (Place ID {place_id})")));
-                            if open_after {
-                                self.actions.push(Action::OpenPlace(place_id));
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(PlaceDialog::Create { submitting, error, .. }) = &mut self.place_dialog {
-                                *submitting = false;
-                                *error = Some(err.clone());
-                            }
-                            if err.contains("was created in experience") {
-                                self.ensure_places(universe_id, true);
-                            }
-                            self.log.push((true, format!("Failed to create place \"{name}\": {err}")));
-                        }
-                    }
-                }
-                Msg::PlaceRenamed { universe_id, place_id, name, result } => {
-                    match result {
-                        Ok(()) => {
-                            self.place_dialog = None;
-                            if self.places.universe_id == universe_id {
-                                if let Some(entry) = self.places.places.iter_mut().find(|p| p.id == place_id) {
-                                    entry.name = name.clone();
-                                }
-                            }
-                            self.actions.push(Action::PlaceRenamed { place_id, name: name.clone() });
-                            self.log.push((false, format!("Renamed place {place_id} to \"{name}\"")));
-                        }
-                        Err(err) => {
-                            if let Some(PlaceDialog::Rename { submitting, error, .. }) = &mut self.place_dialog {
-                                *submitting = false;
-                                *error = Some(err.clone());
-                            }
-                            self.log.push((true, format!("Failed to rename place {place_id}: {err}")));
                         }
                     }
                 }
@@ -1365,6 +1239,124 @@ impl AssetManager {
                             }
                         }
                         self.mark_dirty();
+                    }
+                }
+                Msg::PlaceCreated { universe_id, name, description, result } => {
+                    self.create_place_inflight = false;
+                    match result {
+                        Ok(outcome) => {
+                            let new_place_id = outcome.place_id;
+                            let patch_succeeded = outcome.patch_warning.is_none();
+                            self.create_place_modal = None;
+                            if let Some(warn) = outcome.patch_warning {
+                                self.log.push((
+                                    true,
+                                    format!("Created place (Place ID {new_place_id}), but updating metadata failed: {warn}"),
+                                ));
+                            } else {
+                                self.log.push((false, format!("Created place \"{name}\" (Place ID {new_place_id})")));
+                            }
+                            if self.places.universe_id == universe_id || self.places.universe_id == 0 {
+                                self.places.universe_id = universe_id;
+                                let is_start = self
+                                    .places
+                                    .root_place_id
+                                    .map_or(self.places.places.is_empty(), |root| new_place_id == root);
+                                let entry = AssetEntry::from_place(
+                                    &CloudPlace {
+                                        id: new_place_id,
+                                        universe_id,
+                                        name: name.clone(),
+                                        description: description.clone(),
+                                    },
+                                    is_start,
+                                );
+                                if let Some(existing) = self.places.places.iter_mut().find(|p| p.id == new_place_id) {
+                                    existing.name = entry.name.clone();
+                                    existing.description = entry.description.clone();
+                                } else {
+                                    self.places.places.push(entry.clone());
+                                }
+                                let now = Instant::now();
+                                self.places.pending_created.retain(|(e, _)| e.id != new_place_id);
+                                self.places.pending_created.push((entry, now));
+                                if patch_succeeded {
+                                    self.places
+                                        .pending_edits
+                                        .insert(new_place_id, (name.clone(), description.clone(), now));
+                                }
+                            }
+                            self.ensure_places(universe_id, true);
+                        }
+                        Err(e) => {
+                            if let Some(m) = &mut self.create_place_modal {
+                                m.submitting = false;
+                                m.error = Some(e.clone());
+                            }
+                            self.log.push((true, format!("Create place failed: {e}")));
+                        }
+                    }
+                }
+                Msg::PlaceConfigLoaded { place_id, result } => {
+                    if let Some(m) = &mut self.edit_place_modal {
+                        if m.place_id == place_id {
+                            m.loading = false;
+                            match result {
+                                Ok(cfg) => {
+                                    m.name = cfg.name;
+                                    m.description = cfg.description;
+                                    m.max_player_count = cfg.max_player_count.clamp(1, 700);
+                                    m.allow_copying = cfg.allow_copying;
+                                    if m.universe_id == 0 && cfg.universe_id > 0 {
+                                        m.universe_id = cfg.universe_id;
+                                    }
+                                    m.error = None;
+                                }
+                                Err(e) => {
+                                    m.error = Some(format!("Could not load place settings: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::PlaceUpdated { universe_id, place_id, name, description, result } => {
+                    self.update_place_inflight.remove(&place_id);
+                    match result {
+                        Ok(()) => {
+                            self.edit_place_modal = None;
+                            self.log.push((false, format!("Updated place \"{name}\" (Place ID {place_id})")));
+                            if let Some(existing) = self.places.places.iter_mut().find(|p| p.id == place_id) {
+                                existing.name = name.clone();
+                                existing.description = description.clone();
+                            }
+                            for (pending_entry, _) in &mut self.places.pending_created {
+                                if pending_entry.id == place_id {
+                                    pending_entry.name = name.clone();
+                                    pending_entry.description = description.clone();
+                                }
+                            }
+                            let target_universe = if universe_id > 0 { universe_id } else { self.places.universe_id };
+                            self.actions.push(Action::PlaceRenamed {
+                                universe_id: target_universe,
+                                place_id,
+                                name: name.clone(),
+                            });
+                            self.places
+                                .pending_edits
+                                .insert(place_id, (name, description, Instant::now()));
+                            if target_universe > 0 {
+                                self.ensure_places(target_universe, true);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(m) = &mut self.edit_place_modal {
+                                if m.place_id == place_id {
+                                    m.saving = false;
+                                    m.error = Some(e.clone());
+                                }
+                            }
+                            self.log.push((true, format!("Update place failed: {e}")));
+                        }
                     }
                 }
             }
@@ -1782,12 +1774,10 @@ fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn persist_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("rustudio").join("asset_manager.json"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn load_persist() -> Persist {
     let Some(p) = persist_path() else { return Persist::default() };
     std::fs::read_to_string(p)
@@ -1796,14 +1786,6 @@ fn load_persist() -> Persist {
         .unwrap_or_default()
 }
 
-#[cfg(target_arch = "wasm32")]
-fn load_persist() -> Persist {
-    rustudio_account::store::load_str("rustudio_asset_manager")
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn save_persist(p: &Persist) {
     let Some(path) = persist_path() else { return };
     if let Some(parent) = path.parent() {
@@ -1811,13 +1793,6 @@ fn save_persist(p: &Persist) {
     }
     if let Ok(json) = serde_json::to_string_pretty(p) {
         let _ = std::fs::write(path, json);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn save_persist(p: &Persist) {
-    if let Ok(json) = serde_json::to_string(p) {
-        rustudio_account::store::save_str("rustudio_asset_manager", &json);
     }
 }
 
@@ -1861,126 +1836,272 @@ mod tests {
     }
 
     #[test]
-    fn classify_import_bytes_handles_supported_and_unknown_formats() {
-        let png = api::classify_import_bytes("hero.PNG", vec![1, 2, 3, 4]).unwrap();
-        assert_eq!(png.display_name, "hero");
-        assert_eq!(png.kind, AssetKind::Image);
-        assert_eq!(png.asset_type, "Decal");
-        assert_eq!(png.mime, "image/png");
-        assert_eq!(png.size_bytes, 4);
-        assert_eq!(png.bytes.as_deref(), Some(&[1, 2, 3, 4][..]));
-
-        let model = api::classify_import_bytes("tree.rbxm", vec![9; 12]).unwrap();
-        assert_eq!(model.kind, AssetKind::Model);
-        assert_eq!(model.asset_type, "Model");
-        assert_eq!(model.size_bytes, 12);
-
-        let audio = api::classify_import_bytes("bgm.ogg", vec![0; 8]).unwrap();
-        assert_eq!(audio.kind, AssetKind::Audio);
-
-        let mesh = api::classify_import_bytes("rock.glb", vec![0; 16]).unwrap();
-        assert_eq!(mesh.kind, AssetKind::MeshPart);
-
-        assert!(api::classify_import_bytes("notes.txt", vec![1, 2]).is_none());
-    }
-
-    #[test]
-    fn place_create_and_rename_messages_update_cache_and_actions() {
+    fn places_optimistic_create_preserved_until_server_returns_it() {
         let mut am = AssetManager::default();
         am.places.universe_id = 42;
         am.places.root_place_id = Some(100);
-        am.places.places = vec![AssetEntry::from_place(
-            &CloudPlace { id: 100, universe_id: 42, name: "Start".into() },
+        am.places.generation = 1;
+        am.places.places.push(AssetEntry::from_place(
+            &CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
             true,
-        )];
-        am.place_dialog = Some(PlaceDialog::Create {
+        ));
+        am.create_place_inflight = true;
+        am.create_place_modal = Some(CreatePlaceModal {
             universe_id: 42,
             name: "Dungeon".into(),
-            open_after: true,
+            description: "Boss zone".into(),
             submitting: true,
             error: None,
-            focus_requested: true,
         });
 
-        // Failed create keeps dialog open with error.
-        let _ = am.pool.tx.send(Msg::PlaceCreated {
-            universe_id: 42,
-            name: "Dungeon".into(),
-            open_after: true,
-            result: Err("HTTP 403".into()),
-        });
+        am.pool
+            .tx
+            .send(Msg::PlaceCreated {
+                universe_id: 42,
+                name: "Dungeon".into(),
+                description: "Boss zone".into(),
+                result: Ok(CreatePlaceOutcome { place_id: 200, patch_warning: None }),
+            })
+            .unwrap();
         assert!(am.poll());
-        match &am.place_dialog {
-            Some(PlaceDialog::Create { submitting, error, .. }) => {
-                assert!(!submitting);
-                assert_eq!(error.as_deref(), Some("HTTP 403"));
-            }
-            other => panic!("expected Create dialog with error, got {other:?}"),
-        }
+        assert!(!am.create_place_inflight);
+        assert!(am.create_place_modal.is_none());
+        assert_eq!(am.places.places.iter().map(|p| p.id).collect::<Vec<_>>(), vec![100, 200]);
+        assert_eq!(am.places.pending_created.len(), 1);
 
-        // Successful create closes dialog, inserts sub-place, selects it, and queues OpenPlace.
-        let _ = am.pool.tx.send(Msg::PlaceCreated {
-            universe_id: 42,
-            name: "Dungeon".into(),
-            open_after: true,
-            result: Ok(200),
-        });
+        // Server refresh lags and does not include 200 yet: optimistic entry must remain.
+        let gen = am.places.generation;
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![CloudPlace {
+                    id: 100,
+                    universe_id: 42,
+                    name: "Start".into(),
+                    description: "".into(),
+                }]),
+            })
+            .unwrap();
         assert!(am.poll());
-        assert!(am.place_dialog.is_none());
-        assert_eq!(am.selected, vec![200]);
-        let sub = am.places.places.iter().find(|p| p.id == 200).unwrap();
-        assert_eq!(sub.name, "Dungeon");
-        assert!(!sub.is_start_place);
-        assert!(am.actions.iter().any(|a| matches!(a, Action::OpenPlace(200))));
+        assert_eq!(am.places.places.iter().map(|p| p.id).collect::<Vec<_>>(), vec![100, 200]);
+        assert_eq!(am.places.places[1].name, "Dungeon");
+        assert_eq!(am.places.places[1].description, "Boss zone");
+        assert_eq!(am.places.pending_created.len(), 1);
 
-        // Successful rename updates cached entry and emits PlaceRenamed.
-        am.place_dialog = Some(PlaceDialog::Rename {
-            universe_id: 42,
-            place_id: 200,
-            name: "Boss Arena".into(),
-            submitting: true,
-            error: None,
-            focus_requested: true,
-        });
-        let _ = am.pool.tx.send(Msg::PlaceRenamed {
-            universe_id: 42,
-            place_id: 200,
-            name: "Boss Arena".into(),
-            result: Ok(()),
-        });
+        // Once server returns 200, it is deduplicated and removed from pending_created.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+                    CloudPlace { id: 200, universe_id: 42, name: "Dungeon".into(), description: "Boss zone".into() },
+                ]),
+            })
+            .unwrap();
         assert!(am.poll());
-        assert!(am.place_dialog.is_none());
-        assert_eq!(am.places.places.iter().find(|p| p.id == 200).unwrap().name, "Boss Arena");
-        assert!(am.actions.iter().any(|a| matches!(a, Action::PlaceRenamed { place_id: 200, name } if name == "Boss Arena")));
+        assert_eq!(am.places.places.iter().map(|p| p.id).collect::<Vec<_>>(), vec![100, 200]);
+        assert!(am.places.pending_created.is_empty());
     }
 
     #[test]
-    fn places_never_mislabel_first_place_as_start_when_root_unknown_and_apply_fetched_root() {
+    fn places_optimistic_edit_targets_only_matching_place_id() {
         let mut am = AssetManager::default();
-        am.places.universe_id = 7156261961;
-        am.places.root_place_id = None;
-        let places = vec![
-            CloudPlace { id: 94774043038848, universe_id: 7156261961, name: "Sky Kingdom".into() },
-            CloudPlace { id: 95434197422236, universe_id: 7156261961, name: "Assets".into() },
-            CloudPlace { id: 119603541601063, universe_id: 7156261961, name: "Find the Fennecs".into() },
+        am.places.universe_id = 42;
+        am.places.root_place_id = Some(100);
+        am.places.generation = 2;
+        am.places.places = vec![
+            AssetEntry::from_place(
+                &CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "Root".into() },
+                true,
+            ),
+            AssetEntry::from_place(
+                &CloudPlace { id: 200, universe_id: 42, name: "Old Lobby".into(), description: "Old".into() },
+                false,
+            ),
         ];
+        am.update_place_inflight.insert(200);
 
-        // Unknown root with multiple places: never guess index 0 ("Sky Kingdom").
-        let _ = am.pool.tx.send(Msg::Places {
-            universe_id: 7156261961,
-            result: Ok((places.clone(), None)),
-        });
+        am.pool
+            .tx
+            .send(Msg::PlaceUpdated {
+                universe_id: 42,
+                place_id: 200,
+                name: "New Lobby".into(),
+                description: "Updated".into(),
+                result: Ok(()),
+            })
+            .unwrap();
         assert!(am.poll());
-        assert!(am.places.places.iter().all(|p| !p.is_start_place));
+        assert!(!am.update_place_inflight.contains(&200));
+        assert_eq!(am.places.places[0].name, "Start");
+        assert_eq!(am.places.places[0].description, "Root");
+        assert_eq!(am.places.places[1].name, "New Lobby");
+        assert_eq!(am.places.places[1].description, "Updated");
 
-        // Authoritative fetched rootPlaceId marks only the true Start Place.
-        let _ = am.pool.tx.send(Msg::Places {
-            universe_id: 7156261961,
-            result: Ok((places, Some(119603541601063))),
-        });
+        // Stale server response still returns old name/desc for 200: pending_edits overrides only 200.
+        let gen = am.places.generation;
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "Root".into() },
+                    CloudPlace { id: 200, universe_id: 42, name: "Old Lobby".into(), description: "Old".into() },
+                ]),
+            })
+            .unwrap();
         assert!(am.poll());
-        assert_eq!(am.places.root_place_id, Some(119603541601063));
-        assert!(!am.places.places.iter().find(|p| p.id == 94774043038848).unwrap().is_start_place);
-        assert!(am.places.places.iter().find(|p| p.id == 119603541601063).unwrap().is_start_place);
+        assert_eq!(am.places.places[0].name, "Start");
+        assert_eq!(am.places.places[1].name, "New Lobby");
+        assert_eq!(am.places.places[1].description, "Updated");
+        assert!(am.places.pending_edits.contains_key(&200));
+
+        // Fresh server response matches: pending_edits entry is cleared.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "Root".into() },
+                    CloudPlace { id: 200, universe_id: 42, name: "New Lobby".into(), description: "Updated".into() },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(!am.places.pending_edits.contains_key(&200));
+    }
+
+    #[test]
+    fn places_deduplicates_response_and_drops_stale_generation() {
+        let mut am = AssetManager::default();
+        am.places.universe_id = 42;
+        am.places.generation = 5;
+
+        // Stale generation (4 != 5) must be ignored.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: 4,
+                result: Ok(vec![CloudPlace {
+                    id: 999,
+                    universe_id: 42,
+                    name: "Stale".into(),
+                    description: "".into(),
+                }]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(am.places.places.is_empty());
+
+        // Matching generation with duplicate place IDs must deduplicate preserving order.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: 5,
+                result: Ok(vec![
+                    CloudPlace { id: 10, universe_id: 42, name: "First".into(), description: "".into() },
+                    CloudPlace { id: 20, universe_id: 42, name: "Second".into(), description: "".into() },
+                    CloudPlace { id: 10, universe_id: 42, name: "First Dup".into(), description: "".into() },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert_eq!(
+            am.places.places.iter().map(|p| (p.id, p.name.as_str())).collect::<Vec<_>>(),
+            vec![(10, "First"), (20, "Second")]
+        );
+    }
+
+    #[test]
+    fn create_place_inflight_blocks_double_submit() {
+        let mut am = AssetManager::default();
+        am.create_place_inflight = true;
+        am.create_place_modal = Some(CreatePlaceModal {
+            universe_id: 42,
+            name: "Subplace".into(),
+            description: "".into(),
+            submitting: true,
+            error: None,
+        });
+
+        // Even with no session, inflight guard returns immediately without mutating modal error.
+        am.submit_create_place(42, "Subplace".into(), "".into());
+        let modal = am.create_place_modal.as_ref().unwrap();
+        assert!(modal.submitting);
+        assert!(modal.error.is_none());
+        assert!(am.create_place_inflight);
+    }
+
+    #[test]
+    fn places_created_preserves_chosen_name_when_replica_returns_stale_default() {
+        let mut am = AssetManager::default();
+        am.places.universe_id = 42;
+        am.places.root_place_id = Some(100);
+        am.places.generation = 1;
+        am.places.places.push(AssetEntry::from_place(
+            &CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+            true,
+        ));
+        am.create_place_inflight = true;
+
+        am.pool
+            .tx
+            .send(Msg::PlaceCreated {
+                universe_id: 42,
+                name: "Boss Arena".into(),
+                description: "Final room".into(),
+                result: Ok(CreatePlaceOutcome { place_id: 205, patch_warning: None }),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(am.places.pending_edits.contains_key(&205));
+
+        // Immediately after creation, Roblox's lagging read replica returns the new place ID
+        // with a stale default name ("goy_dev's Place: 12022"). pending_edits must preserve "Boss Arena".
+        let gen = am.places.generation;
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+                    CloudPlace {
+                        id: 205,
+                        universe_id: 42,
+                        name: "goy_dev's Place: 12022".into(),
+                        description: "".into(),
+                    },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        let created = am.places.places.iter().find(|p| p.id == 205).unwrap();
+        assert_eq!(created.name, "Boss Arena");
+        assert_eq!(created.description, "Final room");
+        assert!(am.places.pending_edits.contains_key(&205));
+
+        // Once the replica catches up with the real name/description, pending_edits clears.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+                    CloudPlace { id: 205, universe_id: 42, name: "Boss Arena".into(), description: "Final room".into() },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(!am.places.pending_edits.contains_key(&205));
     }
 }

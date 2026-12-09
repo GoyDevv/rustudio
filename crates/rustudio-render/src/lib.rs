@@ -14,18 +14,14 @@ pub mod quality;
 pub mod postfx;
 pub mod occlusion;
 pub mod render;
-pub mod render_thread;
 pub mod gpu_timing;
 pub mod gpu_health;
 pub mod gpu_caps;
-pub mod pixel_probe;
 pub mod pipeline_cache;
 pub mod world_gui;
 pub mod sun_shadow;
 pub mod highlight;
-pub mod forcefield;
 pub mod adorn;
-pub mod terrain_stream;
 pub mod water;
 pub mod clouds;
 pub mod skin;
@@ -33,10 +29,7 @@ pub mod skin_gpu;
 pub mod wrap;
 pub mod hsr;
 pub mod lightgrid;
-pub mod lightgrid_gpu;
 pub mod lightocc;
-pub mod lshadow;
-pub mod light_cells;
 pub mod matpack;
 pub mod grass_temporal;
 pub mod effects;
@@ -45,10 +38,7 @@ pub mod scene;
 pub mod camera;
 pub mod snapshot;
 
-/// Stack size for threads that parse WGSL shaders or emit Metal/SPIR-V/HLSL
-/// via `naga`. iOS gives the main thread 1 MiB and secondary pthreads 512 KiB
-/// by default, which `naga`'s recursive WGSL expression parser overflows on
-/// `shader.wgsl`.
+/// Stack size for compiling large WGSL shaders via `naga` on Android/iOS.
 pub const SHADER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -62,28 +52,27 @@ pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if IN_SHADER_STACK.with(|c| c.get()) {
         return f();
     }
+    let cell = std::sync::Mutex::new(Some(f));
     std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("ios-shader".into())
+        match std::thread::Builder::new()
+            .name("android-shader".into())
             .stack_size(SHADER_STACK_SIZE)
             .spawn_scoped(s, || {
                 IN_SHADER_STACK.with(|c| c.set(true));
+                let f = cell.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
                 f()
-            })
-            .expect("spawn ios-shader thread")
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            }) {
+            Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => {
+                let f = cell.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
+                f()
+            }
+        }
     })
 }
 
-#[cfg(all(not(any(target_os = "ios", target_os = "android")), not(target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[inline(always)]
 pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    f()
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-pub(crate) fn with_shader_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
 }

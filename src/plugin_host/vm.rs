@@ -131,9 +131,8 @@ pub struct PluginVm {
     /// drained by the host after each frame.
     pub requests: Vec<EditorRequest>,
     /// Selection:Set / Add / Remove calls that changed the selection this
-    /// frame: one SelectionChanged each, fired after the callers yield, storing
-    /// the connection sequence at the time of each call so handlers connected
-    /// afterward do not observe earlier calls.
+    /// frame: one SelectionChanged each, fired after the callers yield
+    ///.
     pub selection_fires: Vec<u64>,
 }
 
@@ -165,14 +164,6 @@ impl PluginVm {
         self.plugins.iter().find(|p| p.root == r || p.owned.contains(&r) || p.mouse == Some(r))
     }
 
-    /// Finds the plugin that owns a script by the VM's load manifest.
-    ///
-    /// Plugin model files commonly put their entry Script below a Folder
-    /// (for example `SyncServer/main`).  The model is cloned into the runtime
-    /// document before the script starts, so relying only on the live Parent
-    /// chain can lose the Plugin ancestor during that transfer.  `code` is
-    /// collected from the transferred tree before execution and is therefore
-    /// the stable ownership relation for every Script and ModuleScript.
     pub fn plugin_root_for_script(&self, script: Ref) -> Option<Ref> {
         self.plugins
             .iter()
@@ -527,8 +518,12 @@ pub fn unload(rt: &Runtime, id: PluginId) {
     }
     rt.fire_bare(p.root, "Unloading", vec![]);
     rt.dispatch();
-    // Its open PluginMenu popups close (their ShowAsync return nil).
+    // Its open PluginMenu popups close (their ShowAsync return nil), and
+    // per-object toolbar/widget/menu registry tables are cleaned up.
     crate::plugin_host::api::menus::close_plugin_menus(lua, id);
+    crate::plugin_host::api::menus::clear_menus(lua, &p.owned);
+    crate::plugin_host::api::toolbar::clear_buttons(lua, &p.owned);
+    crate::plugin_host::api::widgets::clear_widgets(lua, &p.owned);
     if let Some(mut v) = vm(lua) {
         if v.active == Some(id) {
             v.active = None;

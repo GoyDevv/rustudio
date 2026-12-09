@@ -7,7 +7,6 @@ local R, API = ...
 local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
 
 local ui_ready = false
-local uis_input_conn = nil
 local root_gui = nil       -- CoreGui.ExperienceChat
 local topbar_gui = nil     -- CoreGui.RobloxChatTopBar
 local topbar_enabled = true
@@ -33,15 +32,6 @@ local topbar_icon_body = nil
 local topbar_icon_tail = nil
 local topbar_badge = nil
 local top_padding = nil
-local unibar_menu = nil
-local unibar_menu_open = false
-local playerlist_frame = nil
-local playerlist_rows = nil
-local playerlist_visible = false
-local last_topbar_toggle_t = -10
-local last_logo_toggle_t = -10
-local last_menu_toggle_t = -10
-local last_playerlist_sync_t = -10
 
 -- Legacy chat UI
 local legacy_gui = nil
@@ -438,6 +428,32 @@ local function update_topbar_badge()
 	topbar_badge.Visible = (not chat_visible) and unread_count > 0
 end
 
+-- Roblox's CoreScripts running (RUSTUDIO_CORE_SCRIPTS): their TopBarApp is
+-- the top bar, so none is built here, and its chat button reaches this
+-- window the way it reaches Roblox's Lua chat — through the BindableEvents
+-- the chat hands NewChat.lua with StarterGui:SetCore("CoreGuiChatConnections").
+local core_active = false
+local bridge = nil          -- our side of those connections, once registered
+local bridge_tries = 0
+local legacy_message_count = 0
+
+local function set_chat_visible(on)
+	on = not not on
+	local changed = on ~= chat_visible
+	chat_visible = on
+	if on then
+		unread_count = 0
+		last_activity_t = os.clock()
+	end
+	if topbar_icon_body then topbar_icon_body.BackgroundTransparency = on and 0 or 0.45 end
+	if topbar_icon_tail then topbar_icon_tail.BackgroundTransparency = on and 0 or 0.45 end
+	update_topbar_badge()
+	if bridge and changed then
+		bridge.VisibilityStateChanged:Fire(on)
+		bridge.ChatWindowToggled:Fire(on)
+	end
+end
+
 local function refresh_line_visibility()
 	local cwc = get_cwc()
 	local cib = get_cib()
@@ -571,9 +587,12 @@ local function build_ui()
 	local core = R.core_gui()
 	if not core then return end
 	ui_ready = true
+	core_active = R.core_scripts_active ~= nil and R.core_scripts_active() == true
 
 	-- 1. CoreGui.TopBarApp (matches Studio's Chrome/Unibar top-left layout:
 	--    44x44 Roblox logo circle at (16, 12) + 96x44 pill at (68, 12) holding hamburger + chat toggle)
+	--    — Roblox's own when the CoreScripts run.
+	if not core_active then
 	topbar_gui = Instance.new("ScreenGui")
 	topbar_gui.Name = "TopBarApp"
 	topbar_gui.ResetOnSpawn = false
@@ -621,14 +640,6 @@ local function build_ui()
 	lh_c.Parent = logo_hover
 	logo_btn.MouseEnter:Connect(function() logo_hover.BackgroundTransparency = 0.92 end)
 	logo_btn.MouseLeave:Connect(function() logo_hover.BackgroundTransparency = 1 end)
-	logo_btn.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_logo_toggle_t < 0.15 then return end
-		last_logo_toggle_t = now
-		unibar_menu_open = false
-		if unibar_menu then unibar_menu.Visible = false end
-		if R.toggle_pause_menu then R.toggle_pause_menu() end
-	end)
 
 	-- Tilted Roblox square-with-hole logo
 	local logo_outer = Instance.new("Frame")
@@ -708,109 +719,6 @@ local function build_ui()
 	menu_hit.MouseEnter:Connect(function() menu_hl.Visible = true end)
 	menu_hit.MouseLeave:Connect(function() menu_hl.Visible = false end)
 
-	-- Unibar dropdown menu (opened by 3-bars button)
-	unibar_menu = Instance.new("Frame")
-	unibar_menu.Name = "UnibarMenu"
-	unibar_menu.Position = UDim2.fromOffset(68, 62)
-	unibar_menu.Size = UDim2.fromOffset(172, 128)
-	unibar_menu.BackgroundColor3 = pill_bg
-	unibar_menu.BackgroundTransparency = 0.06
-	unibar_menu.BorderSizePixel = 0
-	unibar_menu.Visible = false
-	unibar_menu.ZIndex = 10
-	unibar_menu.Parent = topbar_gui
-	local um_c = Instance.new("UICorner")
-	um_c.CornerRadius = UDim.new(0, 12)
-	um_c.Parent = unibar_menu
-	local um_s = Instance.new("UIStroke")
-	um_s.Color = Color3.fromRGB(255, 255, 255)
-	um_s.Transparency = 0.86
-	um_s.Thickness = 1
-	um_s.Parent = unibar_menu
-
-	local function add_unibar_row(idx, label, on_click)
-		local row = Instance.new("TextButton")
-		row.Name = "MenuRow_" .. idx
-		row.Position = UDim2.fromOffset(6, 6 + (idx - 1) * 39)
-		row.Size = UDim2.new(1, -12, 0, 36)
-		row.BackgroundColor3 = hover_col
-		row.BackgroundTransparency = 1
-		row.BorderSizePixel = 0
-		row.Text = "   " .. label
-		row.TextColor3 = icon_fg
-		row.TextSize = 15
-		row.TextXAlignment = Enum.TextXAlignment.Left
-		row.Font = Enum.Font.BuilderSansMedium
-		row.AutoButtonColor = false
-		row.ZIndex = 11
-		row.Parent = unibar_menu
-		local rc = Instance.new("UICorner")
-		rc.CornerRadius = UDim.new(0, 8)
-		rc.Parent = row
-		row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.88 end)
-		row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
-		row.Activated:Connect(function()
-			unibar_menu_open = false
-			unibar_menu.Visible = false
-			on_click()
-		end)
-		return row
-	end
-
-	add_unibar_row(1, "Leaderboard", function()
-		playerlist_visible = not playerlist_visible
-		if playerlist_frame then playerlist_frame.Visible = playerlist_visible end
-	end)
-	add_unibar_row(2, "Emotes", function()
-		if R.toggle_emotes then R.toggle_emotes() end
-	end)
-	add_unibar_row(3, "Menu / Settings", function()
-		if R.toggle_pause_menu then R.toggle_pause_menu() end
-	end)
-
-	menu_hit.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_menu_toggle_t < 0.15 then return end
-		last_menu_toggle_t = now
-		unibar_menu_open = not unibar_menu_open
-		unibar_menu.Visible = unibar_menu_open
-	end)
-
-	-- Compact Roblox-style Leaderboard card (top-right, toggled from 3-bars menu)
-	playerlist_frame = Instance.new("Frame")
-	playerlist_frame.Name = "PlayerListCard"
-	playerlist_frame.AnchorPoint = Vector2.new(1, 0)
-	playerlist_frame.Position = UDim2.new(1, -12, 0, 12)
-	playerlist_frame.Size = UDim2.fromOffset(200, 110)
-	playerlist_frame.BackgroundColor3 = pill_bg
-	playerlist_frame.BackgroundTransparency = 0.14
-	playerlist_frame.BorderSizePixel = 0
-	playerlist_frame.Visible = false
-	playerlist_frame.ZIndex = 8
-	playerlist_frame.Parent = topbar_gui
-	local pl_c = Instance.new("UICorner")
-	pl_c.CornerRadius = UDim.new(0, 10)
-	pl_c.Parent = playerlist_frame
-	local pl_hdr = Instance.new("TextLabel")
-	pl_hdr.Name = "Header"
-	pl_hdr.Position = UDim2.fromOffset(10, 6)
-	pl_hdr.Size = UDim2.new(1, -20, 0, 22)
-	pl_hdr.BackgroundTransparency = 1
-	pl_hdr.Text = "People"
-	pl_hdr.TextColor3 = Color3.fromRGB(190, 195, 205)
-	pl_hdr.TextSize = 13
-	pl_hdr.TextXAlignment = Enum.TextXAlignment.Left
-	pl_hdr.Font = Enum.Font.BuilderSansBold
-	pl_hdr.ZIndex = 9
-	pl_hdr.Parent = playerlist_frame
-	playerlist_rows = Instance.new("Frame")
-	playerlist_rows.Name = "Rows"
-	playerlist_rows.Position = UDim2.fromOffset(8, 30)
-	playerlist_rows.Size = UDim2.new(1, -16, 1, -36)
-	playerlist_rows.BackgroundTransparency = 1
-	playerlist_rows.ZIndex = 9
-	playerlist_rows.Parent = playerlist_frame
-
 	-- Chat toggle button inside Unibar (chat at x=48, size 44x44)
 	topbar_chat_slot = Instance.new("Frame")
 	topbar_chat_slot.Name = "chat"
@@ -885,38 +793,12 @@ local function build_ui()
 	topbar_btn.AutoButtonColor = false
 	topbar_btn.ZIndex = 5
 	topbar_btn.Parent = topbar_chat_slot
-	-- On touch screens, start chat collapsed (matching Roblox Mobile) so tapping the chat icon cleanly opens it.
-	if svc.UserInputService and svc.UserInputService.TouchEnabled then
-		chat_visible = false
-	end
-	if topbar_icon_body then
-		topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
-	end
-	if topbar_icon_tail then
-		topbar_icon_tail.BackgroundTransparency = chat_visible and 0 or 0.45
-	end
 	topbar_btn.MouseEnter:Connect(function() chat_hl.Visible = true end)
 	topbar_btn.MouseLeave:Connect(function() chat_hl.Visible = false end)
 	topbar_btn.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_topbar_toggle_t < 0.15 then return end
-		last_topbar_toggle_t = now
-		unibar_menu_open = false
-		if unibar_menu then unibar_menu.Visible = false end
-		chat_visible = not chat_visible
-		if chat_visible then
-			unread_count = 0
-			last_activity_t = now
-			bg_alpha = 1
-		end
-		if topbar_icon_body then
-			topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
-		end
-		if topbar_icon_tail then
-			topbar_icon_tail.BackgroundTransparency = chat_visible and 0 or 0.45
-		end
-		update_topbar_badge()
+		set_chat_visible(not chat_visible)
 	end)
+	end -- (our top bar)
 
 	-- 2. CoreGui.ExperienceChat (matches Studio's CoreGui hierarchy)
 	root_gui = Instance.new("ScreenGui")
@@ -1179,6 +1061,7 @@ local function build_ui()
 	-- Wire TextBox events
 	input_box.Focused:Connect(function()
 		box_focused = true
+		if bridge then bridge.ChatBarFocusChanged:Fire(true) end
 		last_activity_t = os.clock()
 		update_target_chip()
 		update_send_button()
@@ -1186,6 +1069,7 @@ local function build_ui()
 	end)
 	input_box.FocusLost:Connect(function(enter_pressed)
 		box_focused = false
+		if bridge then bridge.ChatBarFocusChanged:Fire(false) end
 		last_activity_t = os.clock()
 		hide_autocomplete()
 		if enter_pressed then
@@ -1279,6 +1163,12 @@ local function build_ui()
 	legacy_box.TextXAlignment = Enum.TextXAlignment.Left
 	legacy_box.Parent = legacy_bar
 
+	legacy_box.Focused:Connect(function()
+		if bridge then bridge.ChatBarFocusChanged:Fire(true) end
+	end)
+	legacy_box.FocusLost:Connect(function()
+		if bridge then bridge.ChatBarFocusChanged:Fire(false) end
+	end)
 	legacy_box.FocusLost:Connect(function(enter_pressed)
 		if enter_pressed then
 			local txt = legacy_box.Text
@@ -1289,7 +1179,7 @@ local function build_ui()
 
 	-- 4. Keyboard shortcuts via UserInputService
 	local UIS = svc.UserInputService
-	uis_input_conn = UIS.InputBegan:Connect(function(input, gpe)
+	UIS.InputBegan:Connect(function(input, gpe)
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 		local kc = input.KeyCode
 		local tcs = is_tcs_mode()
@@ -1302,10 +1192,7 @@ local function build_ui()
 			if hotkey ~= Enum.KeyCode.Unknown and kc == hotkey then
 				if tcs and cib and not cib.Enabled then return end
 				if not tcs and not svc.Chat.LoadDefaultChat then return end
-				chat_visible = true
-				unread_count = 0
-				update_topbar_badge()
-				last_activity_t = os.clock()
+				set_chat_visible(true)
 				if active_box then
 					active_box:CaptureFocus()
 				end
@@ -1378,6 +1265,8 @@ end
 -- Add a formatted message line to the ExperienceChat window.
 local next_line_order = 0
 local function add_window_line(info)
+	legacy_message_count += 1
+	if bridge then bridge.MessagesChanged:Fire(legacy_message_count) end
 	build_ui()
 	if not scroll_view then return end
 	local cwc = get_cwc()
@@ -1479,6 +1368,8 @@ end
 -- Add a line to the LegacyChat window (and SetCore("ChatMakeSystemMessage")).
 local legacy_order = 0
 local function add_legacy_line(text, color3, text_size, font_face)
+	legacy_message_count += 1
+	if bridge then bridge.MessagesChanged:Fire(legacy_message_count) end
 	build_ui()
 	if not legacy_scroll then return end
 	legacy_order += 1
@@ -1934,13 +1825,111 @@ local function step_bubbles(dt)
 end
 
 local function show_translation_notice()
+	if welcome_shown then return end
 	welcome_shown = true
+	add_window_line({
+		prefix = "",
+		text = "Roblox automatically translates supported languages in chat",
+		system = true,
+		message_id = "0-translation-notice",
+	})
+end
+
+-- NewChat.lua's CoreGuiChatConnections (Modules/NewChat.lua
+-- RegisterCoreGuiConnections): ChatWindow events the top bar fires at the
+-- chat and functions it asks, SetCore/GetCore events for the Chat* keys.
+-- Registered once NewChat has registered the SetCore (the TopBar requires
+-- it a while after the CoreScripts start): until then the engine's SetCore
+-- answers false and the next frame tries again.
+local set_core, get_core -- (defined below)
+local bridge_offer = nil -- the table handed to NewChat (built once, offered until taken)
+local bridge_warned = false
+local function connect_core_bridge()
+	if bridge or not core_active or type(__rs_core_set_core) ~= "function" then return end
+	if bridge_offer then
+		local ok, registered = pcall(__rs_core_set_core, "CoreGuiChatConnections", bridge_offer)
+		if ok and registered then
+			bridge = bridge_offer.ChatWindow
+		elseif not ok and not bridge_warned then
+			bridge_warned = true
+			warn("rustudio: the CoreScripts' chat bridge (SetCore CoreGuiChatConnections) failed: " .. tostring(registered))
+		end
+		return
+	end
+	local function event(name, fn)
+		local e = Instance.new("BindableEvent")
+		e.Name = name
+		if fn then e.Event:Connect(fn) end
+		return e
+	end
+	local function func(name, fn)
+		local f = Instance.new("BindableFunction")
+		f.Name = name
+		f.OnInvoke = fn
+		return f
+	end
+	local function focus_bar()
+		local box = is_tcs_mode() and input_box or legacy_box
+		if box and not box_focused and core_chat_enabled() and not chat_bar_disabled then
+			set_chat_visible(true)
+			box:CaptureFocus()
+		end
+	end
+	local b = {
+		ChatWindow = {
+			ToggleVisibility = event("ToggleVisibility", function() set_chat_visible(not chat_visible) end),
+			SetVisible = event("SetVisible", function(on) set_chat_visible(on) end),
+			FocusChatBar = event("FocusChatBar", focus_bar),
+			EnterWhisperState = event("EnterWhisperState", focus_bar),
+			TopbarEnabledChanged = event("TopbarEnabledChanged", function(on) topbar_enabled = on ~= false end),
+			CoreGuiEnabled = event("CoreGuiEnabled"),
+			SpecialKeyPressed = event("SpecialKeyPressed", function(key)
+				if key == Enum.SpecialKey.ChatHotkey then focus_bar() end
+			end),
+			IsFocused = func("IsFocused", function() return box_focused end),
+			GetVisibility = func("GetVisibility", function() return chat_visible end),
+			GetMessageCount = func("GetMessageCount", function() return legacy_message_count end),
+			VisibilityStateChanged = event("VisibilityStateChanged"),
+			ChatWindowToggled = event("ChatWindowToggled"),
+			ChatBarFocusChanged = event("ChatBarFocusChanged"),
+			MessagesChanged = event("MessagesChanged"),
+			ChatTypes = {
+				ClassicChatEnabled = svc.Players.ClassicChat,
+				BubbleChatEnabled = svc.Players.BubbleChat,
+			},
+		},
+		SetCore = {
+			ChatMakeSystemMessage = event("ChatMakeSystemMessage", function(data) set_core("ChatMakeSystemMessage", data) end),
+			ChatWindowPosition = event("ChatWindowPosition", function(v) set_core("ChatWindowPosition", v) end),
+			ChatWindowSize = event("ChatWindowSize", function(v) set_core("ChatWindowSize", v) end),
+			ChatBarDisabled = event("ChatBarDisabled", function(v) set_core("ChatBarDisabled", v) end),
+		},
+		GetCore = {
+			ChatWindowPosition = func("ChatWindowPosition", function() return get_core("ChatWindowPosition") end),
+			ChatWindowSize = func("ChatWindowSize", function() return get_core("ChatWindowSize") end),
+			ChatBarDisabled = func("ChatBarDisabled", function() return get_core("ChatBarDisabled") end),
+		},
+	}
+	bridge_offer = b
+	local ok, registered = pcall(__rs_core_set_core, "CoreGuiChatConnections", b)
+	if ok and registered then
+		bridge = b.ChatWindow
+	elseif not ok and not bridge_warned then
+		bridge_warned = true
+		warn("rustudio: the CoreScripts' chat bridge (SetCore CoreGuiChatConnections) failed: " .. tostring(registered))
+	end
 end
 
 -- Per-frame UI sync: layout, configuration styling, fade timing, CoreGuiType.Chat.
 local function step_ui(dt)
 	build_ui()
 	if not root_gui then return end
+	-- (NewChat registers the SetCore when the TopBar first requires it,
+	-- which can be long after the CoreScripts start: offered until taken)
+	if core_active and not bridge then
+		bridge_tries += 1
+		if bridge_tries % 10 == 1 then connect_core_bridge() end
+	end
 	dt = math.clamp(dt or (1 / 60), 0, 0.25)
 
 	local tcs = is_tcs_mode()
@@ -1972,6 +1961,11 @@ local function step_ui(dt)
 	if not tcs then return end
 
 	sync_custom_textbox()
+
+	-- Show initial translation notice once in TCS mode (matching Studio's first system line)
+	if not welcome_shown and get_tcs().ChatTranslationEnabled then
+		show_translation_notice()
+	end
 
 	-- Compute responsive appLayout dimensions & alignment matching Studio's ExperienceChat
 	local vp_w, vp_h = R.viewport_size()
@@ -2024,54 +2018,17 @@ local function step_ui(dt)
 		channel_bar.BackgroundColor3 = ctc.BackgroundColor3
 	end
 
-	-- Sync compact Players / Leaderboard card when visible
-	if playerlist_frame and playerlist_visible and playerlist_rows then
-		local now_pl = os.clock()
-		if now_pl - last_playerlist_sync_t > 0.5 then
-			last_playerlist_sync_t = now_pl
-			for _, ch in playerlist_rows:GetChildren() do ch:Destroy() end
-			local list = svc.Players and svc.Players:GetPlayers() or {}
-			for idx, plr in list do
-				local lbl = Instance.new("TextLabel")
-				lbl.Name = "P" .. idx
-				lbl.Position = UDim2.fromOffset(2, (idx - 1) * 24)
-				lbl.Size = UDim2.new(1, -4, 0, 22)
-				lbl.BackgroundTransparency = 1
-				local stat_txt = ""
-				local ls = plr:FindFirstChild("leaderstats")
-				if ls then
-					for _, st in ls:GetChildren() do
-						if st.Value ~= nil then
-							stat_txt = "  " .. tostring(st.Value)
-							break
-						end
-					end
-				end
-				lbl.Text = (plr.DisplayName ~= "" and plr.DisplayName or plr.Name) .. stat_txt
-				lbl.TextColor3 = Color3.fromRGB(247, 247, 248)
-				lbl.TextSize = 14
-				lbl.TextXAlignment = Enum.TextXAlignment.Left
-				lbl.Font = Enum.Font.BuilderSansMedium
-				lbl.ZIndex = 9
-				lbl.Parent = playerlist_rows
-			end
-			playerlist_frame.Size = UDim2.fromOffset(200, math.max(66, 38 + #list * 24))
-		end
-	end
-
-	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
+	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle; text fades out after 30s)
 	local now = os.clock()
-	local is_touch = svc.UserInputService and svc.UserInputService.TouchEnabled
-	local idle_fade_s = is_touch and 10.0 or 3.5
 	local active = box_focused or hover_window or hover_bar or hover_tabs
 	if active then last_activity_t = now end
-	local want_bg = (active or (now - last_activity_t) < idle_fade_s) and 1 or 0
+	local want_bg = (active or (now - last_activity_t) < 3.5) and 1 or 0
 	local want_text = (active or (now - last_message_t) < 30.0) and 1 or 0
 	local fade_speed = dt * 5.0
 	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
-	elseif want_bg < bg_alpha then bg_alpha = math.max(0, bg_alpha - fade_speed) end
+	else bg_alpha = math.max(0, bg_alpha - fade_speed) end
 	if want_text > text_alpha then text_alpha = math.min(1, text_alpha + fade_speed * 2)
-	elseif want_text < text_alpha then text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
+	else text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
 
 	local cwc_bg_t = (cwc and cwc.BackgroundTransparency) or 0.3
 	local cib_bg_t = (cib and cib.BackgroundTransparency) or 0.2
@@ -2154,14 +2111,12 @@ local function layout_query(class, key)
 	return sx, sy
 end
 
-local function set_core(key, val)
+function set_core(key, val)
 	if key == "TopbarEnabled" then
 		topbar_enabled = not not val
 		if topbar_gui then topbar_gui.Enabled = topbar_enabled end
 	elseif key == "ChatActive" then
-		chat_visible = not not val
-		if chat_visible then unread_count = 0; last_activity_t = os.clock() end
-		update_topbar_badge()
+		set_chat_visible(val)
 	elseif key == "ChatBarDisabled" then
 		chat_bar_disabled = not not val
 	elseif key == "ChatMakeSystemMessage" and type(val) == "table" then
@@ -2187,7 +2142,7 @@ local function set_core(key, val)
 	end
 end
 
-local function get_core(key)
+function get_core(key)
 	if key == "ChatActive" then return chat_visible end
 	if key == "ChatBarDisabled" then return chat_bar_disabled end
 	if key == "ChatWindowPosition" then
@@ -2199,26 +2154,8 @@ local function get_core(key)
 	return nil
 end
 
-local function destroy_ui()
-	if uis_input_conn then
-		pcall(function() uis_input_conn:Disconnect() end)
-		uis_input_conn = nil
-	end
-	for _, c in custom_textbox_conns do
-		pcall(function() c:Disconnect() end)
-	end
-	custom_textbox_conns = {}
-	custom_textbox_bound = nil
-	if root_gui then pcall(function() root_gui:Destroy() end) root_gui = nil end
-	if topbar_gui then pcall(function() topbar_gui:Destroy() end) topbar_gui = nil end
-	if legacy_gui then pcall(function() legacy_gui:Destroy() end) legacy_gui = nil end
-	bubble_gui = nil
-	ui_ready = false
-end
-
 return {
 	build = build_ui,
-	destroy = destroy_ui,
 	step = step_ui,
 	add_line = add_window_line,
 	clear_lines = clear_window_lines,

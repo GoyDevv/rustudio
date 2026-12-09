@@ -1,6 +1,5 @@
 //! Turns the document into renderable parts and lighting.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Vec3, Vec4};
@@ -62,10 +61,6 @@ pub struct ScenePart {
     /// Children / siblings whose changes alter this part's look (meshes,
     /// decals, clothing).
     pub deps: Vec<Ref>,
-    /// The deps whose CFrame changes this part's drawing (Bones skinning
-    /// it, body parts its fitted garments are skinned to); a move of any
-    /// other dep leaves it alone.
-    pub motion_deps: Vec<Ref>,
     /// A MeshPart with Bones / FaceControls (deps from skin.rs): redone
     /// when the rig changes.
     pub skinned: bool,
@@ -100,6 +95,8 @@ pub struct DecalDesc {
     pub base_surface: bool,
     /// Texture tiling: studs per tile (u, v) and offset studs (u, v).
     pub tiling: Option<[f32; 4]>,
+    /// Draw order on the same face (lower draws first; higher draws on top).
+    pub z_index: i32,
 }
 
 /// A SurfaceAppearance saved with a TexturePack (newer Studio packs its maps
@@ -124,34 +121,18 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     maps.iter().any(Option::is_some).then_some(maps)
 }
 
-fn sa_pack_id(doc: &Document, sa: Ref) -> Option<u64> {
-    if !crate::matpack::enabled() {
-        return None;
-    }
-    let uri = content_string(doc.prop(sa, "TexturePack"))
-        .or_else(|| content_string(doc.prop(sa, "TexturePackContent")))?;
-    rustudio_core::assets::asset_ref(&uri)
-        .filter(|asset| asset.id != 0 && asset.version.is_none())
-        .map(|asset| asset.id)
-}
-
 /// The saved texture-pack asset, when this part has a SurfaceAppearance.
 pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
     if !crate::matpack::enabled() {
         return None;
     }
-    let mut pack = None;
-    for c in doc.dom.get_by_ref(part)?.children() {
-        if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") {
-            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
-                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
-            let p = sa_pack_id(doc, *c);
-            if has_color || p.is_some() {
-                pack = p;
-            }
-        }
-    }
-    pack
+    let sa = doc.dom.get_by_ref(part)?.children().iter().copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
+    let uri = content_string(doc.prop(sa, "TexturePack"))
+        .or_else(|| content_string(doc.prop(sa, "TexturePackContent")))?;
+    rustudio_core::assets::asset_ref(&uri)
+        .filter(|asset| asset.id != 0 && asset.version.is_none())
+        .map(|asset| asset.id)
 }
 
 /// A SurfaceAppearance's emission: EmissiveMaskContent with
@@ -194,28 +175,25 @@ fn surface_tint(doc: &Document, sa: Ref) -> [f32; 3] {
 }
 
 /// The Color of the SurfaceAppearance a part is drawn with (the last one
-/// with a ColorMap or enabled TexturePack, as [`surface_details`] picks it);
-/// None without one.
+/// with a ColorMap, as [`surface_details`] picks it); None without one.
 fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
     let mut tint = None;
     for c in doc.dom.get_by_ref(part)?.children() {
         if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
-            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
-                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
-            let has_pack = sa_pack_id(doc, *c).is_some();
-            tint = (has_color || has_pack).then(|| surface_tint(doc, *c));
+            tint = (content_string(doc.prop(*c, "ColorMap")).is_some()
+                || content_string(doc.prop(*c, "ColorMapContent")).is_some())
+            .then(|| surface_tint(doc, *c));
         }
     }
     tint
 }
 
 /// Decals, Textures and SurfaceAppearance of a part: the SurfaceAppearance's
-/// ColorMap (optional when it only carries a TexturePack), how it covers the
-/// part, its Color, and the decals.
+/// ColorMap (how it covers the part, its Color) and the decals.
 fn surface_details(
     doc: &Document,
     inst: &Instance,
-) -> (Option<(Option<String>, crate::render::TexMode, [f32; 3])>, Vec<DecalDesc>) {
+) -> (Option<(String, crate::render::TexMode, [f32; 3])>, Vec<DecalDesc>) {
     let mut texture = None;
     let mut decals = Vec::new();
     for c in inst.children() {
@@ -232,14 +210,11 @@ fn surface_details(
                     Some(2) => crate::render::TexMode::TintMask,
                     _ => crate::render::TexMode::Over,
                 };
-                // Without a ColorMap or TexturePack the SurfaceAppearance
-                // changes nothing: its Color tints neither TextureID nor the
-                // part (Studio).
-                let color_map = content_string(doc.prop(*c, "ColorMap"))
-                    .or_else(|| content_string(doc.prop(*c, "ColorMapContent")));
-                let has_pack = sa_pack_id(doc, *c).is_some();
-                texture = (color_map.is_some() || has_pack)
-                    .then(|| (color_map, kind, surface_tint(doc, *c)));
+                // Without a ColorMap the SurfaceAppearance changes nothing:
+                // its Color tints neither TextureID nor the part (Studio).
+                texture = content_string(doc.prop(*c, "ColorMap"))
+                    .or_else(|| content_string(doc.prop(*c, "ColorMapContent")))
+                    .map(|t| (t, kind, surface_tint(doc, *c)));
             }
             "Decal" | "Texture" => {
                 let Some(id) = content_string(doc.prop(*c, "Texture"))
@@ -259,6 +234,7 @@ fn surface_details(
                         f32_of(doc.prop(*c, "OffsetStudsV")).unwrap_or(0.0),
                     ]
                 });
+                let z_index = i32_of(doc.prop(*c, "ZIndex")).unwrap_or(1);
                 decals.push(DecalDesc {
                     face: enum_u32(doc.prop(*c, "Face")).unwrap_or(5),
                     id,
@@ -266,12 +242,24 @@ fn surface_details(
                     transparency: f32_of(doc.prop(*c, "Transparency")).unwrap_or(0.0),
                     base_surface: false,
                     tiling,
+                    z_index,
                 });
             }
             _ => {}
         }
     }
+    decals.sort_by_key(|d| (d.face, d.z_index));
     (texture, decals)
+}
+
+fn i32_of(v: Option<Variant>) -> Option<i32> {
+    match v? {
+        Variant::Int32(n) => Some(n),
+        Variant::Int64(n) => i32::try_from(n).ok(),
+        Variant::Float32(f) => Some(f as i32),
+        Variant::Float64(f) => Some(f as i32),
+        _ => None,
+    }
 }
 
 /// Shirt / Pants templates (and the T-shirt graphic) on the part's character model.
@@ -303,7 +291,7 @@ fn character_clothing(
             }
             Some("ShirtGraphic") => {
                 graphic = content_string(doc.prop(*c, "Graphic"))
-                    .or_else(|| content_string(doc.prop(*c, "TextureContent")))
+                    .or_else(|| content_string(doc.prop(*c, "GraphicContent")))
             }
             _ => {}
         }
@@ -327,7 +315,13 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<rustudio_core::assets::R1
             doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
         })
     };
-    let colour = |r: Ref| color_of(doc.prop(r, "Color")).or_else(|| color_of(doc.prop(r, "BrickColor")));
+    let colour = |r: Ref| {
+        doc.dom
+            .get_by_ref(r)
+            .and_then(|i| body_colors_color(doc, i).0)
+            .or_else(|| color_of(doc.prop(r, "Color")))
+            .or_else(|| color_of(doc.prop(r, "BrickColor")))
+    };
     let mut cell_colors = [[0u8; 3]; 5];
     for (k, group) in rustudio_core::assets::R15_CELL_GROUPS.iter().enumerate() {
         let parts: Vec<Ref> = group.iter().filter_map(|n| child(n)).collect();
@@ -421,24 +415,7 @@ pub struct SceneChanges {
     /// Color, Reflectance, CastShadow …): re-read here, and their draws
     /// patched in place by the viewport rather than rebuilt.
     pub restyled: Vec<Ref>,
-    /// Parts whose drawing follows something that moved (the Bones or
-    /// jointed body parts their mesh is skinned to, the body parts their
-    /// fitted garments are skinned to, their FaceControls): only their
-    /// skinned copies are posed again, by the viewport.
-    pub reposed: Vec<Ref>,
     pub removed: Vec<Ref>,
-}
-
-/// A property whose change only moves what is skinned to the instance
-/// (`ScenePart::motion_deps`): a CFrame, a Bone's or Attachment's frame,
-/// or a FaceControls pose.
-fn pose_prop(doc: &Document, r: Ref, name: &str) -> bool {
-    name == "CFrame"
-        || doc.class_any(r).is_some_and(|c| match c.as_str() {
-            "Bone" | "Attachment" => matches!(name, "Transform" | "Position" | "Orientation" | "Axis" | "SecondaryAxis"),
-            "FaceControls" => true,
-            _ => false,
-        })
 }
 
 /// Part properties that only change a part's colour, opacity, reflectance
@@ -447,258 +424,14 @@ fn pose_prop(doc: &Document, r: Ref, name: &str) -> bool {
 fn style_prop(name: &str) -> bool {
     matches!(
         name,
-        "Transparency" | "LocalTransparencyModifier" | "Color" | "Color3uint8" | "BrickColor" | "Reflectance" | "CastShadow"
+        "Transparency"
+            | "LocalTransparencyModifier"
+            | "Color"
+            | "Color3uint8"
+            | "BrickColor"
+            | "Reflectance"
+            | "CastShadow"
     )
-}
-
-/// Properties that never change how a part looks (physics and replication
-/// state the server streams for moving assemblies): a mark of one re-reads
-/// nothing. With many moving characters NetworkIsSleeping, Velocity,
-/// numExpectedDirectChildren and CanCollide marks were ~2% of the parts
-/// re-read per frame (a count of re-read reasons).
-fn inert_prop(name: &str) -> bool {
-    matches!(
-        name,
-        "NetworkIsSleeping"
-            | "Velocity"
-            | "RotVelocity"
-            | "AssemblyLinearVelocity"
-            | "AssemblyAngularVelocity"
-            | "numExpectedDirectChildren"
-            | "CanCollide"
-            | "CanTouch"
-            | "CanQuery"
-            | "Massless"
-            | "CollisionGroup"
-            | "CollisionGroupId"
-    )
-}
-
-/// `Scene::rig_relevant`'s answers within one `apply`: the models holding
-/// a skinned part (worked out on the first joint asked about) and each
-/// model found rigged or not.
-#[derive(Default)]
-struct RiggedModels {
-    skinned: Option<HashSet<Ref>>,
-    verdicts: HashMap<Ref, bool>,
-}
-const BVH_LEAF_MAX: usize = 8;
-const BVH_SAH_BINS: usize = 8;
-
-#[derive(Clone, Copy, Debug)]
-struct BvhNode {
-    min: Vec3,
-    /// Leaf (`count > 0`): start index in `order`;
-    /// internal (`count == 0`): right child index in `nodes` (left child is `node_idx + 1`).
-    first_or_right: u32,
-    max: Vec3,
-    /// Number of part indices in this leaf, or 0 for an internal node.
-    count: u32,
-}
-
-#[derive(Default)]
-struct PartBvhCache {
-    dirty: bool,
-    nodes: Vec<BvhNode>,
-    order: Vec<u32>,
-    part_bounds: Vec<(Vec3, Vec3)>,
-}
-
-fn obb_aabb(xf: &Xform, size: Vec3) -> (Vec3, Vec3) {
-    let h = size.abs() * 0.5;
-    let ext = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
-    (xf.pos - ext, xf.pos + ext)
-}
-
-fn part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
-    let (lo, hi) = obb_aabb(&p.xf, p.size);
-    if p.draw_offset == Vec3::ZERO && p.draw.size == p.size && p.draw_rot == Mat3::IDENTITY {
-        (lo, hi)
-    } else {
-        let (dlo, dhi) = obb_aabb(&p.draw.xf, p.draw.size);
-        (lo.min(dlo), hi.max(dhi))
-    }
-}
-
-#[inline]
-fn aabb_half_area(min: Vec3, max: Vec3) -> f32 {
-    let e = (max - min).max(Vec3::ZERO);
-    e.x * e.y + e.y * e.z + e.z * e.x
-}
-
-#[inline]
-fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
-    let mut tmin = 0.0f32;
-    let mut tmax = max_t;
-    for axis in 0..3 {
-        let inv = inv_dir[axis];
-        if inv.is_finite() {
-            let t0 = (min[axis] - origin[axis]) * inv;
-            let t1 = (max[axis] - origin[axis]) * inv;
-            let near = t0.min(t1);
-            let far = t0.max(t1);
-            tmin = tmin.max(near);
-            tmax = tmax.min(far);
-        } else if origin[axis] < min[axis] || origin[axis] > max[axis] {
-            return None;
-        }
-    }
-    (tmin <= tmax && tmax >= 0.0).then_some(tmin)
-}
-
-impl PartBvhCache {
-    fn rebuild(&mut self, parts: &[ScenePart]) {
-        self.dirty = false;
-        self.nodes.clear();
-        self.order.clear();
-        self.part_bounds.clear();
-        if parts.is_empty() {
-            return;
-        }
-        self.part_bounds.reserve(parts.len());
-        self.order.reserve(parts.len());
-        let pad = Vec3::splat(1e-4);
-        for (i, p) in parts.iter().enumerate() {
-            let (lo, hi) = part_aabb(p);
-            if lo.is_finite() && hi.is_finite() {
-                self.part_bounds.push((lo - pad, hi + pad));
-                self.order.push(i as u32);
-            } else {
-                self.part_bounds.push((Vec3::ZERO, Vec3::ZERO));
-            }
-        }
-        let n = self.order.len();
-        if n == 0 {
-            return;
-        }
-        self.nodes.reserve(n * 2);
-        Self::build_node(&mut self.nodes, &mut self.order, &self.part_bounds, 0, n);
-    }
-
-    fn build_node(
-        nodes: &mut Vec<BvhNode>,
-        order: &mut [u32],
-        part_bounds: &[(Vec3, Vec3)],
-        start: usize,
-        end: usize,
-    ) -> usize {
-        let node_idx = nodes.len();
-        let count = end - start;
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        let mut cmin = Vec3::splat(f32::INFINITY);
-        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
-        for &idx in &order[start..end] {
-            let (lo, hi) = part_bounds[idx as usize];
-            bmin = bmin.min(lo);
-            bmax = bmax.max(hi);
-            let c = (lo + hi) * 0.5;
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
-        }
-        nodes.push(BvhNode {
-            min: bmin,
-            first_or_right: start as u32,
-            max: bmax,
-            count: count as u32,
-        });
-        if count <= BVH_LEAF_MAX {
-            return node_idx;
-        }
-
-        // Binned SAH across all three axes.
-        let mut best_cost = f32::INFINITY;
-        let mut best_axis = None;
-        let mut best_split = 0usize;
-        for axis in 0..3 {
-            let span = cmax[axis] - cmin[axis];
-            if span <= 1e-6 {
-                continue;
-            }
-            let scale = BVH_SAH_BINS as f32 / span;
-            let mut bin_min = [Vec3::splat(f32::INFINITY); BVH_SAH_BINS];
-            let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS];
-            let mut bin_cnt = [0u32; BVH_SAH_BINS];
-            for &idx in &order[start..end] {
-                let (lo, hi) = part_bounds[idx as usize];
-                let c = 0.5 * (lo[axis] + hi[axis]);
-                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
-                bin_min[b] = bin_min[b].min(lo);
-                bin_max[b] = bin_max[b].max(hi);
-                bin_cnt[b] += 1;
-            }
-            let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
-            let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
-            let (mut lmin, mut lmax, mut lsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in 0..BVH_SAH_BINS - 1 {
-                if bin_cnt[i] > 0 {
-                    lmin = lmin.min(bin_min[i]);
-                    lmax = lmax.max(bin_max[i]);
-                    lsum += bin_cnt[i];
-                }
-                left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
-                left_cnt[i] = lsum;
-            }
-            let (mut rmin, mut rmax, mut rsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in (0..BVH_SAH_BINS - 1).rev() {
-                let j = i + 1;
-                if bin_cnt[j] > 0 {
-                    rmin = rmin.min(bin_min[j]);
-                    rmax = rmax.max(bin_max[j]);
-                    rsum += bin_cnt[j];
-                }
-                if left_cnt[i] > 0 && rsum > 0 {
-                    let cost = left_area[i] * left_cnt[i] as f32 + aabb_half_area(rmin, rmax) * rsum as f32;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_axis = Some(axis);
-                        best_split = i + 1;
-                    }
-                }
-            }
-        }
-
-        let mid = if let Some(axis) = best_axis {
-            let span = cmax[axis] - cmin[axis];
-            let scale = BVH_SAH_BINS as f32 / span;
-            let mut i = start;
-            let mut j = end;
-            while i < j {
-                let (lo, hi) = part_bounds[order[i] as usize];
-                let c = 0.5 * (lo[axis] + hi[axis]);
-                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
-                if b < best_split {
-                    i += 1;
-                } else {
-                    j -= 1;
-                    order.swap(i, j);
-                }
-            }
-            if i == start || i == end {
-                let mid = start + count / 2;
-                order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-                    let ca = part_bounds[a as usize].0[axis] + part_bounds[a as usize].1[axis];
-                    let cb = part_bounds[b as usize].0[axis] + part_bounds[b as usize].1[axis];
-                    ca.total_cmp(&cb)
-                });
-                mid
-            } else {
-                i
-            }
-        } else {
-            // All centroids coincide.
-            if count <= 32 {
-                return node_idx;
-            }
-            start + count / 2
-        };
-
-        nodes[node_idx].count = 0;
-        let _left = Self::build_node(nodes, order, part_bounds, start, mid);
-        let right = Self::build_node(nodes, order, part_bounds, mid, end);
-        nodes[node_idx].first_or_right = right as u32;
-        node_idx
-    }
 }
 
 /// The parts to draw, kept up to date from the document's change journal so
@@ -714,16 +447,9 @@ pub struct Scene {
     pub index: rustc_hash::FxHashMap<Ref, usize>,
     /// Bounding sphere per part (centre, radius), parallel to `parts`.
     pub bounds: Vec<Vec4>,
-    /// Lazily built flat AABB BVH over `parts`, invalidated on rebuild /
-    /// insert / remove / transform updates.
-    bvh: RefCell<PartBvhCache>,
-    is_part: rustc_hash::FxHashMap<Ustr, bool>,
+    is_part: HashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
     owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
-    /// Instance → parts whose drawing also follows its CFrame (a subset
-    /// of `owners`, `ScenePart::motion_deps`): only these are re-read when
-    /// it moves.
-    motion_owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     changes: SceneChanges,
     /// The voxel terrain needs re-meshing.
     pub terrain_dirty: bool,
@@ -733,11 +459,11 @@ pub struct Scene {
     /// ViewportFrame's parts only in the frame, wherever it is (a SurfaceGui
     /// on a Workspace part too).
     vf_roots: Option<HashSet<Ref>>,
-    /// Reusable scratch sets for `Scene::apply`.
     scratch_full: rustc_hash::FxHashSet<Ref>,
     scratch_moved: rustc_hash::FxHashSet<Ref>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    scratch_skinned: rustc_hash::FxHashSet<Ref>,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -759,6 +485,60 @@ fn color_of(v: Option<Variant>) -> Option<[u8; 3]> {
         }
         _ => None,
     }
+}
+
+fn body_color_props(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "Head" => Some(("HeadColor3", "HeadColor")),
+        "Torso" | "UpperTorso" | "LowerTorso" => Some(("TorsoColor3", "TorsoColor")),
+        "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => {
+            Some(("LeftArmColor3", "LeftArmColor"))
+        }
+        "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => {
+            Some(("RightArmColor3", "RightArmColor"))
+        }
+        "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => {
+            Some(("LeftLegColor3", "LeftLegColor"))
+        }
+        "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => {
+            Some(("RightLegColor3", "RightLegColor"))
+        }
+        _ => None,
+    }
+}
+
+/// Limb colour from a sibling `BodyColors` under the part's parent `Model` or `Folder`.
+fn body_colors_color(doc: &Document, inst: &Instance) -> (Option<[u8; 3]>, Option<Ref>) {
+    let Some((c3_prop, bc_prop)) = body_color_props(&inst.name) else {
+        return (None, None);
+    };
+    let Some(parent) = doc.dom.get_by_ref(inst.parent()) else {
+        return (None, None);
+    };
+    if !matches!(parent.class.as_str(), "Model" | "Folder") {
+        return (None, None);
+    }
+    let Some(bc_ref) = parent
+        .children()
+        .iter()
+        .copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "BodyColors"))
+    else {
+        return (None, None);
+    };
+    let rgb = color_of(doc.prop(bc_ref, c3_prop))
+        .or_else(|| color_of(doc.prop(bc_ref, bc_prop)))
+        .or_else(|| match doc.prop(bc_ref, bc_prop) {
+            Some(Variant::Int32(n)) => u16::try_from(n)
+                .ok()
+                .and_then(BrickColor::from_number)
+                .map(|b| {
+                    let c = b.to_color3uint8();
+                    [c.r, c.g, c.b]
+                }),
+            _ => None,
+        });
+    (rgb, Some(bc_ref))
 }
 
 // The property readers are core's (`doc`): physics reads them too.
@@ -889,113 +669,6 @@ impl Scene {
         std::mem::take(&mut self.changes)
     }
 
-    fn invalidate_bvh(&mut self) {
-        self.bvh.get_mut().dirty = true;
-    }
-
-    fn ensure_bvh(&self) {
-        let needs_rebuild = {
-            let bvh = self.bvh.borrow();
-            bvh.dirty
-                || bvh.part_bounds.len() != self.parts.len()
-                || (bvh.nodes.is_empty() && !self.parts.is_empty())
-        };
-        if needs_rebuild {
-            self.bvh.borrow_mut().rebuild(&self.parts);
-        }
-    }
-
-    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
-    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
-    /// nodes beyond the tightest `max_t` returned by `visit`.
-    pub fn raycast_candidates(
-        &self,
-        origin: Vec3,
-        dir: Vec3,
-        max_t: f32,
-        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
-    ) {
-        if self.parts.is_empty()
-            || !origin.is_finite()
-            || !dir.is_finite()
-            || dir == Vec3::ZERO
-            || !(max_t >= 0.0)
-        {
-            return;
-        }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
-        if bvh.nodes.is_empty() {
-            return;
-        }
-        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut cur_max_t = max_t;
-        let Some(root_t) = ray_aabb_t(origin, inv_dir, bvh.nodes[0].min, bvh.nodes[0].max, cur_max_t) else {
-            return;
-        };
-        let mut stack = [(0u32, 0.0f32); 128];
-        let mut sp = 0usize;
-        let mut overflow: Vec<(u32, f32)> = Vec::new();
-        stack[sp] = (0, root_t);
-        sp += 1;
-
-        while sp > 0 || !overflow.is_empty() {
-            let (node_idx, node_t) = if let Some(item) = overflow.pop() {
-                item
-            } else {
-                sp -= 1;
-                stack[sp]
-            };
-            if node_t > cur_max_t {
-                continue;
-            }
-            let node = bvh.nodes[node_idx as usize];
-            if node.count > 0 {
-                let start = node.first_or_right as usize;
-                let end = start + node.count as usize;
-                for &part_idx in &bvh.order[start..end] {
-                    let i = part_idx as usize;
-                    let (lo, hi) = bvh.part_bounds[i];
-                    if ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
-                        let next = visit(i, &self.parts[i], cur_max_t);
-                        if next < cur_max_t {
-                            cur_max_t = next;
-                        }
-                    }
-                }
-            } else {
-                let left_idx = node_idx + 1;
-                let right_idx = node.first_or_right;
-                let left = bvh.nodes[left_idx as usize];
-                let right = bvh.nodes[right_idx as usize];
-                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, cur_max_t);
-                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, cur_max_t);
-                let mut push = |item: (u32, f32)| {
-                    if sp < stack.len() {
-                        stack[sp] = item;
-                        sp += 1;
-                    } else {
-                        overflow.push(item);
-                    }
-                };
-                match (lt, rt) {
-                    (Some(lt), Some(rt)) => {
-                        if lt <= rt {
-                            push((right_idx, rt));
-                            push((left_idx, lt));
-                        } else {
-                            push((left_idx, lt));
-                            push((right_idx, rt));
-                        }
-                    }
-                    (Some(lt), None) => push((left_idx, lt)),
-                    (None, Some(rt)) => push((right_idx, rt)),
-                    (None, None) => {}
-                }
-            }
-        }
-    }
-
     fn rebuild(&mut self, doc: &Document) {
         crate::skin::rig_changed();
         self.doc_id = doc.id;
@@ -1003,9 +676,7 @@ impl Scene {
         self.parts.clear();
         self.index.clear();
         self.bounds.clear();
-        self.invalidate_bvh();
         self.owners.clear();
-        self.motion_owners.clear();
         self.changes = SceneChanges {
             full: true,
             ..Default::default()
@@ -1025,13 +696,26 @@ impl Scene {
         self.changes.changed.clear();
     }
 
-    fn insert(&mut self, p: ScenePart) {
-        for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
-            for d in deps {
-                let o = owners.entry(*d).or_default();
-                if !o.contains(&p.r) {
-                    o.push(p.r);
+    fn remove_owners(&mut self, r: Ref, deps: &[Ref]) {
+        for d in deps {
+            if let Some(o) = self.owners.get_mut(d) {
+                o.retain(|&owner| owner != r);
+                if o.is_empty() {
+                    self.owners.remove(d);
                 }
+            }
+        }
+    }
+
+    fn insert(&mut self, p: ScenePart) {
+        if let Some(&i) = self.index.get(&p.r) {
+            let old_deps = std::mem::take(&mut self.parts[i].deps);
+            self.remove_owners(p.r, &old_deps);
+        }
+        for d in &p.deps {
+            let o = self.owners.entry(*d).or_default();
+            if !o.contains(&p.r) {
+                o.push(p.r);
             }
         }
         let b = bound_of(&p);
@@ -1049,7 +733,6 @@ impl Scene {
                 self.bounds.push(b);
             }
         }
-        self.invalidate_bvh();
     }
 
     fn remove(&mut self, r: Ref) -> bool {
@@ -1058,105 +741,36 @@ impl Scene {
         };
         // A swap changes the indices held by the effects glass list.
         self.glass_generation = self.glass_generation.wrapping_add(1);
-        self.parts.swap_remove(i);
+        let removed = self.parts.swap_remove(i);
+        self.remove_owners(r, &removed.deps);
         self.bounds.swap_remove(i);
         if let Some(moved) = self.parts.get(i) {
             self.index.insert(moved.r, i);
         }
-        self.invalidate_bvh();
         true
     }
 
-/// BasePart properties that never affect rendering (`part_draw` does not read
-/// them): skipping them avoids rebuilding draws on physics velocity/seat writes.
-fn non_visual_part_prop(name: &str) -> bool {
-    matches!(
-        name,
-        "AssemblyLinearVelocity"
-            | "AssemblyAngularVelocity"
-            | "Velocity"
-            | "RotVelocity"
-            | "Anchored"
-            | "CanCollide"
-            | "CanTouch"
-            | "CanQuery"
-            | "CollisionGroup"
-            | "CollisionGroupId"
-            | "Massless"
-            | "CustomPhysicalProperties"
-            | "RootPriority"
-            | "AudioCanCollide"
-            | "EnableFluidForces"
-            | "Locked"
-            | "Archivable"
-            | "Tags"
-            | "Attributes"
-            | "AttributesSerialize"
-            | "Throttle"
-            | "Steer"
-            | "ThrottleFloat"
-            | "SteerFloat"
-            | "MaxSpeed"
-            | "Torque"
-            | "TurnSpeed"
-            | "Disabled"
-            | "Occupant"
-            | "HeadsUpDisplay"
-            | "NetworkOwner"
-            | "Transform"
-            | "Text"
-            | "Value"
-            | "Health"
-            | "MaxHealth"
-            | "WalkSpeed"
-            | "JumpPower"
-            | "MoveDirection"
-            | "TimePosition"
-    )
-}
-
-/// Child classes whose addition/reparenting can change how their parent BasePart
-/// is drawn (`part_draw`).
-fn affects_parent_draw(class: &str) -> bool {
-    matches!(
-        class,
-        "Decal"
-            | "Texture"
-            | "SurfaceAppearance"
-            | "SpecialMesh"
-            | "BlockMesh"
-            | "CylinderMesh"
-            | "FileMesh"
-            | "DataModelMesh"
-            | "CharacterMesh"
-            | "WrapLayer"
-            | "WrapTarget"
-            | "Shirt"
-            | "Pants"
-            | "ShirtGraphic"
-            | "BodyColors"
-            | "Bone"
-            | "FaceControls"
-            | "Humanoid"
-            | "Highlight"
-    )
-}
-
-/// Applies journal marks: re-reads only the parts they touch.
+    /// Applies journal marks: re-reads only the parts they touch.
     fn apply(&mut self, doc: &Document, marks: &[doc::Mark]) {
         let root = Self::root(doc);
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
-        // Toggling MaterialService.Use2022Materials (or editing Material Overrides
-        // / MaterialVariant children) changes resolved part material packs and the
-        // terrain material palette globally, so trigger a full scene + terrain sync.
-        if marks.iter().any(|m| {
-            let r = match *m {
-                doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
-            };
-            doc.class_of(r).is_some_and(|c| c == "MaterialService" || c == "MaterialVariant")
-        }) {
+        let material_service_changed = marks.iter().any(|m| match *m {
+            doc::Mark::Prop(r, _) => doc
+                .class_any(r)
+                .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant")),
+            doc::Mark::Tree(r) => {
+                doc.class_any(r)
+                    .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant"))
+                    || doc.subtree(r).into_iter().any(|d| {
+                        doc.class_any(d).is_some_and(|c| {
+                            matches!(c.as_str(), "MaterialService" | "MaterialVariant")
+                        })
+                    })
+            }
+        });
+        if material_service_changed {
             self.rebuild(doc);
             self.terrain_dirty = true;
             return;
@@ -1166,27 +780,18 @@ fn affects_parent_draw(class: &str) -> bool {
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
+        // Skinned MeshParts whose Bone/FaceControls pose changed: ScenePart
+        // metadata and owner deps are unchanged, only skinning needs to run.
+        let mut skinned = std::mem::take(&mut self.scratch_skinned);
         full.clear();
         moved.clear();
         restyled.clear();
         retinted.clear();
-        // Parts skinned to (or wearing garments fitted over) something that
-        // moved: only their skinned copies are posed again (`reposed`).
-        let mut reposed: std::collections::HashSet<Ref> = Default::default();
-        static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
-        let cframe = *CFRAME_KEY.get_or_init(|| rbx_dom_weak::ustr("CFrame"));
-        // A Bone / joint / FaceControls added, removed, renamed or re-pointed
-        // in a rigged model: skinned parts look their Bones up again and are
-        // redrawn (`rigged`: models found rigged or not, this call).
+        skinned.clear();
+        let cframe = rbx_dom_weak::ustr("CFrame");
+        // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
+        // skinned parts look their Bones up again and are redrawn.
         let mut rig = false;
-        // Models whose joints' C0 / C1 changed: their skinned parts' rest
-        // poses (skin.rs `assembly_rest_poses`) are worked out again and
-        // they are posed again, not re-read.
-        let mut rig_posed: std::collections::HashSet<Ref> = Default::default();
-        // Re-reads by cause (bench): the part's own property, an instance
-        // it depends on, an added / removed subtree, a new rig.
-        let mut why = [0u64; 4];
-        let mut rigged = RiggedModels::default();
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
             match *m {
@@ -1204,101 +809,66 @@ fn affects_parent_draw(class: &str) -> bool {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    let ns = name.as_str();
-                    if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
+                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
-                        if matches!(ns, "C0" | "C1") {
-                            if let Some(model) = doc.dom.get_by_ref(r).and_then(|j| doc.dom.get_by_ref(j.parent())).map(|p| p.parent()) {
-                                rig_posed.insert(model);
-                            }
-                        } else if !rig {
-                            rig = self.rig_relevant(doc, r, &mut rigged);
-                        }
+                        rig = true;
                     }
-                    // A rigid joint's Transform (the Animator's pose, every
-                    // frame of an animated character) moves only the parts it
-                    // joins, and their CFrame marks move and re-pose what
-                    // follows them; the skinned body parts that list the joint
-                    // (skin.rs `lookup`) need it for its C0 / C1 alone. Read as a
-                    // dependency's change, each animated skinned R15 character
-                    // re-read all of its body parts every frame, and those the
-                    // draw budget left for later were drawn where they were
-                    // [measured: a walking R15 avatar, 15 joints re-reading its
-                    // 14 skinned body parts each frame; with a streamed region
-                    // arriving its limbs were drawn up to 1.25 studs off their
-                    // CFrames, none after].
-                    if inert_prop(ns) || (ns == "Transform" && doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c))) {
-                        continue;
-                    }
-                    if let Some(&idx) = self.index.get(&r) {
+                    if self.index.contains_key(&r) {
                         if name == cframe {
                             moved.insert(r);
-                        } else if ns == "Locked" {
-                            self.parts[idx].locked = matches!(doc.prop(r, "Locked"), Some(Variant::Bool(true)));
-                        } else if style_prop(ns) {
+                        } else if style_prop(name.as_str()) {
                             restyled.insert(r);
-                        } else if !Self::non_visual_part_prop(ns) {
-                            why[0] += 1;
+                        } else {
                             full.insert(r);
                         }
-                    } else if name != cframe
-                        && !Self::non_visual_part_prop(ns)
-                        && doc.class_of(r).is_some_and(|c| self.is_part_class(c))
-                    {
-                        why[0] += 1;
+                    } else if doc.class_of(r).is_some_and(|c| self.is_part_class(c)) {
                         full.insert(r);
                     }
-                    // A move redraws only the parts that follow it (skinned
-                    // to its Bones, garments fitted over it): an R15 body
-                    // part's atlas colours come from its siblings, but not
-                    // their CFrames (every clothed R15 body part was
-                    // re-read whenever a sibling moved). And those that
-                    // follow it are posed again rather than re-read: their
-                    // skinned copies are all a move changes (every skinned
-                    // R15 body part was re-read, textures, clothing and
-                    // garments, each time a sibling moved).
-                    let posed = pose_prop(doc, r, name.as_str());
-                    let motion = posed.then(|| self.motion_owners.get(&r)).flatten();
-                    if let Some(o) = motion {
-                        reposed.extend(o.iter().copied());
-                    }
-                    if let Some(o) = self.owners.get(&r).filter(|_| name != cframe) {
+                    if let Some(o) = self.owners.get(&r) {
                         // A SurfaceAppearance's Color is instance data in Studio
                         // (a per-frame tint re-reads no textures or meshes).
-                        if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                        let class = doc.class_of(r);
+                        if name.as_str() == "Color" && class.is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
+                        } else if (matches!(name.as_str(), "Transform" | "CFrame")
+                            && class.is_some_and(|c| c == "Bone"))
+                            || (name.as_str() == "Transform"
+                                && class.is_some_and(|c| c == "Motor6D"))
+                            || (name.as_str() == "CFrame"
+                                && class.is_some_and(|c| doc::is_a(&c, "Attachment")))
+                            || (name.as_str() != "Name"
+                                && class.is_some_and(|c| c == "FaceControls"))
+                        {
+                            skinned.extend(o.iter().copied());
                         } else {
-                            why[1] += o.len() as u64;
-                            full.extend(o.iter().copied().filter(|p| !motion.is_some_and(|m| m.contains(p))));
+                            full.extend(o.iter().copied());
                         }
                     }
                 }
                 doc::Mark::Tree(r) => {
                     for d in doc.subtree(r) {
                         if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
-                            rig = self.rig_relevant(doc, d, &mut rigged);
+                            rig = true;
                         }
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
                         {
-                            why[2] += 1;
                             full.insert(d);
                         }
                         if let Some(o) = self.owners.get(&d) {
-                            why[2] += o.len() as u64;
                             full.extend(o.iter().copied());
                         }
                     }
                     // A new decal / mesh / clothing item changes its parent part
                     // or the body parts beside it.
-                    if let Some(inst) = doc.dom.get_by_ref(r) {
-                        let parent = inst.parent();
-                        let cls = inst.class.as_str();
-                        if self.index.contains_key(&parent) && Self::affects_parent_draw(cls) {
+                    if let Some(parent) = doc.dom.get_by_ref(r).map(|i| i.parent()) {
+                        if self.index.contains_key(&parent) {
                             full.insert(parent);
                         }
-                        let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic");
+                        let clothing = doc.class_of(r).is_some_and(|c| {
+                            matches!(c.as_str(), "Shirt" | "Pants" | "ShirtGraphic" | "BodyColors")
+                        });
                         if clothing {
                             for c in doc
                                 .dom
@@ -1316,27 +886,16 @@ fn affects_parent_draw(class: &str) -> bool {
             }
         }
         drop(marks_scope);
-        if rig || !rig_posed.is_empty() {
+        if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
-                if !p.skinned {
-                    continue;
-                }
-                if rig {
-                    why[3] += 1;
+                if p.skinned || crate::skin::has_bones(doc, p.r) {
                     full.insert(p.r);
-                } else if doc.dom.get_by_ref(p.r).is_some_and(|i| rig_posed.contains(&i.parent())) {
-                    reposed.insert(p.r);
                 }
             }
         }
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
-        for (name, n) in ["count: ss_reread_own", "count: ss_reread_dep", "count: ss_reread_tree", "count: ss_reread_rig"].into_iter().zip(why) {
-            if n > 0 {
-                rustudio_core::bench::add(name, n as f64, 1);
-            }
-        }
         for r in full.iter().copied() {
             let layer = doc
                 .dom
@@ -1359,11 +918,109 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
+        for r in skinned.iter().copied() {
+            if !full.contains(&r) && self.index.contains_key(&r) {
+                self.changes.changed.push(r);
+            }
+        }
         for r in restyled.iter().copied() {
             if full.contains(&r) {
                 continue;
             }
-            // (still a part under the root: a removal comes as a Tree mark)
+            // Fast path: patch style fields in place when geometry, deps, clothing,
+            // MaterialVariant decals, and light-grid primitive kind cannot change.
+            let mut patched = false;
+            if let (Some(&i), Some(inst)) = (self.index.get(&r), doc.dom.get_by_ref(r)) {
+                let p = &mut self.parts[i];
+                let class = inst.class.as_str();
+                let material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+                let mat_changed = material_id != p.draw.material_id;
+                let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
+                let cast_shadow = !matches!(doc.prop(r, "CastShadow"), Some(Variant::Bool(false)));
+                let wants_light = cast_shadow && light_transparency < 1.0 && class != "NegateOperation";
+                let can_patch_light = !wants_light || p.light.is_some();
+                let can_patch_mat = !mat_changed
+                    || (material_id != 256
+                        && p.draw.material_id != 256
+                        && material_variant(doc, r, material_id).is_none());
+                if !p.variant
+                    && p.clothing.is_none()
+                    && p.r15_look.is_none()
+                    && p.tex_kind != crate::render::TexMode::OpaqueTinted
+                    && can_patch_light
+                    && can_patch_mat
+                {
+                    let (body_rgb, _) = body_colors_color(doc, inst);
+                    let rgb = body_rgb
+                        .or_else(|| color_of(doc.prop(r, "Color")))
+                        .or_else(|| color_of(doc.prop(r, "BrickColor")))
+                        .unwrap_or(mech::NEW_PART_COLOR);
+                    let modifier = f32_of(doc.prop(r, "LocalTransparencyModifier"))
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let transparency = 1.0
+                        - (1.0 - light_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
+                    let mut alpha = 1.0 - transparency;
+                    let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
+                    let has_active_sa = p.draw.surface_tint.is_some()
+                        || p.emissive.is_some()
+                        || surface_maps(doc, r).is_some();
+                    let albedo = if has_active_sa {
+                        [1.0; 3]
+                    } else {
+                        crate::matpack::fallback_albedo(material_id, use_2022_materials(doc))
+                    };
+                    let material = if has_active_sa {
+                        0.0
+                    } else {
+                        match material_id {
+                            288 => 1.0,
+                            272 => 2.0,
+                            1568 => 3.0,
+                            1584 => {
+                                alpha *= 0.5;
+                                3.0
+                            }
+                            _ => 0.0,
+                        }
+                    };
+                    if class == "NegateOperation" {
+                        alpha = alpha.min(0.5);
+                    }
+                    let old_alpha = p.draw.alpha;
+                    p.draw.color = [
+                        srgb_to_linear(rgb[0]) * albedo[0],
+                        srgb_to_linear(rgb[1]) * albedo[1],
+                        srgb_to_linear(rgb[2]) * albedo[2],
+                    ];
+                    p.draw.alpha = alpha;
+                    p.draw.reflectance = reflectance;
+                    p.draw.cast_shadow = cast_shadow;
+                    p.draw.material = material;
+                    p.draw.material_id = material_id;
+                    if wants_light {
+                        if let Some(lp) = p.light.as_mut() {
+                            let t = if class == "TrussPart" {
+                                light_transparency * 0.25 + 0.75
+                            } else {
+                                light_transparency
+                            };
+                            *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &p.xf, t);
+                        }
+                    } else {
+                        p.light = None;
+                    }
+                    if glass_alpha(old_alpha) != glass_alpha(alpha) {
+                        self.glass_generation = self.glass_generation.wrapping_add(1);
+                    }
+                    self.changes.restyled.push(r);
+                    patched = true;
+                }
+            }
+            if patched {
+                continue;
+            }
+            // Fallback: full rebuild when variant, clothing, MaterialVariant, or light-prim kind changes.
             let layer = self.get(r).and_then(|p| p.layer);
             let p = doc.dom.get_by_ref(r).and_then(|inst| part_draw(doc, inst)).map(|mut p| {
                 p.layer = layer;
@@ -1381,7 +1038,7 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
-        for r in retinted.drain() {
+        for r in retinted.iter().copied() {
             if full.contains(&r) || restyled.contains(&r) {
                 continue;
             }
@@ -1393,8 +1050,7 @@ fn affects_parent_draw(class: &str) -> bool {
                 self.changes.restyled.push(r);
             }
         }
-        let mut moved_any = false;
-        for r in moved.drain() {
+        for r in moved.iter().copied() {
             if full.contains(&r) {
                 continue;
             }
@@ -1403,92 +1059,26 @@ fn affects_parent_draw(class: &str) -> bool {
             };
             let p = &mut self.parts[i];
             p.xf = xf;
+            if let Some(lp) = p.light.as_mut() {
+                *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
+            }
             p.draw.xf = Xform {
                 pos: xf.pos + xf.rot * p.draw_offset,
                 rot: xf.rot * p.draw_rot,
             };
-            if let Some(lp) = &mut p.light {
-                *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
-            }
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
-            moved_any = true;
-        }
-        if moved_any {
-            self.invalidate_bvh();
-        }
-        for r in reposed {
-            if !full.contains(&r) && self.index.contains_key(&r) {
-                self.changes.reposed.push(r);
-            }
         }
         full.clear();
+        moved.clear();
         restyled.clear();
+        retinted.clear();
+        skinned.clear();
         self.scratch_full = full;
         self.scratch_moved = moved;
         self.scratch_restyled = restyled;
         self.scratch_retinted = retinted;
-    }
-
-    /// Whether a change to rig-class instance `x` can change any skinned
-    /// part's bone lookup: a Bone or FaceControls always; a rigid joint only
-    /// in or joining a rigged model (one holding a skinned part, or a
-    /// Humanoid / AnimationController's model, whose parts may not be
-    /// skinned yet). A map's welds breaking every frame redrew every
-    /// skinned body part around (measured: ~130 bone lookups a second,
-    /// 0.5 s of skin_lookup in 240 s's slowest frames, with a few dozen
-    /// avatars about).
-    fn rig_relevant(&self, doc: &Document, x: Ref, rigged: &mut RiggedModels) -> bool {
-        let Some(inst) = doc.instance_any(x) else { return false };
-        if !rustudio_core::body::is_rigid_joint(inst.class.as_str()) {
-            return true;
-        }
-        let skinned = rigged.skinned.get_or_insert_with(|| {
-            self.parts.iter().filter(|p| p.skinned).filter_map(|p| doc.dom.get_by_ref(p.r).map(|i| i.parent())).collect()
-        });
-        let verdicts = &mut rigged.verdicts;
-        let mut is_rigged = |m: Ref| -> bool {
-            if m.is_none() {
-                return false;
-            }
-            *verdicts.entry(m).or_insert_with(|| {
-                skinned.contains(&m)
-                    || doc.dom.get_by_ref(m).is_some_and(|i| {
-                        doc::is_a(&i.class, "Model")
-                            && i.children().iter().any(|c| {
-                                doc.class_of(*c).is_some_and(|c| c == "Humanoid" || c == "AnimationController")
-                            })
-                    })
-            })
-        };
-        let parent = |r: Ref| doc.instance_any(r).map_or(Ref::none(), |i| i.parent());
-        let joined = |key: &str| match inst.properties.get(&rbx_dom_weak::ustr(key)) {
-            Some(Variant::Ref(r)) => *r,
-            _ => Ref::none(),
-        };
-        let joined2 = |a: &str, b: &str| {
-            let r = joined(a);
-            if r.is_some() { r } else { joined(b) }
-        };
-        for p in [
-            joined2("Part0", "Part0Internal"),
-            joined2("Part1", "Part1Internal"),
-            parent(joined("Attachment0")),
-            parent(joined("Attachment1")),
-        ] {
-            if p.is_some() && is_rigged(parent(p)) {
-                return true;
-            }
-        }
-        // (a Motor6D under a body part: the character above it)
-        let mut cur = inst.parent();
-        while let Some(i) = doc.dom.get_by_ref(cur) {
-            if is_rigged(cur) {
-                return true;
-            }
-            cur = i.parent();
-        }
-        false
+        self.scratch_skinned = skinned;
     }
 
     pub fn get(&self, r: Ref) -> Option<&ScenePart> {
@@ -1496,9 +1086,7 @@ fn affects_parent_draw(class: &str) -> bool {
     }
 
     /// Recomputes a MeshPart's skinning dependencies after its skinned mesh
-    /// base has been parsed (so BasePart / Bone deps are registered in
-    /// `owners`, and in `motion_owners`: they move its drawing, as
-    /// `motion_deps` built with the part).
+    /// base has been parsed (so BasePart / Bone deps are registered in `owners`).
     pub fn refresh_skin_deps(&mut self, doc: &Document, r: Ref) {
         let Some(&i) = self.index.get(&r) else { return };
         let mesh_id = self.parts[i].mesh_asset.as_ref().map(|a| a.id.as_str());
@@ -1509,14 +1097,12 @@ fn affects_parent_draw(class: &str) -> bool {
         let p = &mut self.parts[i];
         p.skinned = true;
         for d in skin_deps {
-            for (deps, owners) in [(&mut p.deps, &mut self.owners), (&mut p.motion_deps, &mut self.motion_owners)] {
-                if !deps.contains(&d) {
-                    deps.push(d);
-                }
-                let o = owners.entry(d).or_default();
-                if !o.contains(&r) {
-                    o.push(r);
-                }
+            if !p.deps.contains(&d) {
+                p.deps.push(d);
+            }
+            let o = self.owners.entry(d).or_default();
+            if !o.contains(&r) {
+                o.push(r);
             }
         }
     }
@@ -1559,7 +1145,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
     let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-    let mut rgb = color_of(doc.prop(r, "Color"))
+    let (body_rgb, body_colors_ref) = body_colors_color(doc, inst);
+    let rgb = body_rgb
+        .or_else(|| color_of(doc.prop(r, "Color")))
         .or_else(|| color_of(doc.prop(r, "BrickColor")))
         .unwrap_or(mech::NEW_PART_COLOR);
     // LocalTransparencyModifier (client-side) fades the part further:
@@ -1578,56 +1166,8 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
     // Reflectance mixes in the sky's reflection (fs_part, round 26).
     let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let raw_material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+    let material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
     let class = inst.class.as_str();
-    // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
-    // TextureId, or MeshType == Head (0), force SmoothPlastic (272) and skip
-    // MaterialVariant and textured material packs (Grass, Wood, etc.), while
-    // keeping Neon/Glass/ForceField intact.
-    let special_mesh_smooth_plastic = class != "MeshPart"
-        && inst.children().iter().any(|c| {
-            let Some(ch) = doc.dom.get_by_ref(*c) else {
-                return false;
-            };
-            if ch.class != "SpecialMesh" {
-                return false;
-            }
-            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
-            if mesh_type == 0 {
-                return true;
-            }
-            if mesh_type == 5 {
-                let has_tex = content_string(doc.prop(*c, "TextureId"))
-                    .or_else(|| content_string(doc.prop(*c, "TextureContent")))
-                    .is_some();
-                return !has_tex;
-            }
-            false
-        });
-    // Mesh textures cover the part outright, except on characters, where
-    // transparent texels show the body Color (skin). Humanoid character body
-    // parts with default Plastic (256) also render smooth (SmoothPlastic 272)
-    // in Roblox rather than showing the 2022 Plastic stipple normal map.
-    let in_humanoid = doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-        m.children()
-            .iter()
-            .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-    });
-    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
-        || (inst.name == "Head" && in_humanoid)
-        || (class == "MeshPart"
-            && inst
-                .children()
-                .iter()
-                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
-    let material_id =
-        if (special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584))
-            || (character_part && in_humanoid && raw_material_id == 256)
-        {
-            272
-        } else {
-            raw_material_id
-        };
     let mut mesh = match class {
         "WedgePart" => MeshKind::Wedge,
         "CornerWedgePart" => MeshKind::CornerWedge,
@@ -1657,6 +1197,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // Island's rear sail is a 0.47-stud part whose Brick mesh is scaled to 37 studs.
     let mut legacy_shape = false;
     let mut deps = Vec::new();
+    if let Some(bc) = body_colors_ref {
+        deps.push(bc);
+    }
 
     // A SpecialMesh child changes the drawn shape; file meshes become placeholders.
     let (sa_texture, mut decals) = surface_details(doc, inst);
@@ -1685,24 +1228,32 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             _ => 0.0,
         }
     };
+    // Mesh textures cover the part outright, except on characters, where
+    // transparent texels show the body Color (skin).
+    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
+        || (inst.name == "Head"
+            && doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
+                m.children()
+                    .iter()
+                    .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+            }));
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
     } else {
         crate::render::TexMode::Opaque
     };
-    let has_sa_texture = sa_texture.is_some();
     let mut tex_kind = sa_texture.as_ref().map(|t| t.1).unwrap_or(mesh_kind);
     let surface_tint = sa_texture.as_ref().map(|t| t.2);
-    let mut texture_id = sa_texture.and_then(|t| t.0);
+    let mut texture_id = sa_texture.map(|t| t.0);
     let mut texture_tint = None;
-    if class == "MeshPart" && !has_sa_texture {
+    if class == "MeshPart" && texture_id.is_none() {
         texture_id = content_string(doc.prop(r, "TextureID"))
             .or_else(|| content_string(doc.prop(r, "TextureContent")));
         tex_kind = mesh_kind;
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
-    let variant = if has_active_sa || texture_id.is_some() || special_mesh_smooth_plastic {
+    let variant = if has_active_sa || texture_id.is_some() {
         None
     } else {
         material_variant(doc, r, material_id)
@@ -1724,6 +1275,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                 transparency: 0.0,
                 base_surface: true,
                 tiling: Some([studs, studs, 0.0, 0.0]),
+                z_index: i32::MIN,
             });
         }
     }
@@ -1737,7 +1289,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             transparency: 0.0,
             base_surface: false,
             tiling: None,
+            z_index: 1,
         });
+        decals.sort_by_key(|d| (!d.base_surface, d.face, d.z_index));
     }
     let mut mesh_asset = if class == "MeshPart" {
         content_string(doc.prop(r, "MeshId"))
@@ -1759,13 +1313,13 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         // GeometryService unions keep the main part's CFrame: their geometry
         // sits off-centre in the Size box (mesh_bvh::union_offset).
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
         }
     }
     // GeometryService's MeshParts (fragments) are off-centre the same way.
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), false) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
         }
     }
     // CharacterMesh (R6 package bodies): the model's CharacterMesh for this
@@ -1861,7 +1415,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         };
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
-                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
+                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0)),
                 "BlockMesh" => light_legacy = Some(false),
                 "CylinderMesh" => light_legacy = Some(true),
                 _ => {}
@@ -1899,7 +1453,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             }
         } else if child.class == "SpecialMesh" {
             let scale = vec3_of(doc.prop(*c, "Scale")).unwrap_or(Vec3::ONE);
-            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
+            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0);
             if mesh_type != 5 {
                 draw_offset = vec3_of(doc.prop(*c, "Offset")).unwrap_or(Vec3::ZERO);
                 draw_size = size * scale;
@@ -1965,16 +1519,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                             // MeshId at all (OBJ) keeps them, for a port that uses
                             // local OBJ scenery with light baked into the colours;
                             // remove it once that port has moved to MeshParts.
-                            vertex_colors: false,
-                            // Placed by the mesh file's own origin, not its
-                            // bounds' centre: Studio converting hair 16627529
-                            // to an R15 MeshPart moves its HairAttachment by
-                            // exactly the mesh's bounds centre × Scale 1.05 ×
-                            // HeadScale 0.95, (-0.157, -0.018, 0.021), so the
-                            // SpecialMesh drew it off-centre; centred, the
-                            // "Black and Red" hair 13070796 (bounds centre
-                            // (0, 0.173, 0.149)) sat low and forward.
-                            origin: true,
+                            vertex_colors: false, origin: false,
                         });
                 }
                 // Prism, Pyramid, ramps: no shape of their own yet.
@@ -1997,13 +1542,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         }
     }
     if class == "NegateOperation" {
-        // Studio draws NegateOperations as translucent pinkish-red cutters
-        // regardless of the source part's own Color / vertex colors.
-        rgb = [242, 64, 64];
         alpha = alpha.min(0.5);
-        if let Some(a) = &mut mesh_asset {
-            a.vertex_colors = false;
-        }
     }
     // Part balls and cylinders keep round ends (the shortest side wins);
     // mesh ellipsoids stretch to the size.
@@ -2064,25 +1603,8 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     } else {
         0
     };
-    // Instances whose CFrame moves this part's drawing: the Bones skinning
-    // it (skin.rs) and, for the body part that draws a fitted garment, the
-    // other body parts (the garment is skinned to them, wrap.rs).
-    let mut motion_deps = if class == "MeshPart" {
-        crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str()))
-    } else {
-        Vec::new()
-    };
-    let skinned = !motion_deps.is_empty();
-    if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
-        if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
-            for c in m.children() {
-                if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
-                    motion_deps.push(*c);
-                }
-            }
-        }
-    }
-    deps.extend(motion_deps.iter().copied());
+    let skin_deps = (class == "MeshPart" || mesh_asset.is_some() || crate::skin::has_bones(doc, r))
+        .then(|| crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str())));
     Some(ScenePart {
         layer: None,
         r,
@@ -2101,9 +1623,23 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         decal_size: if head_mesh || legacy_shape { draw_size } else { size },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
-        skinned,
-        deps,
-        motion_deps,
+        skinned: skin_deps.as_ref().is_some_and(|d| !d.is_empty()),
+        deps: {
+            let mut deps = deps;
+            if let Some(sd) = skin_deps {
+                deps.extend(sd);
+            }
+            if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
+                if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+                    for c in m.children() {
+                        if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
+                            deps.push(*c);
+                        }
+                    }
+                }
+            }
+            deps
+        },
         draw_offset,
         draw_rot,
         light,
@@ -2126,6 +1662,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             mesh,
             material,
             placeholder,
+            hover: false,
             reflectance,
             custom_mesh: None,
             texture: None,
@@ -2234,37 +1771,6 @@ mod tint_tests {
     }
 
     #[test]
-    fn toggling_material_service_use2022_triggers_full_and_terrain_sync() {
-        let ms = InstanceBuilder::new("MaterialService").with_property("Use2022MaterialsXml", false);
-        let ms_ref = ms.referent();
-        let part = InstanceBuilder::new("Part")
-            .with_property("Material", rbx_dom_weak::types::Enum::from_u32(1280)); // Grass
-        let ws = InstanceBuilder::new("Workspace").with_child(part);
-        let mut doc = Document::from_play_dom(
-            WeakDom::new(InstanceBuilder::new("DataModel").with_child(ws).with_child(ms)),
-            "materials".into(),
-        );
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        scene.terrain_dirty = false;
-
-        doc.set_props(
-            "Toggle 2022 Materials",
-            vec![
-                (ms_ref, rbx_dom_weak::ustr("Use2022Materials"), rbx_dom_weak::types::Variant::Bool(true)),
-                (ms_ref, rbx_dom_weak::ustr("Use2022MaterialsXml"), rbx_dom_weak::types::Variant::Bool(true)),
-            ],
-            None,
-        );
-        assert!(use_2022_materials(&doc));
-        scene.sync(&mut doc);
-        let changes = scene.take_changes();
-        assert!(changes.full, "toggling MaterialService.Use2022Materials must trigger full scene rebuild");
-        assert!(scene.terrain_dirty, "toggling MaterialService.Use2022Materials must mark terrain dirty");
-    }
-
-    #[test]
     fn file_mesh_texture_uses_vertex_color() {
         let mesh = InstanceBuilder::new("SpecialMesh")
             .with_property("MeshType", rbx_dom_weak::types::Enum::from_u32(5))
@@ -2308,21 +1814,6 @@ mod tint_tests {
             assert!(!a.fit_to_part && a.origin);
             assert!((a.scale - scale).length() < 1e-5, "{:?}", a.scale);
         }
-    }
-
-    /// A SpecialMesh file mesh is placed by its own origin, as Studio does.
-    #[test]
-    fn file_mesh_is_placed_by_its_origin() {
-        let sm = InstanceBuilder::new("SpecialMesh")
-            .with_property("MeshType", rbx_dom_weak::types::Enum::from_u32(5))
-            .with_property("MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://13070796"));
-        let part = InstanceBuilder::new("Part").with_name("Handle").with_child(sm);
-        let r = part.referent();
-        let doc = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(part)), "filemesh".into());
-        let p = part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap();
-        let a = p.mesh_asset.expect("the file mesh");
-        assert_eq!(a.id, "rbxassetid://13070796");
-        assert!(a.origin && !a.fit_to_part);
     }
 
     #[test]
@@ -2395,7 +1886,7 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
     g.get_or_insert_with(Default::default)
         .entry(rel.to_string())
         .or_insert_with(|| {
-            let bytes = rustudio_core::assets::read_studio_file(&format!("content/avatar/{rel}"))?.as_ref().clone();
+            let bytes = std::fs::read(rustudio_core::default_scripts::studio_dir()?.join("content/avatar").join(rel)).ok()?;
             let id = format!("rbxtemp://rustudio/avatar/{rel}");
             rustudio_core::assets::register_generated(&id, bytes);
             Some(id)
@@ -2429,522 +1920,242 @@ mod tests {
         assert_eq!(scene.parts[0].layer, Some(live));
     }
 
-    /// An R15 body part's clothing atlas takes its cell colours from its
-    /// siblings, not their CFrames: a moving sibling is a transform write
-    /// (`moved`), its Color redraws the atlas, physics state nothing.
     #[test]
-    fn a_moving_body_part_leaves_its_siblings_alone() {
-        use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Vector3};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
-        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
-        doc.insert(model, InstanceBuilder::new("Humanoid"));
-        doc.insert(model, InstanceBuilder::new("Shirt").with_property("ShirtTemplate", Variant::String("rbxassetid://1".into())));
-        let part = |name: &str, mesh: &str, y: f32| {
-            InstanceBuilder::new("MeshPart")
-                .with_name(name)
-                .with_property("MeshId", Variant::String(mesh.into()))
-                .with_property("CFrame", at(y))
-        };
-        let upper = doc.insert(model, part("UpperTorso", "rbxassetid://2", 4.0));
-        let lower = doc.insert(model, part("LowerTorso", "rbxassetid://3", 3.0));
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        scene.take_changes();
-        assert!(scene.get(upper).is_some_and(|p| p.deps.contains(&lower) && !p.motion_deps.contains(&lower)));
+    fn v4_skinned_over_26_bones_and_duplicate_bone_names_isolated_per_meshpart() {
+        use rustudio_core::mesh::{encode_mesh_v4_skinned, SkinBoneInput, SkinWeightInput};
 
-        doc.set_prop_live(lower, rbx_dom_weak::ustr("CFrame"), at(2.0));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert_eq!(c.moved, vec![lower]);
-        assert!(c.changed.is_empty() && c.restyled.is_empty(), "a move re-read {:?} {:?}", c.changed, c.restyled);
+        const NUM_BONES: usize = 68;
+        let bones: Vec<SkinBoneInput> = (0..NUM_BONES)
+            .map(|i| SkinBoneInput {
+                name: format!("Bip01_Bone_{i:02}"),
+                parent: i.checked_sub(1),
+                rot: Mat3::IDENTITY,
+                pos: Vec3::new(0.0, i as f32 * 0.1, 0.0),
+            })
+            .collect();
 
-        doc.set_prop_live(lower, rbx_dom_weak::ustr("Color"), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert_eq!(c.restyled, vec![lower]);
-        assert_eq!(c.changed, vec![upper]);
-
-        doc.set_prop_live(lower, rbx_dom_weak::ustr("NetworkIsSleeping"), Variant::Bool(true));
-        doc.set_prop_live(lower, rbx_dom_weak::ustr("AssemblyLinearVelocity"), Variant::Vector3(Vector3::new(1.0, 0.0, 0.0)));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
-    }
-
-    /// The light grid keeps each mesh part's CollisionFidelity until the
-    /// scene re-reads the part (game_view `lightgrid_fids`): a change of it
-    /// must re-read the part.
-    #[test]
-    fn a_collision_fidelity_change_rereads_the_part() {
-        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let part = doc.insert(
-            ws,
-            InstanceBuilder::new("MeshPart")
-                .with_property("MeshId", Variant::String("rbxassetid://2".into()))
-                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity()))),
-        );
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        scene.take_changes();
-        doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
-        scene.sync(&mut doc);
-        assert_eq!(scene.take_changes().changed, vec![part]);
-    }
-
-    #[test]
-    fn what_a_mesh_is_skinned_to_moving_reposes_it() {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
-        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
-        let head = doc.insert(
-            model,
-            InstanceBuilder::new("MeshPart")
-                .with_name("Head")
-                .with_property("MeshId", Variant::String("rbxassetid://4".into()))
-                .with_property("CFrame", at(5.0)),
-        );
-        let torso = doc.insert(model, InstanceBuilder::new("Part").with_name("Torso").with_property("CFrame", at(3.0)));
-        let bone = doc.insert(head, InstanceBuilder::new("Bone").with_name("Jaw").with_property("CFrame", at(0.0)));
-        let neck = doc.insert(
-            head,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Neck")
-                .with_property("Part0", Variant::Ref(torso))
-                .with_property("Part1", Variant::Ref(head)),
-        );
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        scene.take_changes();
-        assert!(scene.get(head).is_some_and(|p| p.skinned && p.motion_deps.contains(&bone)));
-
-        // The Bone animating or moving: the mesh is posed again, not re-read.
-        for (name, v) in [("Transform", at(0.1)), ("CFrame", at(0.2))] {
-            doc.set_prop_live(bone, rbx_dom_weak::ustr(name), v);
-            scene.sync(&mut doc);
-            let c = scene.take_changes();
-            assert_eq!(c.reposed, vec![head], "{name}");
-            assert!(c.changed.is_empty() && c.restyled.is_empty(), "{name} re-read {:?}", c.changed);
+        // One triangle per bone so encode_mesh_v4_skinned splits into 3+ <=26-bone subsets.
+        let mut positions = Vec::with_capacity(NUM_BONES * 3);
+        let mut normals = Vec::with_capacity(NUM_BONES * 3);
+        let mut uvs = Vec::with_capacity(NUM_BONES * 3);
+        let mut weights = Vec::with_capacity(NUM_BONES * 3);
+        for b in 0..NUM_BONES {
+            let y = b as f32 * 0.1;
+            positions.push(Vec3::new(0.0, y, 0.0));
+            positions.push(Vec3::new(1.0, y, 0.0));
+            positions.push(Vec3::new(0.0, y + 0.05, 1.0));
+            normals.extend_from_slice(&[Vec3::Z; 3]);
+            uvs.extend_from_slice(&[glam::Vec2::ZERO; 3]);
+            let w = SkinWeightInput {
+                bones: [b as u16, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            weights.extend_from_slice(&[w; 3]);
         }
 
-        // A joint's C0 moves the rest pose of its model's skinned parts:
-        // posed again too. Re-pointing it is a new rig: re-read.
-        doc.set_prop_live(neck, rbx_dom_weak::ustr("C0"), at(1.0));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert_eq!(c.reposed, vec![head]);
-        assert!(c.changed.is_empty());
-        doc.set_prop_live(neck, rbx_dom_weak::ustr("Part0"), Variant::Ref(Ref::none()));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert_eq!(c.changed, vec![head]);
-        assert!(c.reposed.is_empty());
-    }
+        let mesh_bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let mesh_id = "rbxtemp://test/v4_skinned_68_bones.mesh";
+        let base = crate::skin::base(mesh_id, &mesh_bytes).expect("parse 68-bone v4 skinned mesh");
+        assert_eq!(base.skin.bones.len(), NUM_BONES);
+        assert_eq!(base.skin.corner_bones[0][0], 0);
+        assert_eq!(base.skin.corner_bones[26 * 3][0], 26);
+        assert_eq!(base.skin.corner_bones[67 * 3][0], 67);
 
-    /// A skinned R15 body animating: the Animator's Transform on its Waist
-    /// and the CFrame it gives UpperTorso move and re-pose the body parts
-    /// the joint is listed by; none is re-read. Re-read every frame, the
-    /// ones the viewport's draw budget left for later were drawn where they
-    /// had been (a walking avatar's limbs left behind its body).
-    #[test]
-    fn an_animated_joint_reposes_skinned_body_parts_without_rereading_them() {
-        use crate::skin::{cache_base, Base};
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        use rustudio_core::mesh::{Skin, SkinBone};
         let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
-        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
-        let part = |doc: &mut Document, name: &str, mesh: &str, y: f32| {
+        let ws = doc.workspace().unwrap();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("RiggedCharacter"));
+
+        let body_cf = Xform { pos: Vec3::new(0.0, 3.35, 0.0), rot: Mat3::IDENTITY };
+        let prop_cf = Xform { pos: Vec3::new(15.0, 20.0, -8.0), rot: Mat3::from_rotation_y(1.2) };
+        let extent = base.extent;
+        let v3 = |v: Vec3| rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z);
+
+        let make_part = |doc: &mut Document, name: &str, xf: Xform| {
             doc.insert(
                 model,
                 InstanceBuilder::new("MeshPart")
                     .with_name(name)
-                    .with_property("MeshId", Variant::String(mesh.into()))
-                    .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
-                    .with_property("InitialSize", Vector3::new(1.0, 1.0, 1.0))
-                    .with_property("CFrame", at(y)),
+                    .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                    .with_property("CFrame", xf.to_cframe())
+                    .with_property("Size", v3(extent))
+                    .with_property("InitialSize", v3(extent)),
             )
         };
-        let lower = part(&mut doc, "LowerTorso", "rbxassetid://9000001", 2.0);
-        let upper = part(&mut doc, "UpperTorso", "rbxassetid://9000002", 3.0);
-        let waist = doc.insert(
-            upper,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Waist")
-                .with_property("Part0", Variant::Ref(lower))
-                .with_property("Part1", Variant::Ref(upper))
-                .with_property("C0", at(0.5))
-                .with_property("C1", at(-0.5)),
-        );
-        // Each mesh skinned to both body parts across the Waist (S15 / R15).
-        for id in ["rbxassetid://9000001", "rbxassetid://9000002"] {
-            cache_base(id, Base {
-                positions: vec![Vec3::ZERO],
-                normals: vec![Vec3::Z],
-                uvs: vec![glam::Vec2::ZERO],
-                colors: Vec::new(),
-                extent: Vec3::ONE,
-                center: Vec3::ZERO,
-                facs: None,
-                whole: true,
-                firsts: vec![0],
-                corner_unique: vec![0],
-                skin: Skin {
-                    bones: vec![
-                        SkinBone { name: "Root".into(), parent: None, rot: Mat3::IDENTITY, pos: Vec3::ZERO },
-                        SkinBone { name: "LowerTorso".into(), parent: Some(0), rot: Mat3::IDENTITY, pos: Vec3::new(0.0, 2.0, 0.0) },
-                        SkinBone { name: "UpperTorso".into(), parent: Some(1), rot: Mat3::IDENTITY, pos: Vec3::new(0.0, 1.0, 0.0) },
-                    ],
-                    corner_bones: vec![[1, 2, 0, 0]],
-                    corner_weights: vec![[0.5, 0.5, 0.0, 0.0]],
-                    corner_vertex: vec![0],
-                    vertex_bones: Vec::new(),
-                    vertex_weights: Vec::new(),
-                },
-            });
-        }
-        crate::skin::rig_changed();
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        scene.take_changes();
-        assert!(
-            scene.get(upper).is_some_and(|p| p.skinned && p.deps.contains(&waist)),
-            "the Waist is one of UpperTorso's skinning dependencies"
-        );
+        let body = make_part(&mut doc, "Body", body_cf);
+        let prop = make_part(&mut doc, "Prop", prop_cf);
 
-        // One animation frame: the Waist turns and UpperTorso follows.
-        let turned = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.3) }.to_cframe();
-        doc.set_prop_live(waist, rbx_dom_weak::ustr("Transform"), Variant::CFrame(turned));
-        doc.set_prop_live(upper, rbx_dom_weak::ustr("CFrame"), at(3.1));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert!(c.changed.is_empty(), "re-read {:?}", c.changed);
-        assert_eq!(c.moved, vec![upper]);
-        let reposed: std::collections::HashSet<Ref> = c.reposed.iter().copied().collect();
-        assert_eq!(reposed, [lower, upper].into_iter().collect());
-    }
-
-    /// A weld of a map breaking (removed, disabled) is no rig change for
-    /// the skinned parts around: they keep their lookups and are not
-    /// re-read. A joint of their own model still is.
-    #[test]
-    fn a_map_weld_breaking_leaves_skinned_parts_alone() {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
-        let avatar = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
-        doc.insert(avatar, InstanceBuilder::new("Humanoid"));
-        let head = doc.insert(
-            avatar,
-            InstanceBuilder::new("MeshPart")
-                .with_name("Head")
-                .with_property("MeshId", Variant::String("rbxassetid://4".into()))
-                .with_property("CFrame", at(5.0)),
-        );
-        let torso = doc.insert(avatar, InstanceBuilder::new("Part").with_name("Torso").with_property("CFrame", at(3.0)));
-        doc.insert(head, InstanceBuilder::new("Bone").with_name("Jaw").with_property("CFrame", at(0.0)));
-        let neck = doc.insert(
-            head,
-            InstanceBuilder::new("Motor6D")
-                .with_property("Part0", Variant::Ref(torso))
-                .with_property("Part1", Variant::Ref(head)),
-        );
-        let map = doc.insert(ws, InstanceBuilder::new("Model").with_name("Map"));
-        let wall = doc.insert(map, InstanceBuilder::new("Part").with_property("CFrame", at(0.0)));
-        let roof = doc.insert(map, InstanceBuilder::new("Part").with_property("CFrame", at(10.0)));
-        let weld = |doc: &mut Document| {
-            doc.insert(
-                wall,
-                InstanceBuilder::new("WeldConstraint")
-                    .with_property("Part0", Variant::Ref(wall))
-                    .with_property("Part1", Variant::Ref(roof)),
-            )
-        };
-        let w1 = weld(&mut doc);
-        let w2 = weld(&mut doc);
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        scene.take_changes();
-        assert!(scene.get(head).is_some_and(|p| p.skinned));
-
-        doc.remove(&[w1]);
-        doc.set_prop_live(w2, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert!(!c.changed.contains(&head), "a map weld re-read the skinned head: {:?}", c.changed);
-
-        doc.set_prop_live(neck, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
-        scene.sync(&mut doc);
-        let c = scene.take_changes();
-        assert_eq!(c.changed, vec![head]);
-    }
-
-    #[test]
-    fn surface_appearance_texture_pack_and_face_controls_dynamic_head() {
-        use rbx_dom_weak::types::{Color3, ContentId, Enum};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        // SurfaceAppearance with TexturePack only (empty ColorMap): must keep
-        // surface_tint + AlphaMode (Cutout) and leave texture_id as None so
-        // game_view loads directly from the pack.
-        let sa = InstanceBuilder::new("SurfaceAppearance")
-            .with_property("TexturePack", ContentId::from("rbxassetid://987654321"))
-            .with_property("AlphaMode", Enum::from_u32(1))
-            .with_property("Color", Variant::Color3(Color3::new(0.5, 0.25, 0.75)));
-        let packed_head = doc.insert(
-            ws,
-            InstanceBuilder::new("MeshPart")
-                .with_name("Head")
-                .with_property("MeshId", ContentId::from("rbxassetid://111"))
-                .with_property("TextureID", ContentId::from("rbxassetid://222"))
-                .with_child(sa),
-        );
-        // Standalone MeshPart with FaceControls (no Humanoid): treated as
-        // character_part so TextureID composites as TexMode::Over.
-        let dyn_head = doc.insert(
-            ws,
-            InstanceBuilder::new("MeshPart")
-                .with_name("DynamicHead")
-                .with_property("MeshId", ContentId::from("rbxassetid://333"))
-                .with_property("TextureID", ContentId::from("rbxassetid://444"))
-                .with_child(InstanceBuilder::new("FaceControls")),
-        );
-
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-
-        let p = scene.get(packed_head).expect("packed_head in scene");
-        assert_eq!(p.texture_id, None);
-        assert_eq!(p.tex_kind, crate::render::TexMode::Cutout);
-        assert_eq!(p.draw.surface_tint, Some([0.5, 0.25, 0.75]));
-
-        let d = scene.get(dyn_head).expect("dyn_head in scene");
-        assert_eq!(d.texture_id.as_deref(), Some("rbxassetid://444"));
-        assert_eq!(d.tex_kind, crate::render::TexMode::Over);
-    }
-
-    #[test]
-    fn raycast_candidates_matches_linear_scan_across_random_boxes() {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        use rustudio_core::math::Ray;
-
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut next_u32 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 32) as u32
-        };
-        let mut next_f32 = || next_u32() as f32 / (u32::MAX as f32);
-        let mut range = |lo: f32, hi: f32| lo + (hi - lo) * next_f32();
-
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        // Add 250 random oriented boxes around the origin.
-        for _ in 0..250 {
-            let pos = Vec3::new(range(-80.0, 80.0), range(-40.0, 40.0), range(-80.0, 80.0));
-            let size = Vec3::new(range(0.5, 12.0), range(0.5, 12.0), range(0.5, 12.0));
-            let rot = Mat3::from_euler(
-                glam::EulerRot::YXZ,
-                range(0.0, std::f32::consts::TAU),
-                range(-1.5, 1.5),
-                range(0.0, std::f32::consts::TAU),
-            );
-            let cf = CFrame::new(
-                Vector3::new(pos.x, pos.y, pos.z),
-                Matrix3::new(
-                    Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
-                    Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
-                    Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
-                ),
-            );
-            doc.insert(
-                ws,
-                InstanceBuilder::new("Part")
-                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                    .with_property("CFrame", Variant::CFrame(cf)),
-            );
-        }
-
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        assert!(scene.parts.len() >= 250);
-
-        let mut total_visited = 0usize;
-        let mut rays: Vec<(Vec3, Vec3, f32)> = Vec::new();
-        for _ in 0..180 {
-            let origin = Vec3::new(range(-100.0, 100.0), range(-50.0, 50.0), range(-100.0, 100.0));
-            let target = Vec3::new(range(-60.0, 60.0), range(-30.0, 30.0), range(-60.0, 60.0));
-            let dir = (target - origin).normalize_or(Vec3::Z);
-            let max_t = if range(0.0, 1.0) < 0.25 { range(5.0, 120.0) } else { f32::INFINITY };
-            rays.push((origin, dir, max_t));
-        }
-        // Axis-aligned rays with zero components, and rays originating inside parts.
-        rays.push((Vec3::new(-120.0, 0.0, 0.0), Vec3::X, 300.0));
-        rays.push((Vec3::new(0.0, 120.0, 0.0), Vec3::NEG_Y, 300.0));
-        rays.push((Vec3::new(0.0, 0.0, -120.0), Vec3::Z, 300.0));
-        for sp in scene.parts.iter().take(10) {
-            rays.push((sp.xf.pos, Vec3::X, 50.0));
-            rays.push((sp.xf.pos, Vec3::new(0.3, -0.7, 0.6).normalize(), 100.0));
-        }
-
-        for (origin, dir, max_t) in &rays {
-            let ray = Ray { origin: *origin, dir: *dir };
-            let mut linear_best: Option<(f32, Ref)> = None;
-            for sp in &scene.parts {
-                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
-                    if t >= 0.0 && t <= *max_t && linear_best.is_none_or(|(bt, _)| t < bt) {
-                        linear_best = Some((t, sp.r));
-                    }
-                }
+        // Attach identically named 68-bone hierarchies under BOTH MeshParts.
+        // Prop's bones are intentionally offset by (+50, -30, +25) so any cross-part
+        // name collision would violently shift Body's skinning matrices.
+        let attach_bones = |doc: &mut Document, part: Ref, extra_root_offset: Vec3| -> Vec<Ref> {
+            let mut refs = Vec::with_capacity(NUM_BONES);
+            for i in 0..NUM_BONES {
+                let parent = if i == 0 { part } else { refs[i - 1] };
+                let local_pos = if i == 0 {
+                    (bones[0].pos - base.center) + extra_root_offset
+                } else {
+                    bones[i].pos - bones[i - 1].pos
+                };
+                let cf = Xform { pos: local_pos, rot: Mat3::IDENTITY }.to_cframe();
+                let br = doc.insert(
+                    parent,
+                    InstanceBuilder::new("Bone")
+                        .with_name(bones[i].name.clone())
+                        .with_property("CFrame", cf),
+                );
+                refs.push(br);
             }
+            refs
+        };
+        let body_bones = attach_bones(&mut doc, body, Vec3::ZERO);
+        let prop_bones = attach_bones(&mut doc, prop, Vec3::new(50.0, -30.0, 25.0));
 
-            let mut bvh_best: Option<(f32, Ref)> = None;
-            scene.raycast_candidates(*origin, *dir, *max_t, |idx, sp, cur_max| {
-                total_visited += 1;
-                assert_eq!(scene.parts[idx].r, sp.r);
-                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
-                    if t >= 0.0 && t <= cur_max && bvh_best.is_none_or(|(bt, _)| t < bt) {
-                        bvh_best = Some((t, sp.r));
-                        return t;
-                    }
-                }
-                cur_max
-            });
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
 
-            match (linear_best, bvh_best) {
-                (None, None) => {}
-                (Some((lt, lr)), Some((bt, br))) => {
-                    assert!((lt - bt).abs() < 1e-4, "t mismatch: linear={lt} ({lr:?}) bvh={bt} ({br:?})");
-                    if (lt - bt).abs() == 0.0 {
-                        assert_eq!(lr, br);
-                    }
-                }
-                (l, b) => panic!("hit mismatch for ray origin={origin:?} dir={dir:?} max_t={max_t}: linear={l:?} bvh={b:?}"),
-            }
+        let sp_body = scene.get(body).expect("Body in scene");
+        let sp_prop = scene.get(prop).expect("Prop in scene");
+        assert!(sp_body.skinned);
+        assert!(sp_prop.skinned);
+
+        // Verify Scene dependency tracking keeps Body's and Prop's identically named Bones isolated.
+        for &br in &body_bones {
+            assert!(sp_body.deps.contains(&br));
+            assert!(!sp_prop.deps.contains(&br));
+        }
+        for &pr in &prop_bones {
+            assert!(sp_prop.deps.contains(&pr));
+            assert!(!sp_body.deps.contains(&pr));
+        }
+
+        // Verify bone lookup resolves all 68 bones on Body to Body's own Bones, and rest pose is identity.
+        let look = crate::skin::lookup(&doc, body, &base);
+        for (i, &br) in body_bones.iter().enumerate() {
+            assert_eq!(look.bones[i], Some(crate::skin::Target::Bone(br)));
         }
         assert!(
-            total_visited < rays.len() * scene.parts.len() / 3,
-            "BVH failed to prune effectively: visited {total_visited} of {}",
-            rays.len() * scene.parts.len()
+            crate::skin::pose(&doc, body, &base).is_none(),
+            "Body at rest must stay at bind pose with no collision from Prop's offset Bones"
+        );
+
+        // Move bone 67 (well past both 26-bone subset and 64-bone boundaries) on Body only.
+        let shift = Xform { pos: Vec3::new(0.0, 2.5, 0.0), rot: Mat3::IDENTITY };
+        doc.dom
+            .get_by_ref_mut(body_bones[67])
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Transform"), Variant::CFrame(shift.to_cframe()));
+        doc.mark_prop(body_bones[67], rbx_dom_weak::ustr("Transform"));
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.changed.contains(&body));
+        assert!(!changes.changed.contains(&prop));
+
+        let (mats, scale, origin) = crate::skin::pose(&doc, body, &base).expect("Body deformed");
+        assert_eq!(mats.len(), NUM_BONES);
+        let (deformed, _) = crate::skin::deform(&base, &mats, scale, origin);
+        // Bone 0 and Bone 26 vertices stay put; Bone 67 vertex shifts by +2.5 studs in Y.
+        assert!(deformed[0].abs_diff_eq(base.positions[0], 1e-5));
+        assert!(deformed[26 * 3].abs_diff_eq(base.positions[26 * 3], 1e-5));
+        let expected_67 = base.positions[67 * 3] + Vec3::new(0.0, 2.5 / extent.y, 0.0);
+        assert!(
+            deformed[67 * 3].abs_diff_eq(expected_67, 1e-4),
+            "bone 67 vertex {:?} != expected {:?}",
+            deformed[67 * 3],
+            expected_67
         );
     }
 
     #[test]
-    fn raycast_candidates_invalidates_after_insert_move_remove_and_rebuild() {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        use rustudio_core::math::Ray;
-
-        let cf_at = |x: f32, y: f32, z: f32| {
-            Variant::CFrame(CFrame::new(Vector3::new(x, y, z), Matrix3::identity()))
-        };
-        let pick_bvh = |scene: &Scene, origin: Vec3, dir: Vec3| -> Option<(Ref, f32)> {
-            let ray = Ray { origin, dir };
-            let mut best: Option<(Ref, f32)> = None;
-            scene.raycast_candidates(origin, dir, 500.0, |_idx, sp, cur_max| {
-                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
-                    if t >= 0.0 && t <= cur_max && best.is_none_or(|(_, bt)| t < bt) {
-                        best = Some((sp.r, t));
-                        return t;
-                    }
-                }
-                cur_max
-            });
-            best
-        };
-
+    fn glass_transparency_and_material_updates_in_edit_and_playtest() {
         let mut doc = Document::new_place();
-        let ws = doc.default_parent();
-        let far = doc.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
-                .with_property("CFrame", cf_at(0.0, 20.0, -30.0)),
-        );
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-
-        let origin = Vec3::new(0.0, 20.0, 0.0);
-        let dir = Vec3::NEG_Z;
-        let hit = pick_bvh(&scene, origin, dir).expect("hits far part");
-        assert_eq!(hit.0, far);
-
-        // Insert a closer part directly in front of `far`.
-        let near = doc.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
-                .with_property("CFrame", cf_at(0.0, 20.0, -10.0)),
-        );
-        scene.sync(&mut doc);
-        let hit = pick_bvh(&scene, origin, dir).expect("hits newly inserted near part");
-        assert_eq!(hit.0, near);
-
-        // Move `near` out of the ray path: must hit `far` again.
-        doc.set_prop_live(near, rbx_dom_weak::ustr("CFrame"), cf_at(50.0, 20.0, -10.0));
-        scene.sync(&mut doc);
-        let hit = pick_bvh(&scene, origin, dir).expect("hits far part after moving near away");
-        assert_eq!(hit.0, far);
-
-        // Move `near` back into the ray path: must hit `near`.
-        doc.set_prop_live(near, rbx_dom_weak::ustr("CFrame"), cf_at(0.0, 20.0, -12.0));
-        scene.sync(&mut doc);
-        let hit = pick_bvh(&scene, origin, dir).expect("hits near part after moving it back");
-        assert_eq!(hit.0, near);
-
-        // Remove `near`: must hit `far` again.
-        assert_eq!(doc.remove(&[near]), 1);
-        scene.sync(&mut doc);
-        let hit = pick_bvh(&scene, origin, dir).expect("hits far part after removing near");
-        assert_eq!(hit.0, far);
-
-        // Full rebuild from a fresh document without `far`.
-        let mut doc2 = Document::new_place();
-        let ws2 = doc2.default_parent();
-        let other = doc2.insert(
-            ws2,
-            InstanceBuilder::new("Part")
-                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
-                .with_property("CFrame", cf_at(0.0, 20.0, -25.0)),
-        );
-        scene.sync(&mut doc2);
-        let hit = pick_bvh(&scene, origin, dir).expect("hits part from rebuilt document");
-        assert_eq!(hit.0, other);
-    }
-
-    #[test]
-    fn move_updates_lightgrid_prim_transform() {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        let mut doc = Document::new_place();
-        let ws = doc.default_parent();
+        let ws = doc.workspace().unwrap();
         let part = doc.insert(
             ws,
             InstanceBuilder::new("Part")
-                .with_property("Size", Vector3::new(12.0, 8.0, 12.0))
-                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 4.0, 0.0), Matrix3::identity()))),
+                .with_name("GlassPane")
+                .with_property("Material", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1568)))
+                .with_property("Transparency", Variant::Float32(0.0)),
         );
         let mut scene = Scene::default();
         scene.sync(&mut doc);
-        let lp0 = scene.get(part).unwrap().light.unwrap();
-        assert_eq!(lp0.pos, Vec3::new(0.0, 4.0, 0.0));
+        let _ = scene.take_changes();
 
-        // Move and rotate the part via live CFrame update (fast `moved` path).
-        let rot = glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let moved_xf = Xform { pos: Vec3::new(24.0, 6.0, -16.0), rot };
-        doc.set_prop_live(part, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(moved_xf.to_cframe()));
+        let sp = scene.get(part).expect("glass part in scene");
+        assert_eq!(sp.draw.material, 3.0);
+        assert_eq!(sp.draw.material_id, 1568);
+        assert!((sp.draw.alpha - 1.0).abs() < 1e-5);
+        let gen0 = scene.glass_generation;
+
+        // Dynamic Transparency changes (0.0 -> 0.5 -> 0.8 -> 0.0 -> 1.0) during Playtest/Edit
+        let set_trans = |doc: &mut Document, t: f32| {
+            doc.dom
+                .get_by_ref_mut(part)
+                .unwrap()
+                .properties
+                .insert(rbx_dom_weak::ustr("Transparency"), Variant::Float32(t));
+            doc.mark_prop(part, rbx_dom_weak::ustr("Transparency"));
+        };
+
+        // 0.0 -> 0.5 crosses the opaque/see-through boundary and bumps glass_generation.
+        set_trans(&mut doc, 0.5);
         scene.sync(&mut doc);
-        let lp1 = scene.get(part).unwrap().light.unwrap();
-        let want = crate::lightgrid::Prim::new(lp0.kind, lp0.size, &moved_xf, lp0.transparency);
-        assert!((lp1.pos - want.pos).length() < 1e-4, "light prim pos stayed stale: {:?} vs {:?}", lp1.pos, want.pos);
-        for (a, b) in lp1.rot.iter().zip(&want.rot) {
-            assert!((a - b).abs() < 1e-4, "light prim rot stayed stale: {:?} vs {:?}", lp1.rot, want.rot);
-        }
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert_eq!(sp.draw.material_id, 1568);
+        assert!((sp.draw.alpha - 0.5).abs() < 1e-5);
+        assert_ne!(scene.glass_generation, gen0);
+        let gen1 = scene.glass_generation;
+
+        // 0.5 -> 0.8 stays see-through and updates alpha in place.
+        set_trans(&mut doc, 0.8);
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert!((sp.draw.alpha - 0.2).abs() < 1e-5);
+        assert_eq!(scene.glass_generation, gen1);
+
+        // 0.8 -> 0.0 returns to opaque and bumps glass_generation.
+        set_trans(&mut doc, 0.0);
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert!((sp.draw.alpha - 1.0).abs() < 1e-5);
+        assert_ne!(scene.glass_generation, gen1);
+
+        // Changing Material (e.g. Plastic -> Glass) must emit `changed` (not `restyled`)
+        // so the viewport re-resolves material textures and shading kind.
+        let part2 = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("DynamicMat")
+                .with_property("Material", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(272)))
+                .with_property("Transparency", Variant::Float32(0.5)),
+        );
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+        doc.dom
+            .get_by_ref_mut(part2)
+            .unwrap()
+            .properties
+            .insert(
+                rbx_dom_weak::ustr("Material"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1568)),
+            );
+        doc.mark_prop(part2, rbx_dom_weak::ustr("Material"));
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.changed.contains(&part2), "Material change must trigger full draw re-resolution");
+        assert!(!ch.restyled.contains(&part2));
+        let sp2 = scene.get(part2).unwrap();
+        assert_eq!(sp2.draw.material, 3.0);
+        assert_eq!(sp2.draw.material_id, 1568);
+        assert!((sp2.draw.alpha - 0.5).abs() < 1e-5);
     }
 }

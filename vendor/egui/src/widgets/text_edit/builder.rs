@@ -92,7 +92,6 @@ pub struct TextEdit<'t> {
     char_limit: usize,
     return_key: Option<KeyboardShortcut>,
     background_color: Option<Color32>,
-    drag_to_select: Option<bool>,
 }
 
 impl WidgetWithState for TextEdit<'_> {
@@ -153,20 +152,7 @@ impl<'t> TextEdit<'t> {
             char_limit: usize::MAX,
             return_key: Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
             background_color: None,
-            drag_to_select: None,
         }
-    }
-
-    /// rustudio patch: explicitly override drag-to-select on touch screens:
-    /// - `Some(false)`: scroll-first mode — never steal pointer drags for text
-    ///   selection (even while focused) so an enclosing [`crate::ScrollArea`]
-    ///   scrolls smoothly on touch; clean taps still place the caret and focus.
-    /// - `Some(true)`: force drag-to-select even on touch screens before focus.
-    /// - `None`: default egui behavior.
-    #[inline]
-    pub fn drag_to_select(mut self, enabled: Option<bool>) -> Self {
-        self.drag_to_select = enabled;
-        self
     }
 
     /// Build a [`TextEdit`] focused on code editing.
@@ -489,7 +475,6 @@ impl TextEdit<'_> {
             char_limit,
             return_key,
             background_color,
-            drag_to_select,
         } = self;
 
         let text_color = text_color
@@ -550,10 +535,8 @@ impl TextEdit<'_> {
         // dragging select text, or scroll the enclosing [`ScrollArea`] (if any)?
         // Since currently copying selected text in not supported on `eframe` web,
         // we prioritize touch-scrolling:
-        let allow_drag_to_select = match drag_to_select {
-            Some(v) => v,
-            None => ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id)),
-        };
+        let allow_drag_to_select =
+            ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id));
 
         let sense = if interactive {
             if allow_drag_to_select {
@@ -570,10 +553,7 @@ impl TextEdit<'_> {
         let mut prev_cursor_range = None;
 
         let owns_ime_events = ui.memory(|mem| mem.owns_ime_events(id));
-        if !owns_ime_events && !state.cursor_purpose.is_selection() {
-            // rustudio patch: only collapse cursor range when cancelling an
-            // active IME preedit composition, never discard a normal selection
-            // when scrolling or briefly losing focus before Shift+Click.
+        if !owns_ime_events {
             state.cursor_purpose = TextEditCursorPurpose::Selection;
             if !state.cursor.is_empty() {
                 state.cursor.set_char_range(
@@ -1102,10 +1082,10 @@ fn events(
 
     // We feed state to the undoer both before and after handling input
     // so that the undoer creates automatic saves even when there are no events for a while.
-    state
-        .undoer
-        .lock()
-        .feed_text_state(ui.input(|i| i.time), cursor_range, text.as_str());
+    state.undoer.lock().feed_state(
+        ui.input(|i| i.time),
+        &(cursor_range, text.as_str().to_owned()),
+    );
 
     let copy_if_not_password = |ui: &Ui, text: String| {
         if !password {
@@ -1141,10 +1121,6 @@ fn events(
                 if cursor_range.is_empty() {
                     None
                 } else {
-                    state
-                        .undoer
-                        .lock()
-                        .update_latest_cursor(cursor_range, text.as_str());
                     copy_if_not_password(ui, cursor_range.slice_str(text.as_str()).to_owned());
                     Some(CursorMutation::Selection(CCursorRange::one(
                         text.delete_selected(&cursor_range),
@@ -1155,10 +1131,6 @@ fn events(
                 if text_to_insert.is_empty() {
                     None
                 } else {
-                    state
-                        .undoer
-                        .lock()
-                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
                     if multiline {
                         text.insert_text_at(&mut ccursor, text_to_insert, char_limit);
@@ -1173,10 +1145,6 @@ fn events(
             Event::Text(text_to_insert) => {
                 // Newlines are handled by `Key::Enter`.
                 if !text_to_insert.is_empty() && text_to_insert != "\n" && text_to_insert != "\r" {
-                    state
-                        .undoer
-                        .lock()
-                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
 
                     text.insert_text_at(&mut ccursor, text_to_insert, char_limit);
@@ -1192,10 +1160,6 @@ fn events(
                 modifiers,
                 ..
             } if multiline => {
-                state
-                    .undoer
-                    .lock()
-                    .update_latest_cursor(cursor_range, text.as_str());
                 let mut ccursor = text.delete_selected(&cursor_range);
                 if modifiers.shift {
                     // TODO(emilk): support removing indentation over a selection?
@@ -1215,10 +1179,6 @@ fn events(
             }) =>
             {
                 if multiline {
-                    state
-                        .undoer
-                        .lock()
-                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
                     text.insert_text_at(&mut ccursor, "\n", char_limit);
                     // TODO(emilk): if code editor, auto-indent by same leading tabs, + one if the lines end on an opening bracket
@@ -1243,12 +1203,8 @@ fn events(
                     .lock()
                     .redo(&(cursor_range, text.as_str().to_owned()))
                 {
-                    if redo_txt.as_str() != text.as_str() {
-                        text.replace_with(redo_txt);
-                        Some(CursorMutation::Selection(*redo_ccursor_range))
-                    } else {
-                        None
-                    }
+                    text.replace_with(redo_txt);
+                    Some(CursorMutation::Selection(*redo_ccursor_range))
                 } else {
                     None
                 }
@@ -1265,12 +1221,8 @@ fn events(
                     .lock()
                     .undo(&(cursor_range, text.as_str().to_owned()))
                 {
-                    if undo_txt.as_str() != text.as_str() {
-                        text.replace_with(undo_txt);
-                        Some(CursorMutation::Selection(*undo_ccursor_range))
-                    } else {
-                        None
-                    }
+                    text.replace_with(undo_txt);
+                    Some(CursorMutation::Selection(*undo_ccursor_range))
                 } else {
                     None
                 }
@@ -1281,18 +1233,8 @@ fn events(
                 key,
                 pressed: true,
                 ..
-            } => {
-                if matches!(key, Key::Backspace | Key::Delete)
-                    || (modifiers.ctrl && matches!(key, Key::H | Key::K | Key::U | Key::W))
-                {
-                    state
-                        .undoer
-                        .lock()
-                        .update_latest_cursor(cursor_range, text.as_str());
-                }
-                check_for_mutating_key_press(os, &cursor_range, text, galley, modifiers, *key)
-                    .map(CursorMutation::Selection)
-            }
+            } => check_for_mutating_key_press(os, &cursor_range, text, galley, modifiers, *key)
+                .map(CursorMutation::Selection),
             Event::Ime(ime_event) if owns_ime_events => {
                 /// Both `ImeEvent::Preedit("")` and `ImeEvent::Commit("")`
                 /// might be emitted from different integrations to signify that
@@ -1365,10 +1307,6 @@ fn events(
                         text: preedit_text,
                         active_range_chars,
                     } => {
-                        state
-                            .undoer
-                            .lock()
-                            .update_latest_cursor(cursor_range, text.as_str());
                         let mut ccursor = clear_preedit_text(text, &cursor_range);
 
                         if preedit_text.is_empty() {
@@ -1385,10 +1323,6 @@ fn events(
                         }
                     }
                     ImeEvent::Commit(commit_text) => {
-                        state
-                            .undoer
-                            .lock()
-                            .update_latest_cursor(cursor_range, text.as_str());
                         state.cursor_purpose = TextEditCursorPurpose::Selection;
                         let mut ccursor = clear_preedit_text(text, &cursor_range);
 
@@ -1401,15 +1335,9 @@ fn events(
                     ImeEvent::DeleteSurrounding {
                         before_chars,
                         after_chars,
-                    } => {
-                        state
-                            .undoer
-                            .lock()
-                            .update_latest_cursor(cursor_range, text.as_str());
-                        Some(CursorMutation::ImeCompositionCursorRange(
-                            text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
-                        ))
-                    }
+                    } => Some(CursorMutation::ImeCompositionCursorRange(
+                        text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
+                    )),
                 }
             }
 
@@ -1444,10 +1372,10 @@ fn events(
 
     state.cursor.set_char_range(Some(cursor_range));
 
-    state
-        .undoer
-        .lock()
-        .feed_text_state(ui.input(|i| i.time), cursor_range, text.as_str());
+    state.undoer.lock().feed_state(
+        ui.input(|i| i.time),
+        &(cursor_range, text.as_str().to_owned()),
+    );
 
     (any_change, cursor_range)
 }

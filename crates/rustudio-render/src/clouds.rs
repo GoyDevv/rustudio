@@ -33,7 +33,7 @@ use rustudio_core::doc::Document;
 use glam::Vec3;
 use rbx_dom_weak::types::Variant;
 use std::sync::atomic::{AtomicU32, Ordering};
-use rustudio_core::time::Instant;
+use std::time::Instant;
 use egui_wgpu::wgpu;
 
 /// What the place asks for: the active Clouds (the first under Terrain).
@@ -54,8 +54,8 @@ pub struct CloudsLook {
 const DEFAULT_COVER: f32 = 0.5;
 const DEFAULT_DENSITY: f32 = 0.7;
 /// CoverDensityQuality.z / .w at Studio's top quality levels (RenderDoc).
-const QUALITY_STEPS: f32 = 18.0;
-const QUALITY_W: f32 = 17.0;
+const QUALITY_STEPS: f32 = if cfg!(target_os = "android") { 10.0 } else { 18.0 };
+const QUALITY_W: f32 = if cfg!(target_os = "android") { 9.0 } else { 17.0 };
 /// DetailScale (RenderDoc, CloudsParams[4]).
 const DETAIL_SCALE: [f32; 2] = [0.25, 0.25];
 /// The wind offset per stud/s of GlobalWind per second, in km ([Studio]),
@@ -75,18 +75,14 @@ fn child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -
     d.dom.get_by_ref(parent)?.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
 }
 
-fn last_child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -> Option<rbx_dom_weak::types::Ref> {
-    d.dom.get_by_ref(parent)?.children().iter().rev().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
-}
-
-/// The place's active clouds (Workspace.Terrain's newest Clouds, Enabled).
+/// The place's active clouds (Workspace.Terrain's Clouds, Enabled).
 pub fn look(d: &Document) -> Option<CloudsLook> {
     let ws = d.workspace()?;
     let terrain = child_of_class(d, ws, "Terrain")?;
-    let c = last_child_of_class(d, terrain, "Clouds")?;
-    if matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false))) {
-        return None;
-    }
+    let c = d.dom.get_by_ref(terrain)?.children().iter().copied().rfind(|r| {
+        d.class_of(*r).is_some_and(|cl| cl == "Clouds")
+            && !matches!(d.prop(*r, "Enabled"), Some(Variant::Bool(false)))
+    })?;
     let f = |n: &str, dflt: f32| crate::scene::f32_of(d.prop(c, n)).unwrap_or(dflt);
     let color = match d.prop(c, "Color") {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
@@ -94,11 +90,15 @@ pub fn look(d: &Document) -> Option<CloudsLook> {
         _ => [1.0; 3],
     };
     let wind = crate::scene::vec3_of(d.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
-    let fog = match crate::lighting::atmosphere(d) {
+    let lighting = d.find_child(d.dom.root_ref(), "Lighting");
+    let has_sky = lighting
+        .and_then(|l| d.dom.get_by_ref(l))
+        .is_some_and(|l| l.children().iter().any(|r| d.class_of(*r).is_some_and(|c| c == "Sky")));
+    let fog = match if has_sky { crate::lighting::atmosphere(d) } else { None } {
         // (0, Offset, −0.14427 · clamp(Density)⁴, 0): fog_k is that in natural log.
         Some(a) => [0.0, a.offset, -a.fog_k / std::f32::consts::LN_2, 0.0],
         None => {
-            let l = d.find_child(d.dom.root_ref(), "Lighting");
+            let l = lighting;
             let g = |n: &str, dflt: f32| l.and_then(|l| crate::scene::f32_of(d.prop(l, n))).unwrap_or(dflt);
             let (s, e) = (g("FogStart", 0.0), g("FogEnd", 100_000.0));
             let span = (e - s).max(1e-3);
@@ -159,10 +159,19 @@ fn read_dds(bytes: &[u8]) -> Option<(Dds, bool)> {
     }
     let u = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
     let (h, w) = (u(12), u(16));
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
     let depth = u(24).max(1);
-    let mips = u(28).max(1);
+    if depth > 512 {
+        return None;
+    }
+    let mips = u(28).clamp(1, 16);
     let fourcc = &bytes[84..88];
     let (mut off, bc1, bpp, swap) = if fourcc == b"DX10" {
+        if bytes.len() < 148 {
+            return None;
+        }
         // DXGI 61 R8_UNORM, 28 R8G8B8A8_UNORM.
         match u(128) {
             61 => (148usize, false, 1usize, false),
@@ -181,15 +190,23 @@ fn read_dds(bytes: &[u8]) -> Option<(Dds, bool)> {
     let mut out = Vec::new();
     let (mut mw, mut mh, mut md) = (w, h, depth);
     for _ in 0..mips {
+        let slice_n = (mw.div_ceil(4) as usize)
+            .checked_mul(mh.div_ceil(4) as usize)?
+            .checked_mul(8)?;
         let n = if bc1 {
-            (mw.div_ceil(4) * mh.div_ceil(4) * 8) as usize * md as usize
+            slice_n.checked_mul(md as usize)?
         } else {
-            (mw * mh * md) as usize * bpp
+            (mw as usize).checked_mul(mh as usize)?.checked_mul(md as usize)?.checked_mul(bpp)?
         };
-        let src = bytes.get(off..off + n)?;
+        let end = off.checked_add(n)?;
+        let src = bytes.get(off..end)?;
         off += n;
         let data = if bc1 {
-            decode_bc1(src, mw, mh)
+            let mut decoded = Vec::with_capacity((mw * mh * md * 4) as usize);
+            for z in 0..md as usize {
+                decoded.extend_from_slice(&decode_bc1(&src[z * slice_n..(z + 1) * slice_n], mw, mh));
+            }
+            decoded
         } else if swap {
             src.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
         } else {
@@ -239,10 +256,12 @@ fn decode_bc1(src: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 /// A texture from Studio's content (`rbxasset://sky/…`), all its mips; a
 /// 1-texel stand-in when missing.
-fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d: bool) -> wgpu::TextureView {
-    let parsed = rustudio_core::assets::read_local_bytes(id, None)
+fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d: bool) -> (wgpu::TextureView, bool) {
+    let parsed = rustudio_core::assets::resolve(id, None)
+        .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| read_dds(&b));
-    if parsed.is_none() {
+    let found = parsed.is_some();
+    if !found {
         eprintln!("[clouds] {id} missing: clouds will not draw right");
     }
     let (dds, rgba) = parsed.unwrap_or_else(|| (Dds { mips: vec![(1, 1, 1, vec![255; 4])] }, true));
@@ -267,10 +286,11 @@ fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d
             wgpu::Extent3d { width: *mw, height: *mh, depth_or_array_layers: *md },
         );
     }
-    tex.create_view(&wgpu::TextureViewDescriptor {
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(if three_d { wgpu::TextureViewDimension::D3 } else { wgpu::TextureViewDimension::D2 }),
         ..Default::default()
-    })
+    });
+    (view, found)
 }
 
 struct Sized {
@@ -279,6 +299,10 @@ struct Sized {
     half: [u32; 2],
     quarter_view: wgpu::TextureView,
     half_view: wgpu::TextureView,
+    bsm_bg: wgpu::BindGroup,
+    quarter_bg: wgpu::BindGroup,
+    half_bg: wgpu::BindGroup,
+    comp_bg: wgpu::BindGroup,
 }
 
 pub struct CloudsGpu {
@@ -308,6 +332,7 @@ pub struct CloudsGpu {
     started: Instant,
     last: Instant,
     offset: Vec3,
+    f16: wgpu::TextureFormat,
     /// The sun cover read back: 0 idle, 1 copy recorded (map after submit), 2 mapping.
     readback: u8,
     mapped: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -316,16 +341,22 @@ pub struct CloudsGpu {
     have_cover: bool,
     /// Whether this frame draws clouds (set by `encode`, read by `composite`).
     active: bool,
+    /// True when initial Studio cloud DDS assets were unavailable and fell back to 1x1 dummies.
+    missing_content: bool,
+    /// Latched true once a reload with installed Studio content has been attempted.
+    attempted_reload_gen: u64,
 }
 
 impl CloudsGpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, depth_format: wgpu::TextureFormat, samples: u32) -> Self {
-        crate::with_shader_stack(|| Self::new_inner(device, queue, globals, shader_source, hdr, depth_format, samples))
-    }
-
-    fn new_inner(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, depth_format: wgpu::TextureFormat, samples: u32) -> Self {
-        let src = format!("{shader_source}\n{}", include_str!("clouds.wgsl"));
-        let src = if samples == 1 { src.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { src };
+        let is_gl = crate::gpu_caps::depth_loads_as_float(device);
+        let cl_consts = format!(
+            "const CL_SKY_Z: f32 = {};\nconst CL_FAST_COMP: bool = {};\n",
+            if is_gl { "1e-5" } else { "0.0" },
+            cfg!(target_os = "android"),
+        );
+        let src = format!("{shader_source}\n{cl_consts}{}", include_str!("clouds.wgsl"));
+        let src = if samples == 1 { crate::render::single_sample_shader(src) } else { src };
         let src = crate::gpu_caps::shader_for(device, &src);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("clouds"),
@@ -381,7 +412,7 @@ impl CloudsGpu {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let f16 = wgpu::TextureFormat::Rgba16Float;
+        let f16 = if hdr == wgpu::TextureFormat::Rgba8Unorm { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba16Float };
         let bsm_pipe = pipe("clouds bsm", "fs_clouds_bsm", f16);
         let cover_pipe = pipe("clouds sun cover", "fs_clouds_cover", wgpu::TextureFormat::R8Unorm);
         let wind_pipe = pipe("clouds wind", "fs_clouds_wind", f16);
@@ -394,7 +425,7 @@ impl CloudsGpu {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
+                depth_compare: Some(if is_gl { wgpu::CompareFunction::GreaterEqual } else { wgpu::CompareFunction::Equal }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -406,7 +437,7 @@ impl CloudsGpu {
                 targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::current(),
         });
         let target = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -454,13 +485,18 @@ impl CloudsGpu {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let (dist, ok_dist) = content_texture(device, queue, "rbxasset://sky/clouds.dds", true);
+        let (adv, ok_adv) = content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false);
+        let (detail, ok_detail) = content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true);
+        let (noise, ok_noise) = content_texture(device, queue, "rbxasset://sky/bn.dds", false);
+        let missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
         Self {
             buf,
             layout,
-            dist: content_texture(device, queue, "rbxasset://sky/clouds.dds", true),
-            adv: content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false),
-            detail: content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true),
-            noise: content_texture(device, queue, "rbxasset://sky/bn.dds", false),
+            dist,
+            adv,
+            detail,
+            noise,
             bsm,
             cover_tex,
             cover_view,
@@ -480,12 +516,15 @@ impl CloudsGpu {
             started: rustudio_core::sim_clock::now(),
             last: rustudio_core::sim_clock::now(),
             offset: Vec3::ZERO,
+            f16,
             readback: 0,
             mapped: Default::default(),
             target: 1.0,
             cover: 1.0,
             have_cover: false,
             active: false,
+            missing_content,
+            attempted_reload_gen: 0,
         }
     }
 
@@ -529,13 +568,19 @@ impl CloudsGpu {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
+                    format: self.f16,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_view = make("clouds quarter", quarter);
+        let half_view = make("clouds half", half);
+        let bsm_bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+        let half_bg = self.group(device, &self.bsm, &quarter_view, &self.dummy2d, &self.dummy_depth);
+        let comp_bg = self.group(device, &self.bsm, &half_view, &self.dummy2d, &self.dummy_depth);
+        self.sized = Some(Sized { full, quarter, half, quarter_view, half_view, bsm_bg, quarter_bg, half_bg, comp_bg });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -552,7 +597,8 @@ impl CloudsGpu {
                             self.cover = self.target;
                             self.have_cover = true;
                         }
-                        if std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some() {
+                        static CLOUDS_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *CLOUDS_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some()) {
                             eprintln!("[clouds] sun cover texel {b} target {:.4} smoothed {:.4}", self.target, self.cover);
                         }
                     }
@@ -583,14 +629,39 @@ impl CloudsGpu {
         sun_y: f32,
         full: [u32; 2],
     ) {
+        if self.f16 == wgpu::TextureFormat::Rgba8Unorm {
+            self.active = false;
+            COVER.store(1.0f32.to_bits(), Ordering::Relaxed);
+            return;
+        }
+        let content_gen = rustudio_core::studio_content::install_generation();
+        if self.missing_content && self.attempted_reload_gen != content_gen && rustudio_core::studio_content::installed().is_some() {
+            self.attempted_reload_gen = content_gen;
+            let (dist, ok_dist) = content_texture(device, queue, "rbxasset://sky/clouds.dds", true);
+            let (adv, ok_adv) = content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false);
+            let (detail, ok_detail) = content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true);
+            let (noise, ok_noise) = content_texture(device, queue, "rbxasset://sky/bn.dds", false);
+            self.dist = dist;
+            self.adv = adv;
+            self.detail = detail;
+            self.noise = noise;
+            self.missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
+            self.bsm_key = None;
+            self.sized = None;
+        }
+        if self.missing_content {
+            self.active = false;
+            COVER.store(1.0f32.to_bits(), Ordering::Relaxed);
+            return;
+        }
         let now = rustudio_core::sim_clock::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(1.0);
         self.last = now;
         self.active = true;
         self.update_cover(device, dt);
-        let time = std::env::var("RUSTUDIO_CLOUDS_TIME")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
+        static CLOUDS_TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let time = CLOUDS_TIME
+            .get_or_init(|| std::env::var("RUSTUDIO_CLOUDS_TIME").ok().and_then(|s| s.parse::<f32>().ok()))
             .unwrap_or_else(|| rustudio_core::sim_clock::since(self.started).as_secs_f32());
         let wind = if look.wind.length() > WIND_MAX { look.wind.normalize() * WIND_MAX } else { look.wind };
         // fmodf: the sign follows the dividend.
@@ -636,12 +707,10 @@ impl CloudsGpu {
         let key = [cdq[0], cdq[1], cdq[2], sun_y];
         if self.bsm_key != Some(key) {
             self.bsm_key = Some(key);
-            let bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
-            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &bg);
+            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &s.bsm_bg);
         }
-        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
         if self.readback == 0 {
-            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &quarter_bg);
+            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &s.quarter_bg);
             encoder.copy_texture_to_buffer(
                 self.cover_tex.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -652,13 +721,16 @@ impl CloudsGpu {
             );
             self.readback = 1;
         }
-        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &quarter_bg);
-        let half_bg = self.group(device, &self.bsm, &s.quarter_view, &self.dummy2d, &self.dummy_depth);
-        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
+        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &s.quarter_bg);
+        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &s.half_bg);
     }
 
     /// Draws the clouds over the sky inside the main MSAA scene pass, before
     /// opaque, terrain, water, glass and transparent passes.
+    pub fn is_active(&self) -> bool {
+        self.active && self.sized.is_some()
+    }
+
     pub fn draw_over_sky(
         &self,
         device: &wgpu::Device,
@@ -668,37 +740,41 @@ impl CloudsGpu {
         if !self.active {
             return;
         }
+        let _ = device;
         let Some(s) = self.sized.as_ref() else { return };
-        let bg = self.group(device, &self.bsm, &s.half_view, &self.dummy2d, &self.dummy_depth);
         pass.set_pipeline(&self.comp_pipe);
         pass.set_bind_group(0, globals_bg, &[]);
-        pass.set_bind_group(3, &bg, &[]);
+        pass.set_bind_group(3, &s.comp_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// The frame is recorded: what starts mapping the sun cover copied this
-    /// frame, to run once that frame is submitted (on the render thread).
-    pub fn after_submit(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
-        self.active = false;
-        if self.readback != 1 {
-            return None;
-        }
-        self.readback = 2;
-        self.mapped.store(0, Ordering::Release);
-        let (m, buf) = (self.mapped.clone(), self.cover_buf.clone());
-        Some(Box::new(move || {
-            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+    /// After the frame's submit: start mapping the sun cover copied this frame.
+    pub fn after_submit(&mut self) {
+        if self.readback == 1 {
+            self.readback = 2;
+            self.mapped.store(0, Ordering::Release);
+            let m = self.mapped.clone();
+            self.cover_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                 m.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release);
             });
-        }))
+        }
+        self.active = false;
     }
 
-    /// No clouds this frame: forget the cover.
+    /// No clouds this frame: forget the cover, free sized targets, and reset any stuck readback.
     pub fn idle(&mut self) {
         self.active = false;
         self.have_cover = false;
         self.cover = 1.0;
         self.target = 1.0;
+        self.sized = None;
+        if self.readback != 0 {
+            if self.readback == 2 && self.mapped.load(Ordering::Acquire) != 2 {
+                self.cover_buf.unmap();
+            }
+            self.readback = 0;
+            self.mapped = Default::default();
+        }
     }
 }
 

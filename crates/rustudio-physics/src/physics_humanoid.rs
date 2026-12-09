@@ -33,9 +33,6 @@ pub struct HumPart {
     /// The part's mass, centre and inertia in the collider's frame. The
     /// collider itself is massless: see `humanoid_rest_mass`.
     mp: rp::MassProperties,
-    /// Part box dimensions (clamped ≥ 0.05) and true volume for water buoyancy/drag.
-    size: Vec3,
-    volume: f32,
 }
 
 /// The controller's per-step half and what it needs between frames.
@@ -51,6 +48,9 @@ pub struct HumCtl {
     /// The timestep arbiter's level: 1 = a solve every 240 Hz
     /// tick, 2 = every 2nd.
     pub level: u8,
+    /// Swimming: the velocity the measured swim law holds (no water
+    /// buoyancy in this physics; play_humanoid.rs).
+    pub swim: Option<Vec3>,
 }
 
 pub struct HumBody {
@@ -361,13 +361,18 @@ pub struct Hums {
     /// (`set_owned_movers`): under RUSTUDIO_SOLVER=studio they push through
     /// `apply_movers` (the solver's force item is built from the server's copy).
     pub(super) owned_movers: HashSet<Ref>,
-    /// The assemblies the last `add_owned_movers` found its client simulates
-    /// (`owned_joint_edits` reposes their parts from the client's joints).
-    pub(super) owned_asms: Vec<u32>,
     /// RUSTUDIO_SOLVER=studio: those movers' connector descriptions read from the client
     /// document (the owner's DataModel drives the connector, T13 / movement-nova), and
     /// the client part → server part map `studio_desc` resolves their attachments with.
     pub(super) owned_descs: HashMap<Ref, crate::solver::joints::instance::Desc>,
+    /// Joint constraints (HingeConstraint, CylindricalConstraint, etc.) on a client-owned
+    /// mechanism that a LocalScript (e.g. A-Chassis) has edited on the client document.
+    pub(super) client_driven_joints: HashSet<Ref>,
+    /// Last seen client-document values of `JOINT_CLIENT_PROPS` per server joint Ref,
+    /// so server-side `apply_vehicle_seats` writes are never misclassified as client edits.
+    pub(super) last_client_joint_props: HashMap<Ref, Vec<Option<rbx_dom_weak::types::Variant>>>,
+    /// Rapier joint data built from the client document for `client_driven_joints`.
+    pub(super) owned_rapier_joints: HashMap<Ref, (rp::GenericJoint, rp::RigidBodyHandle, rp::RigidBodyHandle, Vec<f32>)>,
     pub(super) desc_remap: HashMap<Ref, Ref>,
     /// The ownership boundary (`set_ownership_split`): each collider's side,
     /// and the stand-ins by the body they copy.
@@ -382,28 +387,14 @@ pub struct Hums {
     /// RUSTUDIO_SOLVER=studio, `RUSTUDIO_REPL=interp` (default): the receiving side's
     /// interpolation buffer of each copied body (`Repl`).
     pub(super) repl: HashMap<rp::RigidBodyHandle, Repl>,
-    /// `humanoid_touching`'s answer for each (character part, other)
-    /// collider pair it asked about on its last call, with what the answer
-    /// was worked out from: asked again with every input the same, it is
-    /// the same answer.
-    touch_memo: rustc_hash::FxHashMap<(rp::ColliderHandle, rp::ColliderHandle), TouchMemo>,
-    touch_call: u64,
-}
-
-/// One `Hums::touch_memo` answer: both colliders' poses (bit for bit) and
-/// shapes (held, so no other shape takes their address), whether the part
-/// was a sensor, and the call that last asked.
-struct TouchMemo {
-    poses: [[u32; 7]; 2],
-    shapes: [rapier3d::parry::shape::SharedShape; 2],
-    sensor: bool,
-    touching: bool,
-    call: u64,
-}
-
-fn pose_bits(p: &rp::Pose) -> [u32; 7] {
-    let (t, r) = (p.translation, p.rotation);
-    [t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f32::to_bits)
+    /// Cached Workspace.FluidForces == Experimental (`sync_fluid_forces`).
+    pub(super) fluid_forces_enabled: bool,
+    /// Cached Workspace.AirDensity (studs/mass density; default 0.0012 when unset).
+    pub(super) air_density: f32,
+    /// Cached Workspace.GlobalWind (studs/s).
+    pub(super) global_wind: Vec3,
+    /// Dynamic non-humanoid parts with BasePart.EnableFluidForces == true (`sync_fluid_forces`).
+    pub(super) fluid_parts: HashSet<Ref>,
 }
 
 impl Hums {
@@ -421,6 +412,10 @@ impl Hums {
         self.ghosts.clear();
         self.history.clear();
         self.repl.clear();
+        self.fluid_parts.clear();
+        self.client_driven_joints.clear();
+        self.last_client_joint_props.clear();
+        self.owned_rapier_joints.clear();
     }
 }
 
@@ -777,9 +772,7 @@ impl Physics {
             }
             self.register_collider(c, *r);
             self.hums.of_part.insert(*r, model);
-            let size = sig.size.max(Vec3::splat(0.05));
-            let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
-            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
+            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp });
         }
         let total = list
             .iter()
@@ -823,14 +816,43 @@ impl Physics {
             sig.fidelity.hash(&mut h);
             sig.mesh.as_deref().hash(&mut h);
             // A mesh that hasn't loaded yet stands in as its box (or an
-            // interim hull): the shape's kind and "more to come" tell.
-            let (b, _, pending) = collider(&sig);
-            std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
+            // interim hull): check lightweight cache status without constructing
+            // a Rapier SharedShape / convex hull every frame.
+            let (shape_tag, hull_count, pending) = Self::humanoid_mesh_shape_sig(&sig);
+            shape_tag.hash(&mut h);
+            hull_count.hash(&mut h);
             pending.hash(&mut h);
+            sig.collide.hash(&mut h);
+            sig.pieces.hash(&mut h);
             part_mass(doc, *r).mass.to_bits().hash(&mut h);
             matches!(doc.prop(*r, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Lightweight mesh-collision signature for `humanoid_sig` that never allocates
+    /// a Rapier `SharedShape` or runs `touch_hull` on every frame.
+    fn humanoid_mesh_shape_sig(sig: &Sig) -> (u8, usize, bool) {
+        use crate::collision::{self as col, Lookup};
+        if sig.mesh.is_none() || sig.fidelity == col::FIDELITY_BOX {
+            return (0, 0, false);
+        }
+        if sig.pieces != 0 {
+            return (1, sig.pieces as usize, false);
+        }
+        let Some(id) = sig.mesh.as_deref() else {
+            return (0, 0, false);
+        };
+        let fid = if !sig.collide && !sig.anchored {
+            col::FIDELITY_HULL
+        } else {
+            sig.fidelity
+        };
+        match col::hulls(id, fid) {
+            Lookup::Pending => (2, 0, true),
+            Lookup::Ready(hulls) => (3, hulls.len(), false),
+            Lookup::Unavailable => (4, 0, false),
+        }
     }
 
     /// The character's body (a new one each time it is built).
@@ -876,9 +898,6 @@ impl Physics {
             // Stored pieces (PhysicalConfigData) and a Box fidelity don't wait.
             if sig.pieces != 0 || sig.fidelity == col::FIDELITY_BOX {
                 continue;
-            }
-            if inst.class != "MeshPart" {
-                return false;
             }
             let fid = if !sig.collide && !sig.anchored { col::FIDELITY_HULL } else { sig.fidelity };
             if !matches!(col::hulls(id, fid), Lookup::Ready(_)) {
@@ -938,24 +957,10 @@ impl Physics {
     /// with the server bodies' stand-ins and they with its stand-in
     /// (`OwnerHooks`), never with each other directly.
     pub fn set_ownership_split(&mut self, client: Option<Ref>, server: &[Ref]) {
-        let slice: &[Ref] = match &client {
-            Some(c) => std::slice::from_ref(c),
-            None => &[],
-        };
-        self.set_ownership_split_multi(slice, server);
-    }
-
-    pub fn set_ownership_split_multi(&mut self, clients: &[Ref], server: &[Ref]) {
         let mut want: HashMap<rp::RigidBodyHandle, OwnRole> = HashMap::default();
-        if !server.is_empty() && !clients.is_empty() {
-            let mut any_client = false;
-            for c in clients {
-                if let Some(h) = self.hums.by_model.get(c) {
-                    want.insert(h.body, OwnRole::GhostOfClient);
-                    any_client = true;
-                }
-            }
-            if any_client {
+        if !server.is_empty() {
+            if let Some(h) = client.and_then(|m| self.hums.by_model.get(&m)) {
+                want.insert(h.body, OwnRole::GhostOfClient);
                 for m in server {
                     if let Some(h) = self.hums.by_model.get(m) {
                         want.insert(h.body, OwnRole::GhostOfServer);
@@ -1205,26 +1210,26 @@ impl Physics {
         }
     }
 
-    /// Each of the character's colliders takes the CollisionGroup its part
-    /// has now (`groups`: part, group name). Roblox filters a character's
-    /// collisions part by part, by each part's own group [documented:
-    /// BasePart.CollisionGroup], and a game moves its characters between
-    /// groups as they play (a car game's passengers into a group its car
-    /// bodies don't collide with, and back once they are out). The body kept
-    /// the groups its parts had when it was built: a passenger getting out
-    /// of a moving car still collided with the body around its seat, was
-    /// pressed into the road and left lying there under the car.
-    pub fn sync_humanoid_groups<'a>(&mut self, model: Ref, groups: impl IntoIterator<Item = (Ref, &'a str)>) {
-        let Some(h) = self.hums.by_model.get(&model) else { return };
-        let colliders: Vec<(Ref, rp::ColliderHandle)> = h.parts.iter().map(|p| (p.part, p.collider)).collect();
-        for (r, name) in groups {
-            let Some(&(_, c)) = colliders.iter().find(|(p, _)| *p == r) else { continue };
-            let g = self.interaction(name);
-            let Some(col) = self.world.colliders.get_mut(c) else { continue };
-            if col.collision_groups() != g {
-                col.set_collision_groups(g);
-                if let Some(sv) = self.studio.as_mut() {
-                    sv.support_changed(c);
+    /// Syncs Workspace fluid/aerodynamics settings (`FluidForces`, `AirDensity`,
+    /// `GlobalWind`) and per-part `EnableFluidForces` flags for dynamic assemblies.
+    pub fn sync_fluid_forces(&mut self, doc: &Document) {
+        let Some(ws) = doc.workspace() else {
+            self.hums.fluid_forces_enabled = false;
+            self.hums.air_density = 0.0;
+            self.hums.global_wind = Vec3::ZERO;
+            self.hums.fluid_parts.clear();
+            return;
+        };
+        self.hums.fluid_forces_enabled = enum_u32(doc.prop(ws, "FluidForces")) == Some(1);
+        self.hums.air_density = f32_of(doc.prop(ws, "AirDensity")).unwrap_or(0.0012).max(0.0);
+        self.hums.global_wind = vec3_of(doc.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
+        self.hums.fluid_parts.clear();
+        if self.hums.fluid_forces_enabled {
+            for a in self.asms.values() {
+                for &r in &a.parts {
+                    if !matches!(doc.prop(r, "EnableFluidForces"), Some(Variant::Bool(false))) {
+                        self.hums.fluid_parts.insert(r);
+                    }
                 }
             }
         }
@@ -1235,6 +1240,7 @@ impl Physics {
     /// left its assembly standing at the spawn, unseen, and the new
     /// character was thrown off it.
     pub fn prune_humanoids(&mut self, doc: &Document) {
+        self.sync_fluid_forces(doc);
         let Some(ws) = doc.workspace() else { return };
         let gone: Vec<Ref> = self.hums.by_model.keys().copied().filter(|m| !doc.exists(*m) || !doc.is_ancestor(ws, *m)).collect();
         for m in gone {
@@ -1325,20 +1331,6 @@ impl Physics {
         match self.hums.by_model.get(&model)?.shown {
             Some(s) => Some(s),
             None => self.humanoid_root_now(model),
-        }
-    }
-
-    /// `humanoid_root` as it is drawn and published: between two solves of
-    /// the assembly's level, the pose that far along its last solve (Roblox's
-    /// interpolateAfterPhysics; solver `shown_pose`). The body steps on from
-    /// `humanoid_root`.
-    pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
-        let (xf, v, w) = self.humanoid_root(model)?;
-        let body = self.hums.by_model.get(&model)?.body;
-        let rot = glam::Quat::from_mat3(&xf.rot).normalize();
-        match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
-            Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
-            None => Some((xf, v, w)),
         }
     }
 
@@ -1917,23 +1909,30 @@ impl Physics {
             // one world tick. An adaptive body may integrate it over several
             // ticks at once, so a rigid correction can overshoot and grow.
             // Use the same solver rows as for server-created constraints.
+            // The legacy movers too (Roblox: LBG's Savage Fangs, a LocalScript's
+            // BodyPosition P 160 D 22 then a BodyVelocity of 44 studs/s on its
+            // own HumanoidRootPart): as rows they move the character the way
+            // Studio's do (the BodyPosition a spring on the assembly, the
+            // BodyVelocity reaching its speed within MaxForce), where the
+            // fallback's force fought the Humanoid's own floor control, which
+            // closes any velocity it did not ask for at up to its friction
+            // acceleration: the character slid at 33 of 44 studs/s.
             if self.studio.is_some()
                 && matches!(
                     m.law,
                     Law::LinearVelocity { .. }
                         | Law::AlignOrientation { .. }
-                        | Law::AlignPosition { .. }
                         | Law::BodyVelocity { .. }
-                        | Law::BodyGyro { .. }
                         | Law::BodyPosition { .. }
+                        | Law::BodyGyro { .. }
                         | Law::BodyAngularVelocity { .. }
-                        | Law::Force { .. }
                 )
             {
-                self.hums.desc_remap.insert(m.part, sp);
                 let parts = [m.att0, m.att1].into_iter().flatten()
                     .filter_map(|a| rustudio_core::body::attachment_part(cd, a));
                 self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));
+                // (a legacy mover's end is its parent part: `mover_end`)
+                self.hums.desc_remap.insert(m.part, sp);
                 let desc = self.studio_desc(cd, cws, r);
                 self.hums.desc_remap.clear();
                 if let Some(desc) = desc {
@@ -1963,77 +1962,69 @@ impl Physics {
         }
     }
 
-    /// Clears all per-frame client-owned / foreign movers before populating
-    /// movers from one or more clients (`add_owned_movers` + `set_client_movers`).
-    pub fn clear_client_movers(&mut self) {
-        self.hums.owned_movers.clear();
-        self.hums.owned_descs.clear();
-        self.hums.foreign.clear();
-        self.hums.foreign_descs.clear();
-        self.hums.foreign_att.clear();
-        self.hums.owned_asms.clear();
-    }
-
     /// Assemblies the player's client simulates (SetNetworkOwner(player),
     /// the vehicle it sits in): their movers act with the values the client
     /// has, as in Studio, where the owner's own DataModel drives them (probe
     /// T13: the LocalScript sets the vehicle's VectorForce.Force; the server
     /// never sees it, and the vehicle accelerates at F / m all the same).
-    pub fn set_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
-        self.clear_client_movers();
-        self.add_owned_movers(cd, s2c, c2s, owned);
-    }
-
-    /// Appends one client's owned-assembly movers without clearing earlier
-    /// clients' movers (used in multi-client Play after `clear_client_movers`).
-    /// `owned_joint_edits` then reposes this client's assemblies.
-    pub fn add_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
-        self.hums.owned_asms.clear();
+    pub fn set_owned_movers(
+        &mut self,
+        server: &Document,
+        cd: &Document,
+        s2c: &rustudio_core::RefMap,
+        c2s: &rustudio_core::RefMap,
+        owned: &[Ref],
+    ) {
+        self.hums.owned_movers.clear();
+        self.hums.owned_descs.clear();
+        self.hums.owned_rapier_joints.clear();
+        self.hums.foreign.clear();
+        self.hums.foreign_descs.clear();
+        self.hums.foreign_att.clear();
         if owned.is_empty() {
+            self.hums.client_driven_joints.clear();
+            self.hums.last_client_joint_props.clear();
             return;
         }
         let Some(cws) = cd.workspace() else { return };
         let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
         if asms.is_empty() {
+            self.hums.client_driven_joints.clear();
+            self.hums.last_client_joint_props.clear();
             return;
         }
-        // The joint constraints, with their attachments' parts (client, server).
-        let cons: Vec<(Ref, Ref, Vec<(Ref, Ref)>)> = self
-            .joint_cons
-            .iter()
-            .filter_map(|r| s2c.get(r).map(|c| (*r, *c)))
-            .map(|(r, cr)| {
-                let parts = ["Attachment0", "Attachment1"]
-                    .iter()
-                    .filter_map(|n| match cd.prop(cr, n) {
-                        Some(Variant::Ref(a)) if !a.is_none() => cd.dom.get_by_ref(a).map(|i| i.parent()),
-                        _ => None,
-                    })
-                    .filter_map(|cp| c2s.get(&cp).map(|sp| (cp, *sp)))
-                    .collect();
-                (r, cr, parts)
-            })
-            .collect();
-        // Ownership goes by mechanism, the assemblies constraints join (a
-        // car's wheels on their hinges, the knuckles its servos turn): Roblox
-        // gives a whole network ownership unit one owner [verified: matches
-        // Roblox; the mechanism as the unit is an inference].
-        // Only moving assemblies: a hinge to an anchored part ends the unit.
-        let asm_of = |sp: &Ref| {
-            self.parts
-                .get(sp)
-                .and_then(|p| p.asm)
-                .filter(|a| self.asms.get(a).and_then(|x| self.world.bodies.get(x.body)).is_some_and(|b| b.is_dynamic()))
-        };
-        loop {
-            let before = asms.len();
-            for (_, _, parts) in &cons {
-                if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
-                    asms.extend(parts.iter().filter_map(|(_, sp)| asm_of(sp)));
+        // Expand ownership across connected joint constraints (wheels, steering
+        // knuckles, suspension arms) so the whole vehicle mechanism is included.
+        if !self.joint_cons.is_empty() {
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            for &r in &self.joint_cons {
+                let (Some(a0), Some(a1)) = (ref_prop(server, r, "Attachment0"), ref_prop(server, r, "Attachment1")) else {
+                    continue;
+                };
+                let (Some(p0), Some(p1)) = (attachment_part(server, a0), attachment_part(server, a1)) else {
+                    continue;
+                };
+                if let (Some(m0), Some(m1)) = (
+                    self.parts.get(&p0).and_then(|p| p.asm),
+                    self.parts.get(&p1).and_then(|p| p.asm),
+                ) {
+                    if m0 != m1 {
+                        edges.push((m0, m1));
+                    }
                 }
             }
-            if asms.len() == before {
-                break;
+            for _ in 0..4 {
+                let mut grew = false;
+                for &(m0, m1) in &edges {
+                    if asms.contains(&m0) && asms.insert(m1) {
+                        grew = true;
+                    } else if asms.contains(&m1) && asms.insert(m0) {
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
             }
         }
         let list: Vec<Ref> = self
@@ -2042,7 +2033,6 @@ impl Physics {
             .filter(|(_, m)| self.parts.get(&m.part).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
             .map(|(r, _)| *r)
             .collect();
-        let mut added: Vec<Ref> = Vec::new();
         for r in list {
             let Some(cr) = s2c.get(&r) else { continue };
             let Some(mut m) = read_mover(cd, cws, *cr) else { continue };
@@ -2060,12 +2050,12 @@ impl Physics {
             if ok {
                 self.movers.insert(r, m);
                 self.hums.owned_movers.insert(r);
-                added.push(r);
             }
         }
         // The solver's connector for each, from the client's values (studio_constraints).
         if self.studio.is_some() {
-            for r in added {
+            let owned: Vec<Ref> = self.hums.owned_movers.iter().copied().collect();
+            for r in owned {
                 let Some(cr) = s2c.get(&r).copied() else { continue };
                 self.hums.desc_remap.clear();
                 let parts = ["Attachment0", "Attachment1"]
@@ -2087,26 +2077,6 @@ impl Physics {
             }
             self.hums.desc_remap.clear();
         }
-        // Joint constraints on the unit act with the client's values too: a
-        // LocalScript driving its car's HingeConstraint motors and servos
-        // (AngularVelocity, TargetAngle) moves the car for everyone as its
-        // owner, though the server never hears the values (the owner steps
-        // its mechanism from its own DataModel, as with the movers above).
-        if self.studio.is_some() {
-            for (r, cr, parts) in cons {
-                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))) {
-                    continue;
-                }
-                self.hums.desc_remap.clear();
-                self.hums.desc_remap.extend(parts);
-                if let Some(d) = self.studio_desc(cd, cws, cr) {
-                    self.hums.owned_movers.insert(r);
-                    self.hums.owned_descs.insert(r, d);
-                }
-            }
-            self.hums.desc_remap.clear();
-        }
-        self.hums.owned_asms = asms.iter().copied().collect();
         // Movers created on the client (only in `cd`, not replicated from the
         // server) on any part of an assembly this player owns (e.g. a LocalScript
         // putting BodyThrust / BodyVelocity / BodyAngularVelocity on a car).
@@ -2168,45 +2138,86 @@ impl Physics {
                 }
             }
         }
-    }
-
-    /// Rigid joints (Weld, Motor6D, …) inside the assemblies this player's client
-    /// simulates hold their parts where the client's C0 / C1 / Transform put them:
-    /// the owner steps its mechanism from its own DataModel, so a LocalScript
-    /// turning its car's front wheels by a weld's C1 (a steering knuckle) turns
-    /// the wheels' constraint frames for everyone, though the server's weld never
-    /// changes [inferred: the owner simulates from its own values, as with the
-    /// movers and joint constraints above]. Called after that client's `add_owned_movers`.
-    pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
-        let asms = self.hums.owned_asms.clone();
-        for asm in asms {
-            let Some(parts) = self.asms.get(&asm).map(|a| a.parts.clone()) else { continue };
-            let mut edges: HashMap<Ref, rp::Pose> = HashMap::default();
-            for p in &parts {
-                let Some(js) = self.adj.get(p) else { continue };
-                for &j in js {
-                    let Some(&(p0, p1)) = self.joints.get(&j) else { continue };
-                    if p0 != *p {
-                        continue;
-                    }
-                    let local = |r: Ref| self.parts.get(&r).filter(|x| x.asm == Some(asm)).map(|x| x.local);
-                    let (Some(l0), Some(l1)) = (local(p0), local(p1)) else { continue };
-                    let Some(&cj) = s2c.get(&j) else { continue };
-                    let Some((cp0, cp1, c0, c1)) = joint_frames(cd, cj) else { continue };
-                    if c2s.get(&cp0) != Some(&p0) || c2s.get(&cp1) != Some(&p1) {
-                        continue;
-                    }
-                    let edge = pose(&c0) * joint_transform_pose(cd, cj) * pose(&c1).inverse();
-                    let now = l0.inverse() * l1;
-                    if (edge.translation - now.translation).length_squared() > 1e-8 || edge.rotation.dot(now.rotation).abs() < 1.0 - 1e-7 {
-                        edges.insert(j, edge);
+        // Joint constraints (HingeConstraint, CylindricalConstraint, etc.) on
+        // client-owned mechanisms whose motor/servo/spring properties a LocalScript
+        // (e.g. A-Chassis or mobile car scripts) edited on the client document.
+        const JOINT_CLIENT_PROPS: [&str; 18] = [
+            "Enabled",
+            "ActuatorType",
+            "AngularActuatorType",
+            "AngularVelocity",
+            "MotorMaxTorque",
+            "MotorMaxAcceleration",
+            "MotorMaxAngularAcceleration",
+            "TargetAngle",
+            "ServoMaxTorque",
+            "AngularResponsiveness",
+            "Velocity",
+            "MotorMaxForce",
+            "TargetPosition",
+            "ServoMaxForce",
+            "LinearResponsiveness",
+            "Stiffness",
+            "Damping",
+            "FreeLength",
+        ];
+        let mut owned_joint_refs: HashSet<Ref> = HashSet::default();
+        let joint_list: Vec<Ref> = self.joint_cons.iter().copied().collect();
+        for r in joint_list {
+            let (Some(a0), Some(a1)) = (ref_prop(server, r, "Attachment0"), ref_prop(server, r, "Attachment1")) else {
+                continue;
+            };
+            let (Some(p0), Some(p1)) = (attachment_part(server, a0), attachment_part(server, a1)) else {
+                continue;
+            };
+            let in_owned = self.parts.get(&p0).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))
+                || self.parts.get(&p1).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a));
+            if !in_owned {
+                continue;
+            }
+            owned_joint_refs.insert(r);
+            let Some(&cr) = s2c.get(&r) else { continue };
+            let cur_client: Vec<Option<rbx_dom_weak::types::Variant>> =
+                JOINT_CLIENT_PROPS.iter().map(|&k| cd.prop(cr, k)).collect();
+            let client_edited = match self.hums.last_client_joint_props.get(&r) {
+                Some(prev) => *prev != cur_client,
+                None => false,
+            };
+            self.hums.last_client_joint_props.insert(r, cur_client);
+            if client_edited {
+                self.hums.client_driven_joints.insert(r);
+            }
+            if !self.hums.client_driven_joints.contains(&r) {
+                continue;
+            }
+            self.hums.owned_movers.insert(r);
+            self.hums.desc_remap.clear();
+            for n in ["Attachment0", "Attachment1"] {
+                if let Some(rbx_dom_weak::types::Variant::Ref(a)) = cd.prop(cr, n) {
+                    if !a.is_none() {
+                        if let Some(ap) = cd.dom.get_by_ref(a).map(|i| i.parent()) {
+                            if let Some(&sap) = c2s.get(&ap) {
+                                self.hums.desc_remap.insert(ap, sap);
+                            }
+                        }
                     }
                 }
             }
-            if !edges.is_empty() {
-                self.repose_assembly_with(server, asm, &HashSet::default(), &edges);
+            if self.studio.is_some() {
+                if let Some(d) = self.studio_desc(cd, cws, cr) {
+                    self.hums.owned_descs.insert(r, d);
+                }
+            } else if bool_prop(cd, cr, "Enabled", true) {
+                if let Some(class) = cd.class_of(cr) {
+                    if let Some(jd) = self.joint_data(cd, cr, &class) {
+                        self.hums.owned_rapier_joints.insert(r, jd);
+                    }
+                }
             }
+            self.hums.desc_remap.clear();
         }
+        self.hums.client_driven_joints.retain(|r| owned_joint_refs.contains(r));
+        self.hums.last_client_joint_props.retain(|r, _| owned_joint_refs.contains(r));
     }
 
     /// An Anchored HumanoidRootPart holds the character where its root is
@@ -2257,10 +2268,7 @@ impl Physics {
 
     /// Sitting is a weld into the seat's assembly (SPEC §3): on an anchored
     /// seat the character is held where the SeatWeld puts its root; on a
-    /// loose one a fixed joint makes the two move as one. A character welded
-    /// to a loose part whose assembly it joins is held the same way (the
-    /// player's `weld_hold`), held while that part isn't dynamic here (a car
-    /// another machine simulates, moved by its states).
+    /// loose one a fixed joint makes the two move as one.
     pub fn seat_humanoid(&mut self, model: Ref, seat: Option<(Ref, Xform)>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
         let body = hb.body;
@@ -2360,11 +2368,8 @@ impl Physics {
 
     /// The character's current part pairs (Touched, seats). The small contact
     /// margin keeps a resting collision alive when the solver separates its shapes.
-    pub fn humanoid_touching(&mut self, model: Ref) -> HashSet<(Ref, Ref)> {
-        let Hums { by_model, touch_memo, touch_call, .. } = &mut self.hums;
-        let Some(h) = by_model.get(&model) else { return HashSet::default() };
-        *touch_call += 1;
-        let call = *touch_call;
+    pub fn humanoid_touching(&self, model: Ref) -> HashSet<(Ref, Ref)> {
+        let Some(h) = self.hums.by_model.get(&model) else { return HashSet::default() };
         let own: HashSet<rp::ColliderHandle> = h.parts.iter().map(|p| p.collider).collect();
         let qp = self.world.query_pipeline();
         let mut out: HashSet<(Ref, Ref)> = HashSet::default();
@@ -2372,56 +2377,26 @@ impl Physics {
             let Some(c) = self.world.colliders.get(p.collider) else { continue };
             let aabb = rapier3d::parry::bounding_volume::BoundingVolume::loosened(&c.compute_aabb(), 0.1);
             let half = (aabb.maxs - aabb.mins) * 0.5;
-            let centre = rp::Pose::from_translation((aabb.maxs + aabb.mins) * 0.5);
+            let centre = (aabb.maxs + aabb.mins) * 0.5;
             let probe = rp::Cuboid::new(half);
-            let sensor = c.is_sensor();
-            // What overlaps the part's AABB grown by 0.1 (the probe box, by
-            // its own AABB as `intersect_shape` reads it)…
-            for (hd, other) in qp.intersect_aabb_conservative(rapier3d::parry::shape::Shape::compute_aabb(&probe, &centre)) {
+            for (hd, _) in qp.intersect_shape(rp::Pose::from_translation(centre), &probe) {
                 if own.contains(&hd) {
                     continue;
                 }
-                let poses = [pose_bits(c.position()), pose_bits(other.position())];
-                let memo = touch_memo.get_mut(&(p.collider, hd)).filter(|m| {
-                    m.poses == poses
-                        && m.sensor == sensor
-                        && std::sync::Arc::ptr_eq(&m.shapes[0].0, &c.shared_shape().0)
-                        && std::sync::Arc::ptr_eq(&m.shapes[1].0, &other.shared_shape().0)
-                });
-                let touching = match memo {
-                    Some(m) => {
-                        m.call = call;
-                        m.touching
-                    }
-                    None => {
-                        // The AABB is coarse: keep what the part's own shape is
-                        // within 0.1 of (a resting contact keeps a small gap). A
-                        // part that doesn't collide (a limb the animation swings)
-                        // touches only what it overlaps: Studio's walking character
-                        // is seated by its leg entering a 2-stud seat, not by the
-                        // hand that swings past 0.12 beside it two frames earlier
-                        // (probe T12; the limbs' reach is the same in both, frame by
-                        // frame).
-                        let slack = if sensor { 0.0 } else { 0.1 };
-                        let close = rapier3d::parry::query::distance(c.position(), c.shape(), other.position(), other.shape())
-                            .map(|d| d.distance <= slack)
-                            .unwrap_or(true);
-                        // … and whose shape the probe box meets (`intersect_shape`'s
-                        // exact test, asked only of what is close: most candidates
-                        // are not, and are answered by the distance alone).
-                        let touching = close
-                            && qp
-                                .dispatcher
-                                .intersection_test(&centre.inv_mul(other.position()), &probe, other.shape())
-                                .is_ok_and(|hit| hit.intersecting);
-                        touch_memo.insert(
-                            (p.collider, hd),
-                            TouchMemo { poses, shapes: [c.shared_shape().clone(), other.shared_shape().clone()], sensor, touching, call },
-                        );
-                        touching
-                    }
-                };
-                if touching {
+                // The AABB is coarse: keep what the part's own shape is
+                // within 0.1 of (a resting contact keeps a small gap). A
+                // part that doesn't collide (a limb the animation swings)
+                // touches only what it overlaps: Studio's walking character
+                // is seated by its leg entering a 2-stud seat, not by the
+                // hand that swings past 0.12 beside it two frames earlier
+                // (probe T12; the limbs' reach is the same in both, frame by
+                // frame).
+                let Some(other) = self.world.colliders.get(hd) else { continue };
+                let slack = if c.is_sensor() { 0.0 } else { 0.1 };
+                let close = rapier3d::parry::query::distance(c.position(), c.shape(), other.position(), other.shape())
+                    .map(|d| d.distance <= slack)
+                    .unwrap_or(true);
+                if close {
                     if let Some(r) = self.by_collider.get(&hd) {
                         if *r != p.part {
                             out.insert((p.part, *r));
@@ -2430,7 +2405,6 @@ impl Physics {
                 }
             }
         }
-        touch_memo.retain(|_, m| m.call == call);
         out
     }
 
@@ -2520,6 +2494,213 @@ impl Physics {
         self.humanoid_body_input(model, false)
     }
 
+    /// Whether an active `BodyVelocity` or `LinearVelocity` mover drives this
+    /// character's root assembly along world `[X, Z]` with nonzero horizontal `MaxForce`.
+    fn humanoid_vel_mover_xz(&self, body: rp::RigidBodyHandle) -> [bool; 2] {
+        let mut xz = [false, false];
+        let eps = crate::humanoid::EPS;
+        let eps2 = eps * eps;
+        let mark_law = |law: &Law, xz: &mut [bool; 2]| match law {
+            Law::BodyVelocity { max, .. } => {
+                if max.x.abs() > eps {
+                    xz[0] = true;
+                }
+                if max.z.abs() > eps {
+                    xz[1] = true;
+                }
+            }
+            Law::LinearVelocity { mode, line, t1, t2, planar_max, frame, limit, .. } => {
+                let world = matches!(frame, Frame::World);
+                let (has_x, has_z) = match limit {
+                    Limit::None => (true, true),
+                    Limit::Magnitude(f) => {
+                        let on = f.abs() > eps;
+                        (on, on)
+                    }
+                    Limit::PerAxis(v, _) => {
+                        if world {
+                            (v.x.abs() > eps, v.z.abs() > eps)
+                        } else {
+                            let on = v.x.abs() > eps || v.y.abs() > eps || v.z.abs() > eps;
+                            (on, on)
+                        }
+                    }
+                };
+                match mode {
+                    0 => {
+                        if has_x || has_z {
+                            if world {
+                                if line.x.abs() > eps {
+                                    xz[0] = true;
+                                }
+                                if line.z.abs() > eps {
+                                    xz[1] = true;
+                                }
+                            } else if line.length_squared() > eps2 {
+                                xz[0] = true;
+                                xz[1] = true;
+                            }
+                        }
+                    }
+                    1 => {
+                        let on = match planar_max {
+                            Some(pm) => pm[0].abs() > eps || pm[1].abs() > eps,
+                            None => has_x || has_z,
+                        };
+                        if on {
+                            if world {
+                                if t1.x.abs() > eps || t2.x.abs() > eps {
+                                    xz[0] = true;
+                                }
+                                if t1.z.abs() > eps || t2.z.abs() > eps {
+                                    xz[1] = true;
+                                }
+                            } else {
+                                xz[0] = true;
+                                xz[1] = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        if has_x {
+                            xz[0] = true;
+                        }
+                        if has_z {
+                            xz[1] = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        };
+        let mark_desc = |d: &crate::solver::joints::instance::Desc, xz: &mut [bool; 2]| {
+            if !d.in_world || (d.a.body != Some(body) && d.b.body != Some(body)) {
+                return;
+            }
+            use crate::solver::joints::instance::Class as SClass;
+            match &d.class {
+                SClass::BodyVelocity { max_force, .. } => {
+                    if max_force.x.abs() > eps {
+                        xz[0] = true;
+                    }
+                    if max_force.z.abs() > eps {
+                        xz[1] = true;
+                    }
+                }
+                SClass::LinearVelocity {
+                    mode,
+                    relative_to,
+                    force_limit_mode,
+                    limits,
+                    max_force,
+                    max_axes_force,
+                    line_direction,
+                    max_planar_axes_force,
+                    primary_tangent,
+                    secondary_tangent,
+                    ..
+                } => {
+                    let world = *relative_to == 2;
+                    let (has_x, has_z) = if !*limits {
+                        (true, true)
+                    } else if *force_limit_mode == 0 {
+                        let on = max_force.abs() > eps;
+                        (on, on)
+                    } else if world {
+                        (max_axes_force.x.abs() > eps, max_axes_force.z.abs() > eps)
+                    } else {
+                        let on = max_axes_force.x.abs() > eps
+                            || max_axes_force.y.abs() > eps
+                            || max_axes_force.z.abs() > eps;
+                        (on, on)
+                    };
+                    match mode {
+                        0 => {
+                            if has_x || has_z {
+                                if world {
+                                    if line_direction.x.abs() > eps {
+                                        xz[0] = true;
+                                    }
+                                    if line_direction.z.abs() > eps {
+                                        xz[1] = true;
+                                    }
+                                } else if line_direction.length_squared() > eps2 {
+                                    xz[0] = true;
+                                    xz[1] = true;
+                                }
+                            }
+                        }
+                        1 => {
+                            let on = if !*limits {
+                                true
+                            } else if *force_limit_mode == 1 {
+                                max_planar_axes_force[0].abs() > eps
+                                    || max_planar_axes_force[1].abs() > eps
+                            } else {
+                                max_force.abs() > eps
+                            };
+                            if on {
+                                if world {
+                                    if primary_tangent.x.abs() > eps || secondary_tangent.x.abs() > eps {
+                                        xz[0] = true;
+                                    }
+                                    if primary_tangent.z.abs() > eps || secondary_tangent.z.abs() > eps {
+                                        xz[1] = true;
+                                    }
+                                } else {
+                                    xz[0] = true;
+                                    xz[1] = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            if has_x {
+                                xz[0] = true;
+                            }
+                            if has_z {
+                                xz[1] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        for (r, m) in &self.movers {
+            if self.hums.owned_descs.contains_key(r) {
+                continue;
+            }
+            if self.body_of(m.part) == Some(body) {
+                mark_law(&m.law, &mut xz);
+                if xz == [true, true] {
+                    return xz;
+                }
+            }
+        }
+        for m in self.hums.foreign.values() {
+            if self.body_of(m.part) == Some(body) {
+                mark_law(&m.law, &mut xz);
+                if xz == [true, true] {
+                    return xz;
+                }
+            }
+        }
+        for (_, d) in &self.hums.foreign_descs {
+            mark_desc(d, &mut xz);
+            if xz == [true, true] {
+                return xz;
+            }
+        }
+        for d in self.hums.owned_descs.values() {
+            mark_desc(d, &mut xz);
+            if xz == [true, true] {
+                return xz;
+            }
+        }
+        xz
+    }
+
     /// What Studio's force functions read off the root assembly.
     fn humanoid_body_input(&self, model: Ref, force: bool) -> Option<Body> {
         let h = self.hums.by_model.get(&model)?;
@@ -2548,7 +2729,6 @@ impl Physics {
             fext: fx + Vec3::new(0.0, -mass * self.gravity, 0.0),
             text: tx,
             hrp_up: hrp_xf.rot.y_axis,
-            hrp_back: hrp_xf.rot.z_axis,
             hrp_y: hrp_xf.pos.y,
             gravity: self.gravity,
             contacts: if force && h.ctl.as_ref().is_some_and(|ctl| ctl.hum.needs_force_contacts(xf.pos.y)) {
@@ -2556,136 +2736,8 @@ impl Physics {
             } else {
                 Vec::new()
             },
+            vel_mover_xz: self.humanoid_vel_mover_xz(h.body),
         })
-    }
-
-    /// Terrain water buoyancy and viscosity drag on a character assembly's
-    /// collidable parts, matching Studio's 8-octant box buoyancy model:
-    /// - each collidable (`!is_sensor`) part splits into 8 octants at ±0.25·size;
-    /// - buoyant force per octant = (volume · WATER_DENSITY · g / 8) · submerge;
-    /// - leading-face linear drag per octant = −(0.02 · 4560 / 8) · (0.25 · face_area) · v_local · submerge
-    ///   (summing over 4 leading octants per axis to −11.4 · face_area · v_local).
-    fn humanoid_buoyancy(&self, model: Ref, dt_step: f32) -> (Vec3, Vec3) {
-        const WATER_VISCOSITY: f32 = 0.02;
-        const WATER_DRAG_SCALE: f32 = 4560.0;
-        const DRAG_OCT_K: f32 = -(WATER_VISCOSITY * WATER_DRAG_SCALE / 8.0) * 0.25;
-
-        let Some((t_lo, t_hi)) = self.terrain_bounds else { return (Vec3::ZERO, Vec3::ZERO) };
-        if self.voxels.is_none() || self.gravity.abs() < 1e-6 {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
-        if hb.anchored || hb.seat.is_some() {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let Some(b) = self.world.bodies.get(hb.body) else { return (Vec3::ZERO, Vec3::ZERO) };
-        if !b.is_dynamic() {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let body_pose = *b.position();
-        let com = gv(b.center_of_mass());
-        let v_com = gv(b.linvel());
-        let w = gv(b.angvel());
-        let mass = b.mass();
-        let g = self.gravity;
-        let rho_w = mech::WATER_DENSITY;
-
-        let mut f_buoy = Vec3::ZERO;
-        let mut t_buoy = Vec3::ZERO;
-        let mut f_drag = Vec3::ZERO;
-        let mut t_drag = Vec3::ZERO;
-        let mut any_sub = false;
-
-        for hp in &hb.parts {
-            if hp.volume <= 0.0 {
-                continue;
-            }
-            let Some(c) = self.world.colliders.get(hp.collider) else { continue };
-            if c.is_sensor() {
-                continue;
-            }
-            let p_xf = match c.position_wrt_parent() {
-                Some(local) => xform(&(body_pose * *local * hp.offset.inverse())),
-                None => xform(&(*c.position() * hp.offset.inverse())),
-            };
-            let rot = p_xf.rot;
-            let half = hp.size * 0.5;
-            let ext = Vec3::new(
-                rot.x_axis.x.abs() * half.x + rot.y_axis.x.abs() * half.y + rot.z_axis.x.abs() * half.z,
-                rot.x_axis.y.abs() * half.x + rot.y_axis.y.abs() * half.y + rot.z_axis.y.abs() * half.z,
-                rot.x_axis.z.abs() * half.x + rot.y_axis.z.abs() * half.y + rot.z_axis.z.abs() * half.z,
-            );
-            let lo = p_xf.pos - ext;
-            let hi = p_xf.pos + ext;
-            if hi.x < t_lo.x || lo.x > t_hi.x || hi.y < t_lo.y || lo.y > t_hi.y || hi.z < t_lo.z || lo.z > t_hi.z {
-                continue;
-            }
-
-            let area = Vec3::new(hp.size.y * hp.size.z, hp.size.x * hp.size.z, hp.size.x * hp.size.y);
-            let f_float_oct = hp.volume * rho_w * g / 8.0;
-            let oct_half_h = ext.y * 0.5;
-            let v_part = v_com + w.cross(p_xf.pos - com);
-            let v_local = rot.transpose() * v_part;
-            let has_vel = v_part.length_squared() > 1e-8;
-
-            for ix in [-1.0f32, 1.0] {
-                for iy in [-1.0f32, 1.0] {
-                    for iz in [-1.0f32, 1.0] {
-                        let c_local = Vec3::new(ix * 0.25 * hp.size.x, iy * 0.25 * hp.size.y, iz * 0.25 * hp.size.z);
-                        let p_w = p_xf.pos + rot * c_local;
-                        let sub = self.octant_water_submerge(p_w, oct_half_h);
-                        if sub <= 0.0 {
-                            continue;
-                        }
-                        any_sub = true;
-                        let r = p_w - com;
-                        let fb = Vec3::Y * (f_float_oct * sub);
-                        f_buoy += fb;
-                        t_buoy += r.cross(fb);
-
-                        if has_vel {
-                            let dx = if (v_local.x > 0.0) == (ix > 0.0) { v_local.x * area.x } else { 0.0 };
-                            let dy = if (v_local.y > 0.0) == (iy > 0.0) { v_local.y * area.y } else { 0.0 };
-                            let dz = if (v_local.z > 0.0) == (iz > 0.0) { v_local.z * area.z } else { 0.0 };
-                            let fd = rot * (Vec3::new(dx, dy, dz) * (DRAG_OCT_K * sub));
-                            f_drag += fd;
-                            t_drag += r.cross(fd);
-                        }
-                    }
-                }
-            }
-        }
-
-        if !any_sub {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let dt_safe = dt_step.max(1.0 / 240.0);
-        let max_f_drag = 0.85 * mass * v_com.length() / dt_safe;
-        let f_drag_len = f_drag.length();
-        if f_drag_len > max_f_drag && f_drag_len > 1e-6 {
-            f_drag *= max_f_drag / f_drag_len;
-        }
-        let mp = b.mass_properties().local_mprops;
-        let li = mp.reconstruct_inertia_matrix();
-        let li = Mat3::from_cols(
-            Vec3::new(li.x_axis.x, li.x_axis.y, li.x_axis.z),
-            Vec3::new(li.y_axis.x, li.y_axis.y, li.y_axis.z),
-            Vec3::new(li.z_axis.x, li.z_axis.y, li.z_axis.z),
-        );
-        let rot_b = xform(&body_pose).rot;
-        let inertia = rot_b * li * rot_b.transpose();
-        let max_t_drag = 0.85 * (inertia * w).length() / dt_safe;
-        let t_drag_len = t_drag.length();
-        if t_drag_len > max_t_drag && t_drag_len > 1e-6 {
-            t_drag *= max_t_drag / t_drag_len;
-        }
-        let f_total = f_buoy + f_drag;
-        let t_total = t_buoy + t_drag;
-        if f_total.is_finite() && t_total.is_finite() {
-            (f_total, t_total)
-        } else {
-            (Vec3::ZERO, Vec3::ZERO)
-        }
     }
 
     /// Before each world step: every controlled character's force and
@@ -2730,17 +2782,20 @@ impl Physics {
                 }
                 level = Some(lvl);
             }
+            let Some(body) = self.humanoid_body_input(model, true) else { continue };
+            let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             if let Some(lvl) = level {
-                let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, h * lvl as f32);
-                if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
-                    let e = self.hums.fext.entry(handle).or_default();
-                    e.0 += f_buoy;
-                    e.1 += t_buoy;
-                }
-                let Some(body) = self.humanoid_body_input(model, true) else { continue };
-                let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
                 let Some(ctl) = hb.ctl.as_mut() else { continue };
                 let step = ctl.step;
+                if let Some(v) = ctl.swim {
+                    if let Some(b) = self.world.bodies.get_mut(handle) {
+                        b.set_linvel(rv(v), true);
+                        if b.gravity_scale() != 0.0 {
+                            b.set_gravity_scale(0.0, true);
+                        }
+                    }
+                    continue;
+                }
                 let f = ctl.hum.force(&body, &step, lvl as u32, h);
                 ctl.last = f;
                 if crate::physics::hum_debug() {
@@ -2756,8 +2811,8 @@ impl Physics {
                         let v = gv(b.linvel()) + f.dv;
                         b.set_linvel(rv(v), true);
                     }
-                    b.add_force(rv(f.force + f_buoy), true);
-                    b.add_torque(rv(f.torque + t_buoy), true);
+                    b.add_force(rv(f.force), true);
+                    b.add_torque(rv(f.torque), true);
                     if b.gravity_scale() != 1.0 {
                         b.set_gravity_scale(1.0, true);
                     }
@@ -2832,7 +2887,7 @@ impl Physics {
             // 240 Hz: the solve's tick carries the whole impulse (force and
             // gravity twice) and, afterwards, the second h of motion
             // (`humanoid_solved`). The tick a level rises is such a solve too.
-            let two = lvl == 2 && hb.seat.is_none();
+            let two = lvl == 2 && hb.seat.is_none() && !hb.ctl.as_ref().is_some_and(|c| c.swim.is_some());
             let between = two && !rose && self.steps % 2 != 0;
             hb.span = if between { 0 } else if two { 2 } else { 1 };
             if rose || self.steps % lvl as u64 == 0 {
@@ -2852,18 +2907,18 @@ impl Physics {
             hb.ref_v = self.world.bodies.get(handle).map(|b| (gv(b.linvel()), gv(b.angvel())));
             hb.solve0 = self.world.bodies.get(handle).map(|b| (gv(b.center_of_mass()), quat_of(b.rotation())));
             hb.hits.clear();
-            let scale = if two { 2.0 } else { 1.0 };
-            let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, h * scale);
-            if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
-                let e = self.hums.fext.entry(handle).or_default();
-                e.0 += f_buoy;
-                e.1 += t_buoy;
-            }
-            let Some(body) = self.humanoid_body_input(model, true) else { continue };
-            let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let Some(ctl) = hb.ctl.as_mut() else { continue };
             let step = ctl.step;
-            let f = if two { ctl.hum.force(&body, &step, 2, h) } else { ctl.hum.force(&body, &step, 1, h) };
+            if let Some(v) = ctl.swim {
+                if let Some(b) = self.world.bodies.get_mut(handle) {
+                    b.set_linvel(rv(v), true);
+                    if b.gravity_scale() != 0.0 {
+                        b.set_gravity_scale(0.0, true);
+                    }
+                }
+                continue;
+            }
+            let (f, scale) = if two { (ctl.hum.force(&body, &step, 2, h), 2.0) } else { (ctl.hum.force(&body, &step, 1, h), 1.0) };
             ctl.last = f;
             if crate::physics::hum_debug() {
                 eprintln!(
@@ -2878,8 +2933,8 @@ impl Physics {
                     let v = gv(b.linvel()) + f.dv;
                     b.set_linvel(rv(v), true);
                 }
-                b.add_force(rv((f.force + f_buoy) * scale), true);
-                b.add_torque(rv((f.torque + t_buoy) * scale), true);
+                b.add_force(rv(f.force * scale), true);
+                b.add_torque(rv(f.torque * scale), true);
                 if b.gravity_scale() != scale {
                     b.set_gravity_scale(scale, true);
                 }
@@ -2904,34 +2959,6 @@ impl Physics {
                 }
             }
         }
-        // Uncontrolled character assemblies still experience terrain water buoyancy.
-        if self.voxels.is_some() && self.terrain_bounds.is_some() {
-            let idle: Vec<(Ref, rp::RigidBodyHandle)> = self
-                .hums
-                .by_model
-                .iter()
-                .filter_map(|(&m, hb)| (hb.ctl.is_none() && !hb.anchored && hb.seat.is_none()).then_some((m, hb.body)))
-                .collect();
-            for (model, handle) in idle {
-                let dt_step = if let Some(sv) = self.studio.as_ref() {
-                    let (lvl, own) = sv.next_solve(handle);
-                    if !own {
-                        continue;
-                    }
-                    h * lvl as f32
-                } else {
-                    h
-                };
-                let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, dt_step);
-                if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
-                    if let Some(b) = self.world.bodies.get_mut(handle) {
-                        b.add_force(rv(f_buoy), true);
-                        b.add_torque(rv(t_buoy), true);
-                        self.pushed.insert(handle);
-                    }
-                }
-            }
-        }
         models.clear();
         self.hums.force_models = models;
         // A floor no character has stood on for a while (its level-1 solves span
@@ -2948,6 +2975,174 @@ impl Physics {
             }
         }
         self.hums.fext.clear();
+        self.apply_fluid_forces(h);
+    }
+
+    /// Rigid-body water buoyancy, water drag, and aerodynamic fluid forces
+    /// (`Workspace.FluidForces == Experimental` & `BasePart.EnableFluidForces == true`)
+    /// for unanchored non-humanoid `BasePart` assemblies.
+    fn apply_fluid_forces(&mut self, h: f32) {
+        let has_water = self.voxels.is_some();
+        let aero_on = self.hums.fluid_forces_enabled
+            && self.hums.air_density > 0.0
+            && !self.hums.fluid_parts.is_empty();
+        if (!has_water && !aero_on) || self.asms.is_empty() {
+            return;
+        }
+        // Water density in Roblox physics units (Plastic = 0.7 floats, Concrete = 2.4 sinks).
+        const WATER_DENSITY: f32 = 1.0;
+        const WATER_LIN_DRAG: f32 = 3.0;
+        const WATER_QUAD_CD: f32 = 0.8;
+        const WATER_ANG_DRAG: f32 = 4.0;
+        const AERO_CD: f32 = 1.05;
+        // Conservative max step for adaptive level-4 stability clamp (4 * h = 1/60 s).
+        let dt_stab = (4.0 * h).max(1.0e-4);
+        let gravity = self.gravity;
+        let air_density = self.hums.air_density;
+        let global_wind = self.hums.global_wind;
+
+        let mut forces: Vec<(rp::RigidBodyHandle, Vec3, Vec3)> = Vec::new();
+        for asm in self.asms.values() {
+            let Some(b) = self.world.bodies.get(asm.body) else { continue };
+            if !b.is_dynamic() || b.is_sleeping() {
+                continue;
+            }
+            let body_pose = *b.position();
+            let body_mass = b.mass();
+            if body_mass <= 1.0e-6 {
+                continue;
+            }
+            let com = gv(b.center_of_mass());
+            let mut f_total = Vec3::ZERO;
+            let mut t_total = Vec3::ZERO;
+            let mut f_drag_total = Vec3::ZERO;
+            let mut t_drag_total = Vec3::ZERO;
+            let mut max_rel_speed = 0.0_f32;
+            let mut max_sub_frac = 0.0_f32;
+
+            for &part_ref in &asm.parts {
+                let Some(pb) = self.parts.get(&part_ref) else { continue };
+                let Some(col) = self.world.colliders.get(pb.collider) else { continue };
+                let local_pose = col.position_wrt_parent().copied().unwrap_or(pb.local);
+                let world_pose = body_pose * local_pose;
+                let aabb = col.shape().compute_aabb(&world_pose);
+                let mins = gv(aabb.mins);
+                let maxs = gv(aabb.maxs);
+                let ext = (maxs - mins).max(Vec3::splat(1.0e-3));
+                let center = (mins + maxs) * 0.5;
+                let half_y = (ext.y * 0.5).max(1.0e-3);
+
+                // 1. Water buoyancy & linear water drag.
+                let mut sub_frac = 0.0_f32;
+                if has_water {
+                    let probe_bottom = Vec3::new(center.x, mins.y + half_y.min(0.1), center.z);
+                    let surface_y = self.water_top(probe_bottom).or_else(|| self.water_top(center));
+                    if let Some(water_y) = surface_y {
+                        let depth = (water_y - mins.y).clamp(0.0, 2.0 * half_y);
+                        sub_frac = (depth / (2.0 * half_y)).clamp(0.0, 1.0);
+                        if sub_frac > 0.0 {
+                            max_sub_frac = max_sub_frac.max(sub_frac);
+                            let shape_vol = col.shape().mass_properties(1.0).mass();
+                            let vol = if shape_vol > 1.0e-6 { shape_vol } else { ext.x * ext.y * ext.z };
+                            let submerged_vol = vol * sub_frac;
+                            let buoyancy_pt = Vec3::new(center.x, mins.y + 0.5 * depth, center.z);
+                            let f_buoy = Vec3::new(0.0, submerged_vol * WATER_DENSITY * gravity, 0.0);
+                            f_total += f_buoy;
+                            t_total += (buoyancy_pt - com).cross(f_buoy);
+
+                            let v_pt = gv(b.velocity_at_point(rv(buoyancy_pt)));
+                            let speed = v_pt.length();
+                            if speed > 1.0e-4 {
+                                let dir = v_pt / speed;
+                                let area = ext.y * ext.z * dir.x.abs()
+                                    + ext.x * ext.z * dir.y.abs()
+                                    + ext.x * ext.y * dir.z.abs();
+                                let sub_area = area * sub_frac;
+                                let raw_mag = WATER_LIN_DRAG * submerged_vol * speed
+                                    + 0.5 * WATER_DENSITY * WATER_QUAD_CD * sub_area * speed * speed;
+                                max_rel_speed = max_rel_speed.max(speed);
+                                let f_drag = -dir * raw_mag;
+                                f_drag_total += f_drag;
+                                t_drag_total += (buoyancy_pt - com).cross(f_drag);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Aerodynamics (Workspace.FluidForces == Experimental & BasePart.EnableFluidForces).
+                if aero_on && sub_frac < 1.0 && self.hums.fluid_parts.contains(&part_ref) {
+                    let v_pt = gv(b.velocity_at_point(rv(center)));
+                    let v_rel = v_pt - global_wind;
+                    let speed = v_rel.length();
+                    if speed > 1.0e-4 {
+                        let dir = v_rel / speed;
+                        let area = if let Some(cuboid) = col.shape().as_cuboid() {
+                            let s = gv(cuboid.half_extents) * 2.0;
+                            let rot = xform(&world_pose).rot;
+                            s.y * s.z * rot.x_axis.dot(dir).abs()
+                                + s.x * s.z * rot.y_axis.dot(dir).abs()
+                                + s.x * s.y * rot.z_axis.dot(dir).abs()
+                        } else if let Some(ball) = col.shape().as_ball() {
+                            std::f32::consts::PI * ball.radius * ball.radius
+                        } else {
+                            ext.y * ext.z * dir.x.abs()
+                                + ext.x * ext.z * dir.y.abs()
+                                + ext.x * ext.y * dir.z.abs()
+                        };
+                        let exposed = 1.0 - sub_frac;
+                        let rho = air_density * (-center.y.max(0.0) / 33381.0).exp();
+                        let raw_mag = 0.5 * rho * AERO_CD * area * exposed * speed * speed;
+                        max_rel_speed = max_rel_speed.max(speed);
+                        let f_aero = -dir * raw_mag;
+                        f_drag_total += f_aero;
+                        t_drag_total += (center - com).cross(f_aero);
+                    }
+                }
+            }
+
+            // Clamp total assembly linear drag (not per-part) so multi-part assemblies cannot oscillate/explode.
+            let drag_mag = f_drag_total.length();
+            let max_drag = 0.5 * body_mass * max_rel_speed / dt_stab;
+            if drag_mag > max_drag && drag_mag > 1.0e-6 {
+                let scale = max_drag / drag_mag;
+                f_drag_total *= scale;
+                t_drag_total *= scale;
+            }
+            f_total += f_drag_total;
+            t_total += t_drag_total;
+
+            // Angular water drag damping for submerged assemblies.
+            if max_sub_frac > 0.0 {
+                let w = gv(b.angvel());
+                if w.length_squared() > 1.0e-8 {
+                    let mp = b.mass_properties().local_mprops;
+                    let li = mp.reconstruct_inertia_matrix();
+                    let li = Mat3::from_cols(
+                        Vec3::new(li.x_axis.x, li.x_axis.y, li.x_axis.z),
+                        Vec3::new(li.y_axis.x, li.y_axis.y, li.y_axis.z),
+                        Vec3::new(li.z_axis.x, li.z_axis.y, li.z_axis.z),
+                    );
+                    let rot = xform(&body_pose).rot;
+                    let inertia = rot * li * rot.transpose();
+                    t_total -= inertia * w * (WATER_ANG_DRAG * max_sub_frac);
+                }
+            }
+
+            if (f_total.length_squared() > 1.0e-12 || t_total.length_squared() > 1.0e-12)
+                && f_total.is_finite()
+                && t_total.is_finite()
+            {
+                forces.push((asm.body, f_total, t_total));
+            }
+        }
+
+        for (handle, f, t) in forces {
+            if let Some(b) = self.world.bodies.get_mut(handle) {
+                b.add_force(rv(f), false);
+                b.add_torque(rv(t), false);
+                self.pushed.insert(handle);
+            }
+        }
     }
 
     /// The floor under a character for the controller (Studio via
@@ -2963,26 +3158,6 @@ impl Physics {
         own: &std::collections::HashSet<Ref, S>,
     ) -> Option<(Floor, Option<Ref>)> {
         let f = self.find_floor(root, rot, sh, had_floor, own)?;
-        Some(self.build_humanoid_floor(doc, model, f))
-    }
-
-    /// Floor query with an explicit raycast length (`ControllerPartSensor.SearchDistance`).
-    pub fn humanoid_floor_with_len<S: std::hash::BuildHasher>(
-        &self,
-        doc: &Document,
-        model: Ref,
-        root: Vec3,
-        rot: Quat,
-        sh: &HumShape,
-        len: f32,
-        had_floor: bool,
-        own: &std::collections::HashSet<Ref, S>,
-    ) -> Option<(Floor, Option<Ref>)> {
-        let f = self.find_floor_len(root, rot, sh.root_size, len, had_floor, own)?;
-        Some(self.build_humanoid_floor(doc, model, f))
-    }
-
-    fn build_humanoid_floor(&self, doc: &Document, model: Ref, f: crate::physics::HumFloor) -> (Floor, Option<Ref>) {
         let (v, w) = match f.part {
             Some(p) => self.floor_velocity(doc, p, f.point),
             None => (Vec3::ZERO, Vec3::ZERO),
@@ -2999,7 +3174,7 @@ impl Physics {
                 _ => true,
             },
         };
-        (Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part)
+        Some((Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part))
     }
 
     /// Studio's friction mix of a floor with the character's Plastic

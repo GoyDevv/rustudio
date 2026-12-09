@@ -66,8 +66,6 @@ pub struct PostFxParams {
     pub ssao_half_diag: [f32; 2],
     pub near_plane: f32,
     pub is_ortho: bool,
-    /// Registry token for `Sky.SunTextureId` (`0` = none / procedural fallback).
-    pub sun_texture_token: u32,
 }
 
 impl Default for PostFxParams {
@@ -101,7 +99,6 @@ impl Default for PostFxParams {
             ssao_half_diag: [0.5, 0.5],
             near_plane: rustudio_core::mech::NEAR,
             is_ortho: false,
-            sun_texture_token: 0,
         }
     }
 }
@@ -204,6 +201,11 @@ pub fn studio_bloom_schedule(size: [u32; 2], bloom_size: f32, post_fx_tier: u8) 
         levels = levels.max(3);
         lod = lod.max(3.0);
         2
+    } else if cfg!(target_os = "android") {
+        // Quarter-res bloom start + capped 4-level pyramid on mobile: avoids
+        // deep TBDR pass switches while preserving soft glow on phone displays.
+        levels = levels.clamp(2, 4);
+        1
     } else {
         0
     };
@@ -215,7 +217,7 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
     let scale = post_fx_scale(size);
     let weight = (blur_size * 0.125 * (2.0 / 3.0)).clamp(0.0, 1.0);
     let sigma_base = (blur_size * 0.125).clamp(1.0, 7.0);
-    let max_r = if post_fx_tier < 2 { 3.0 } else { 7.0 };
+    let max_r = if post_fx_tier < 2 || cfg!(target_os = "android") { 3.0 } else { 7.0 };
     let sigma = sigma_base * scale;
     let target = sigma_base.min(max_r) * scale;
     let k_pairs = [1u32, 3, 5, 7]
@@ -228,10 +230,13 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
 /// Studio's SunRays tap counts: `(ray_m, radial_n)`.
 pub fn studio_sun_rays_taps(size: [u32; 2]) -> (u32, u32) {
     let target = post_fx_scale(size) * 12.0;
-    let radial_n = [3u32, 6, 9, 12]
+    let mut radial_n = [3u32, 6, 9, 12]
         .into_iter()
         .find(|&n| (n as f32) >= target)
         .unwrap_or(12);
+    if cfg!(target_os = "android") {
+        radial_n = radial_n.min(6);
+    }
     let ray_m = radial_n.max(6);
     (ray_m, radial_n)
 }
@@ -254,10 +259,50 @@ struct DepthPipelines {
     dof_resolve_near: wgpu::RenderPipeline,
 }
 
-/// Lazily allocated Depth-of-Field targets (~78–312 MiB at 1080p–4K).
-/// Only created when an active `DepthOfFieldEffect` actually runs, and
-/// immediately dropped if GPU memory comes under pressure.
-struct PostFxDofTargets {
+struct SunRaysPipelines {
+    march: wgpu::RenderPipeline,
+    radial: wgpu::RenderPipeline,
+}
+
+struct BlurPipelines {
+    blur_down: wgpu::RenderPipeline,
+    fx_composite: wgpu::RenderPipeline,
+    blur_1d: wgpu::RenderPipeline,
+}
+
+struct DofPipelines {
+    cheap: wgpu::RenderPipeline,
+    down_v: wgpu::RenderPipeline,
+    coc_filter: wgpu::RenderPipeline,
+    edge_fatten: wgpu::RenderPipeline,
+    fixup_coc: wgpu::RenderPipeline,
+    bokeh_far: wgpu::RenderPipeline,
+    bokeh_near: wgpu::RenderPipeline,
+    tent: wgpu::RenderPipeline,
+}
+
+struct BlurOnlyTargets {
+    quarter_size: [u32; 2],
+    blur_a: wgpu::TextureView,
+    blur_b: wgpu::TextureView,
+    bg_scene_0: wgpu::BindGroup,
+    bg_blur_h: wgpu::BindGroup,
+    bg_blur_v: wgpu::BindGroup,
+    bg_image_process_blur: wgpu::BindGroup,
+}
+
+struct PostFxTargets {
+    size: [u32; 2],
+    samples: u32,
+    hdr_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    bg_image_process_plain: wgpu::BindGroup,
+    blur_only: Option<BlurOnlyTargets>,
+    full: Option<FullPostFxTargets>,
+}
+
+struct FullPostFxTargets {
+    depth_bg: wgpu::BindGroup,
     // Full-res DoF scratch targets (HDR_FORMAT).
     dof_full_prep: wgpu::TextureView,
     dof_scene_a: wgpu::TextureView,
@@ -278,8 +323,21 @@ struct PostFxDofTargets {
     dof_q_b: wgpu::TextureView,        // qw x qh
     dof_q_coc_a: wgpu::TextureView,    // qw x qh (R16Float)
     dof_q_coc_b: wgpu::TextureView,    // qw x qh (R16Float)
-    // Scene sources: [0] = dof_scene_a (scene_idx 1), [1] = dof_scene_b (scene_idx 2)
-    bg_scene: [wgpu::BindGroup; 2],
+    // Bloom pyramid (levels 0..5 -> >>1..>>5).
+    bloom_sizes: [[u32; 2]; 5],
+    bloom_textures: Vec<wgpu::Texture>,
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_bright_capture: Option<wgpu::Texture>,
+    // Quarter-res (w>>2, h>>2) SunRays & Blur targets.
+    quarter_size: [u32; 2],
+    sr_depth: wgpu::TextureView,       // R16Float
+    sr_march: wgpu::TextureView,       // HDR_FORMAT
+    sr_radial: wgpu::TextureView,      // HDR_FORMAT
+    blur_a: wgpu::TextureView,         // HDR_FORMAT
+    blur_b: wgpu::TextureView,         // HDR_FORMAT
+    // Pre-built texture bind groups (zero per-frame allocation!).
+    // Scene sources: [0] = hdr_view, [1] = dof_scene_a, [2] = dof_scene_b
+    bg_scene: [wgpu::BindGroup; 3],
     bg_dof_cheap: wgpu::BindGroup,
     bg_dof_half_down_v: wgpu::BindGroup,
     bg_dof_half_coc_from_col: wgpu::BindGroup,
@@ -299,41 +357,6 @@ struct PostFxDofTargets {
     bg_dof_q_bokeh: wgpu::BindGroup,          // (dof_q_b, coc_a)
     bg_dof_q_tent: wgpu::BindGroup,           // (dof_q_a)
     bg_dof_resolve_q: [wgpu::BindGroup; 3],
-    // ImageProcess bind groups for scene_idx 1 & 2 ([idx-1][bloom_slot][sr_on])
-    bg_image_process: [[[wgpu::BindGroup; 2]; 3]; 2],
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
-    owned_textures: Vec<wgpu::Texture>,
-}
-
-#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-impl Drop for PostFxDofTargets {
-    fn drop(&mut self) {
-        for t in &self.owned_textures {
-            t.destroy();
-        }
-    }
-}
-
-pub(crate) struct PostFxTargets {
-    size: [u32; 2],
-    samples: u32,
-    hdr_view: wgpu::TextureView,
-    depth_bg: wgpu::BindGroup,
-    dof: Option<PostFxDofTargets>,
-    // Bloom pyramid (levels 0..5 -> >>1..>>5).
-    bloom_sizes: [[u32; 2]; 5],
-    bloom_textures: Vec<wgpu::Texture>,
-    bloom_views: Vec<wgpu::TextureView>,
-    bloom_bright_capture: Option<wgpu::Texture>,
-    // Quarter-res (w>>2, h>>2) SunRays & Blur targets.
-    quarter_size: [u32; 2],
-    sr_depth: wgpu::TextureView,       // R16Float
-    sr_march: wgpu::TextureView,       // HDR_FORMAT
-    sr_radial: wgpu::TextureView,      // HDR_FORMAT
-    blur_a: wgpu::TextureView,         // HDR_FORMAT
-    blur_b: wgpu::TextureView,         // HDR_FORMAT
-    // Pre-built texture bind groups for scene_idx == 0 (hdr_view).
-    bg_scene_hdr: wgpu::BindGroup,
     bg_bloom_down: [wgpu::BindGroup; 4],      // levels 0->1, 1->2, 2->3, 3->4
     bg_bloom_up: [wgpu::BindGroup; 4],        // levels 1->0, 2->1, 3->2, 4->3
     bg_sr_march: wgpu::BindGroup,             // (sr_depth, noise)
@@ -343,92 +366,49 @@ pub(crate) struct PostFxTargets {
     // FXComposite bind groups indexed by [bloom_slot 0..3][sr_on 0..2]
     // bloom_slot: 0 = black, 1 = bloom[0] (HQ), 2 = bloom[2] (LQ)
     bg_fx_comp: [[wgpu::BindGroup; 2]; 3],
-    // ImageProcess bind groups for scene_idx == 0 ([bloom_slot 0..3][sr_on 0..2])
-    bg_image_process_hdr: [[wgpu::BindGroup; 2]; 3],
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
-    owned_textures: Vec<wgpu::Texture>,
-}
-
-#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-impl Drop for PostFxTargets {
-    fn drop(&mut self) {
-        for t in &self.bloom_textures {
-            t.destroy();
-        }
-        if let Some(t) = &self.bloom_bright_capture {
-            t.destroy();
-        }
-        for t in &self.owned_textures {
-            t.destroy();
-        }
-    }
-}
-
-impl PostFxTargets {
-    fn bg_scene(&self, scene_idx: usize) -> &wgpu::BindGroup {
-        match scene_idx {
-            1 => self.dof.as_ref().map_or(&self.bg_scene_hdr, |d| &d.bg_scene[0]),
-            2 => self.dof.as_ref().map_or(&self.bg_scene_hdr, |d| &d.bg_scene[1]),
-            _ => &self.bg_scene_hdr,
-        }
-    }
-
-    fn bg_image_process(&self, scene_idx: usize, bloom_slot: usize, sr_slot: usize) -> &wgpu::BindGroup {
-        match scene_idx {
-            1 => self
-                .dof
-                .as_ref()
-                .map_or(&self.bg_image_process_hdr[bloom_slot][sr_slot], |d| {
-                    &d.bg_image_process[0][bloom_slot][sr_slot]
-                }),
-            2 => self
-                .dof
-                .as_ref()
-                .map_or(&self.bg_image_process_hdr[bloom_slot][sr_slot], |d| {
-                    &d.bg_image_process[1][bloom_slot][sr_slot]
-                }),
-            _ => &self.bg_image_process_hdr[bloom_slot][sr_slot],
-        }
-    }
+    // ImageProcess bind groups indexed by [scene_idx 0..3][bloom_slot 0..3][sr_on 0..2]
+    bg_image_process: [[[wgpu::BindGroup; 2]; 3]; 3],
 }
 
 pub struct PostFx {
     hdr_format: wgpu::TextureFormat,
+    dof_format: wgpu::TextureFormat,
+    r16_format: wgpu::TextureFormat,
     ubo_stride: u32,
     ubo_capacity_slots: usize,
     ubo: wgpu::Buffer,
     ubo_scratch: Vec<u8>,
+    /// Last uploaded UBO bytes to skip redundant per-frame `write_buffer` calls on static frames.
+    last_ubo: Vec<u8>,
+    uniform_layout: wgpu::BindGroupLayout,
+    samp_lin: wgpu::Sampler,
+    samp_near: wgpu::Sampler,
+    samp_repeat_near: wgpu::Sampler,
     uniform_bg: wgpu::BindGroup,
     tex_layout: wgpu::BindGroupLayout,
     depth_layout_1x: wgpu::BindGroupLayout,
     depth_layout_ms: wgpu::BindGroupLayout,
+    pl_nod: wgpu::PipelineLayout,
     pl_depth_1x: wgpu::PipelineLayout,
     pl_depth_ms: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
     black_view: wgpu::TextureView,
     noise_view: wgpu::TextureView,
-    // Non-depth pipelines
+    // Eagerly compiled core non-depth pipelines (always needed or commonly active)
     bloom_extract: wgpu::RenderPipeline,
     bloom_down: wgpu::RenderPipeline,
-    bloom_up: Option<wgpu::RenderPipeline>,
-    bloom_filterable: bool,
-    sunrays_march: wgpu::RenderPipeline,
-    sunrays_radial: wgpu::RenderPipeline,
-    blur_down: wgpu::RenderPipeline,
-    fx_composite: wgpu::RenderPipeline,
-    blur_1d: wgpu::RenderPipeline,
-    dof_cheap: wgpu::RenderPipeline,
-    dof_down_v: wgpu::RenderPipeline,
-    dof_coc_filter: wgpu::RenderPipeline,
-    dof_edge_fatten: wgpu::RenderPipeline,
-    dof_fixup_coc: wgpu::RenderPipeline,
-    dof_bokeh_far: wgpu::RenderPipeline,
-    dof_bokeh_near: wgpu::RenderPipeline,
-    dof_tent: wgpu::RenderPipeline,
+    bloom_up: wgpu::RenderPipeline,
     image_process: wgpu::RenderPipeline,
-    // Depth-reading pipelines: [0] = 1x, [1] = MSAA (>1x)
+    image_process_plain: wgpu::RenderPipeline,
+    // Lazily compiled on first use in `encode()` to keep cold startup fast on GLES
+    sunrays_pipes: Option<SunRaysPipelines>,
+    blur_pipes: Option<BlurPipelines>,
+    dof_pipes: Option<DofPipelines>,
+    // Depth-reading pipelines: [0] = 1x, [1] = MSAA (>1x), lazily compiled when SunRays/DoF active
     depth_pipes: [Option<DepthPipelines>; 2],
+    is_powervr: bool,
+    powervr_full_postfx: bool,
     targets: Option<PostFxTargets>,
-    last_oom_epoch: u64,
 }
 
 const INITIAL_UBO_SLOTS: usize = 64;
@@ -438,7 +418,9 @@ impl PostFx {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         hdr_format: wgpu::TextureFormat,
+        dof_format: wgpu::TextureFormat,
         display_format: wgpu::TextureFormat,
+        r16_float_rt: bool,
     ) -> Self {
         let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
         let ubo_stride = ((std::mem::size_of::<PostFxUniform>() as u32).div_ceil(align)) * align;
@@ -510,34 +492,14 @@ impl PostFx {
             ],
         });
 
-        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("postfx uniform"),
-            layout: &uniform_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &ubo,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<PostFxUniform>() as u64,
-                        ),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&samp_lin),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&samp_near),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&samp_repeat_near),
-                },
-            ],
-        });
+        let uniform_bg = Self::create_uniform_bg(
+            device,
+            &uniform_layout,
+            &ubo,
+            &samp_lin,
+            &samp_near,
+            &samp_repeat_near,
+        );
 
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -610,12 +572,14 @@ impl PostFx {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let black_bpp = hdr_format.block_copy_size(None).unwrap_or(8);
+        let black_zero = vec![0u8; black_bpp as usize];
         queue.write_texture(
             black_tex.as_image_copy(),
-            &[0u8; 8],
+            &black_zero,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(8),
+                bytes_per_row: Some(black_bpp),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -657,7 +621,12 @@ impl PostFx {
         );
         let noise_view = noise_tex.create_view(&Default::default());
 
-        let src = crate::gpu_caps::shader_for(device, include_str!("postfx.wgsl"));
+        let postfx_src = format!(
+            "const POSTFX_MOBILE: bool = {};\n{}",
+            cfg!(target_os = "android"),
+            include_str!("postfx.wgsl")
+        );
+        let src = crate::gpu_caps::shader_for(device, &postfx_src);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postfx"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -703,107 +672,185 @@ impl PostFx {
             alpha: wgpu::BlendComponent::REPLACE,
         });
 
+        let r16_fmt = if !r16_float_rt || hdr_format == wgpu::TextureFormat::Rgba8Unorm {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::R16Float
+        };
         let bloom_extract = make_pipe("postfx bloom extract", "fs_bloom_extract", hdr_format, None);
         let bloom_down = make_pipe("postfx bloom down", "fs_bloom_down", hdr_format, None);
-        let (bloom_blendable, bloom_filterable) = if hdr_format == wgpu::TextureFormat::Rgba16Float {
-            match crate::gpu_caps::rgba16f_format_flags() {
-                Some(flags) => (
-                    flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE),
-                    flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
-                ),
-                None => (true, true),
-            }
-        } else {
-            (true, true)
-        };
-        let bloom_up = if bloom_blendable && bloom_filterable {
-            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let pipe = make_pipe("postfx bloom up", "fs_bloom_up", hdr_format, additive);
-            if let Some(err) = crate::gpu_caps::pop_error_scope(val_scope) {
-                log::warn!(
-                    target: "rustudio::gpu",
-                    "postfx bloom_up pipeline unsupported for {hdr_format:?}, disabling bloom: {err}"
-                );
-                None
-            } else {
-                Some(pipe)
-            }
-        } else {
-            log::info!(
-                target: "rustudio::gpu",
-                "postfx bloom disabled for {hdr_format:?} (blendable={bloom_blendable}, filterable={bloom_filterable})"
-            );
-            None
-        };
-        let sunrays_march = make_pipe("postfx sunrays march", "fs_sunrays_march", hdr_format, None);
-        let sunrays_radial = make_pipe("postfx sunrays radial", "fs_sunrays_radial", hdr_format, None);
-        let blur_down = make_pipe("postfx blur down", "fs_blur_down", hdr_format, None);
-        let fx_composite = make_pipe("postfx fx composite", "fs_fx_composite", hdr_format, None);
-        let blur_1d = make_pipe("postfx blur 1d", "fs_blur_1d", hdr_format, None);
-        let dof_cheap = make_pipe("postfx dof cheap", "fs_dof_cheap", hdr_format, None);
-        let dof_down_v = make_pipe("postfx dof down v", "fs_dof_down_v", hdr_format, None);
-        let dof_coc_filter = make_pipe(
-            "postfx dof coc filter",
-            "fs_dof_coc_filter",
-            wgpu::TextureFormat::R16Float,
-            None,
-        );
-        let dof_edge_fatten = make_pipe("postfx dof edge fatten", "fs_dof_edge_fatten", hdr_format, None);
-        let dof_fixup_coc = make_pipe("postfx dof fixup coc", "fs_dof_fixup_coc", hdr_format, None);
-        let dof_bokeh_far = make_pipe("postfx dof bokeh far", "fs_dof_bokeh_far", hdr_format, None);
-        let dof_bokeh_near = make_pipe("postfx dof bokeh near", "fs_dof_bokeh_near", hdr_format, None);
-        let dof_tent = make_pipe("postfx dof tent", "fs_dof_tent", hdr_format, None);
+        let bloom_up = make_pipe("postfx bloom up", "fs_bloom_up", hdr_format, additive);
         let image_process = make_pipe("postfx image process", "fs_image_process", display_format, None);
+        let image_process_plain = make_pipe("postfx image process plain", "fs_image_process_plain", display_format, None);
 
         Self {
             hdr_format,
+            dof_format,
+            r16_format: r16_fmt,
             ubo_stride,
             ubo_capacity_slots: INITIAL_UBO_SLOTS,
             ubo,
             ubo_scratch: Vec::with_capacity((ubo_stride as usize) * INITIAL_UBO_SLOTS),
+            last_ubo: Vec::new(),
+            uniform_layout,
+            samp_lin,
+            samp_near,
+            samp_repeat_near,
             uniform_bg,
             tex_layout,
             depth_layout_1x,
             depth_layout_ms,
+            pl_nod,
             pl_depth_1x,
             pl_depth_ms,
+            module,
             black_view,
             noise_view,
             bloom_extract,
             bloom_down,
             bloom_up,
-            bloom_filterable,
-            sunrays_march,
-            sunrays_radial,
-            blur_down,
-            fx_composite,
-            blur_1d,
-            dof_cheap,
-            dof_down_v,
-            dof_coc_filter,
-            dof_edge_fatten,
-            dof_fixup_coc,
-            dof_bokeh_far,
-            dof_bokeh_near,
-            dof_tent,
             image_process,
+            image_process_plain,
+            sunrays_pipes: None,
+            blur_pipes: None,
+            dof_pipes: None,
             depth_pipes: [None, None],
+            is_powervr: crate::gpu_caps::is_powervr(&device.adapter_info()),
+            powervr_full_postfx: std::env::var("RUSTUDIO_POWERVR_POSTFX").ok().as_deref() == Some("1"),
             targets: None,
-            last_oom_epoch: crate::gpu_health::oom_epoch(),
         }
     }
 
-    /// Drops resolution-dependent post-FX targets (e.g. before a 1× fallback
-    /// target allocation on OOM).
-    pub fn drop_targets(&mut self) {
-        self.targets = None;
+    fn create_uniform_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        ubo: &wgpu::Buffer,
+        samp_lin: &wgpu::Sampler,
+        samp_near: &wgpu::Sampler,
+        samp_repeat_near: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx uniform"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: ubo,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<PostFxUniform>() as u64,
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(samp_lin),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(samp_near),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(samp_repeat_near),
+                },
+            ],
+        })
     }
 
-    /// Swaps resolution-dependent post-FX targets with another viewport slot
-    /// so multi-window rendering keeps persistent per-window targets without
-    /// reallocating on every frame.
-    pub(crate) fn swap_targets(&mut self, other: &mut Option<PostFxTargets>) {
-        std::mem::swap(&mut self.targets, other);
+    fn ensure_ubo_capacity(&mut self, device: &wgpu::Device, needed_slots: usize) {
+        if needed_slots <= self.ubo_capacity_slots {
+            return;
+        }
+        self.ubo_capacity_slots = needed_slots.next_power_of_two();
+        self.last_ubo.clear();
+        self.ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("postfx ubo"),
+            size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.uniform_bg = Self::create_uniform_bg(
+            device,
+            &self.uniform_layout,
+            &self.ubo,
+            &self.samp_lin,
+            &self.samp_near,
+            &self.samp_repeat_near,
+        );
+    }
+
+    fn make_nod_pipe(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        fs: &str,
+        format: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.pl_nod),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some("vs_post"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        })
+    }
+
+    fn ensure_sunrays_pipes(&mut self, device: &wgpu::Device) {
+        if self.sunrays_pipes.is_some() {
+            return;
+        }
+        self.sunrays_pipes = Some(SunRaysPipelines {
+            march: self.make_nod_pipe(device, "postfx sunrays march", "fs_sunrays_march", self.hdr_format, None),
+            radial: self.make_nod_pipe(device, "postfx sunrays radial", "fs_sunrays_radial", self.hdr_format, None),
+        });
+    }
+
+    fn ensure_blur_pipes(&mut self, device: &wgpu::Device) {
+        if self.blur_pipes.is_some() {
+            return;
+        }
+        self.blur_pipes = Some(BlurPipelines {
+            blur_down: self.make_nod_pipe(device, "postfx blur down", "fs_blur_down", self.hdr_format, None),
+            fx_composite: self.make_nod_pipe(device, "postfx fx composite", "fs_fx_composite", self.hdr_format, None),
+            blur_1d: self.make_nod_pipe(device, "postfx blur 1d", "fs_blur_1d", self.hdr_format, None),
+        });
+    }
+
+    fn ensure_dof_pipes(&mut self, device: &wgpu::Device) {
+        if self.dof_pipes.is_some() {
+            return;
+        }
+        self.dof_pipes = Some(DofPipelines {
+            cheap: self.make_nod_pipe(device, "postfx dof cheap", "fs_dof_cheap", self.hdr_format, None),
+            down_v: self.make_nod_pipe(device, "postfx dof down v", "fs_dof_down_v", self.dof_format, None),
+            coc_filter: self.make_nod_pipe(device, "postfx dof coc filter", "fs_dof_coc_filter", self.r16_format, None),
+            edge_fatten: self.make_nod_pipe(device, "postfx dof edge fatten", "fs_dof_edge_fatten", self.dof_format, None),
+            fixup_coc: self.make_nod_pipe(device, "postfx dof fixup coc", "fs_dof_fixup_coc", self.dof_format, None),
+            bokeh_far: self.make_nod_pipe(device, "postfx dof bokeh far", "fs_dof_bokeh_far", self.dof_format, None),
+            bokeh_near: self.make_nod_pipe(device, "postfx dof bokeh near", "fs_dof_bokeh_near", self.dof_format, None),
+            tent: self.make_nod_pipe(device, "postfx dof tent", "fs_dof_tent", self.dof_format, None),
+        });
     }
 
     fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {
@@ -811,65 +858,177 @@ impl PostFx {
         if self.depth_pipes[slot].is_some() {
             return;
         }
+        let combined = format!(
+            "const POSTFX_MOBILE: bool = {};\n{}\n{}",
+            cfg!(target_os = "android"),
+            include_str!("postfx.wgsl"),
+            include_str!("postfx_depth.wgsl")
+        );
+        let combined = if samples == 1 {
+            combined.replace("texture_depth_multisampled_2d", "texture_depth_2d")
+        } else {
+            combined
+        };
+        let src = crate::gpu_caps::shader_for(device, &combined);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(if samples > 1 { "postfx depth ms" } else { "postfx depth 1x" }),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
         let pl = if samples > 1 {
             &self.pl_depth_ms
         } else {
             &self.pl_depth_1x
         };
-        let hdr_format = self.hdr_format;
-        self.depth_pipes[slot] = Some(crate::with_shader_stack(|| {
-            let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"));
-            let combined = if samples == 1 {
-                combined.replace("texture_depth_multisampled_2d", "texture_depth_2d")
-            } else {
-                combined
-            };
-            let src = crate::gpu_caps::shader_for(device, &combined);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(if samples > 1 { "postfx depth ms" } else { "postfx depth 1x" }),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
-            let make = |label: &str, fs: &str, format: wgpu::TextureFormat| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |label: &str, fs: &str, format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_post"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        };
+        self.depth_pipes[slot] = Some(DepthPipelines {
+            sunrays_depth: make("postfx sunrays depth", "fs_sunrays_depth", self.r16_format),
+            dof_cheap_prep: make("postfx dof cheap prep", "fs_dof_cheap_prep", self.dof_format),
+            dof_far_down_h: make("postfx dof far down h", "fs_dof_far_down_h", self.dof_format),
+            dof_near_down_h: make("postfx dof near down h", "fs_dof_near_down_h", self.dof_format),
+            dof_resolve_far: make("postfx dof resolve far", "fs_dof_resolve_far", self.hdr_format),
+            dof_resolve_near: make("postfx dof resolve near", "fs_dof_resolve_near", self.hdr_format),
+        });
+    }
+
+    /// Releases transient resolution-dependent PostFX textures (rebuilt lazily on next frame).
+    pub fn release_targets(&mut self) {
+        self.targets = None;
+    }
+
+    fn create_tex_bg4(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        t0: &wgpu::TextureView,
+        t1: &wgpu::TextureView,
+        t2: &wgpu::TextureView,
+        t3: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(t0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(t1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(t2),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(t3),
+                },
+            ],
+        })
+    }
+
+    fn build_blur_only_targets(
+        &self,
+        device: &wgpu::Device,
+        size: [u32; 2],
+        hdr_view: &wgpu::TextureView,
+    ) -> BlurOnlyTargets {
+        let [w, h] = size;
+        let quarter_size = [(w >> 2).max(1), (h >> 2).max(1)];
+        let mk_view = |label: &str| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    layout: Some(pl),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("vs_post"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
+                    size: wgpu::Extent3d {
+                        width: quarter_size[0],
+                        height: quarter_size[1],
+                        depth_or_array_layers: 1,
                     },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some(fs),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: crate::pipeline_cache::current(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.hdr_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
                 })
-            };
-            DepthPipelines {
-                sunrays_depth: make("postfx sunrays depth", "fs_sunrays_depth", wgpu::TextureFormat::R16Float),
-                dof_cheap_prep: make("postfx dof cheap prep", "fs_dof_cheap_prep", hdr_format),
-                dof_far_down_h: make("postfx dof far down h", "fs_dof_far_down_h", hdr_format),
-                dof_near_down_h: make("postfx dof near down h", "fs_dof_near_down_h", hdr_format),
-                dof_resolve_far: make("postfx dof resolve far", "fs_dof_resolve_far", hdr_format),
-                dof_resolve_near: make("postfx dof resolve near", "fs_dof_resolve_near", hdr_format),
-            }
-        }));
+                .create_view(&Default::default())
+        };
+        let blur_a = mk_view("postfx blur a");
+        let blur_b = mk_view("postfx blur b");
+        let bg_scene_0 = self.create_tex_bg4(
+            device,
+            "postfx scene",
+            hdr_view,
+            &self.black_view,
+            &self.black_view,
+            &self.black_view,
+        );
+        let bg_blur_h = self.create_tex_bg4(
+            device,
+            "postfx blur h",
+            &blur_a,
+            &self.black_view,
+            &self.black_view,
+            &self.black_view,
+        );
+        let bg_blur_v = self.create_tex_bg4(
+            device,
+            "postfx blur v",
+            &blur_b,
+            &self.black_view,
+            &self.black_view,
+            &self.black_view,
+        );
+        let bg_image_process_blur = self.create_tex_bg4(
+            device,
+            "postfx image process blur",
+            hdr_view,
+            &self.black_view,
+            &self.black_view,
+            &blur_a,
+        );
+        BlurOnlyTargets {
+            quarter_size,
+            blur_a,
+            blur_b,
+            bg_scene_0,
+            bg_blur_h,
+            bg_blur_v,
+            bg_image_process_blur,
+        }
     }
 
     /// Rebuilds resolution-dependent targets and bind groups whenever the viewport
-    /// target is created or resized. Depth-of-Field targets (~78–312 MiB) are
-    /// allocated lazily only when an active `DepthOfFieldEffect` runs.
+    /// target is created or resized. On PowerVR, optional DoF/SunRays/Blur/Bloom
+    /// targets are allocated lazily on demand instead of eagerly on resize.
     pub fn rebuild_targets(
         &mut self,
         device: &wgpu::Device,
@@ -878,12 +1037,38 @@ impl PostFx {
         hdr_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
     ) {
-        self.ensure_depth_pipes(device, samples);
-        // Drop previous targets before creating new ones so old and new
-        // resolution pyramids never coexist in VRAM during resize.
-        self.targets = None;
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bg_image_process_plain = self.create_tex_bg4(
+            device,
+            "postfx image process plain",
+            hdr_view,
+            &self.black_view,
+            &self.black_view,
+            &self.black_view,
+        );
+        let full = if self.is_powervr || cfg!(target_os = "android") {
+            None
+        } else {
+            Some(self.build_full_targets(device, size, samples, hdr_view, depth_view))
+        };
+        self.targets = Some(PostFxTargets {
+            size,
+            samples,
+            hdr_view: hdr_view.clone(),
+            depth_view: depth_view.clone(),
+            bg_image_process_plain,
+            blur_only: None,
+            full,
+        });
+    }
+
+    fn build_full_targets(
+        &self,
+        device: &wgpu::Device,
+        size: [u32; 2],
+        samples: u32,
+        hdr_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) -> FullPostFxTargets {
         let mk_tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, copy_src: bool| {
             let mut usage =
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -905,12 +1090,8 @@ impl PostFx {
                 view_formats: &[],
             })
         };
-        let mut owned_textures: Vec<wgpu::Texture> = Vec::with_capacity(5);
-        let mut mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, copy_src: bool| {
-            let t = mk_tex(label, w, h, format, copy_src);
-            let v = t.create_view(&Default::default());
-            owned_textures.push(t);
-            v
+        let mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
+            mk_tex(label, w, h, format, false).create_view(&Default::default())
         };
         let bg4 = |label: &str,
                    t0: &wgpu::TextureView,
@@ -948,8 +1129,10 @@ impl PostFx {
         };
 
         let [w, h] = size;
+        let half_size = [((w + (w & 1)) / 2).max(1), ((h + (h & 1)) / 2).max(1)];
+        let quarter_dof_size = [((w + (w & 1)) / 4).max(1), ((h + (h & 1)) / 4).max(1)];
         let quarter_size = [(w >> 2).max(1), (h >> 2).max(1)];
-        let r16 = wgpu::TextureFormat::R16Float;
+        let r16 = self.r16_format;
 
         let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("postfx depth"),
@@ -964,13 +1147,46 @@ impl PostFx {
             }],
         });
 
+        let dof_full_prep = mk_view("postfx dof prep", w, h, self.dof_format);
+        let dof_scene_a = mk_view("postfx dof scene a", w, h, self.hdr_format);
+        let dof_scene_b = mk_view("postfx dof scene b", w, h, self.hdr_format);
+
+        let dof_half_h = mk_view("postfx dof half h", half_size[0], h, self.dof_format);
+        let dof_half_col = mk_view("postfx dof half col", half_size[0], half_size[1], self.dof_format);
+        let dof_half_a = mk_view("postfx dof half a", half_size[0], half_size[1], self.dof_format);
+        let dof_half_b = mk_view("postfx dof half b", half_size[0], half_size[1], self.dof_format);
+        let dof_half_coc_a = mk_view("postfx dof half coc a", half_size[0], half_size[1], r16);
+        let dof_half_coc_b = mk_view("postfx dof half coc b", half_size[0], half_size[1], r16);
+
+        let dof_q_h = mk_view("postfx dof q h", quarter_dof_size[0], h, self.dof_format);
+        let dof_q_col = mk_view(
+            "postfx dof q col",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.dof_format,
+        );
+        let dof_q_a = mk_view(
+            "postfx dof q a",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.dof_format,
+        );
+        let dof_q_b = mk_view(
+            "postfx dof q b",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.dof_format,
+        );
+        let dof_q_coc_a = mk_view("postfx dof q coc a", quarter_dof_size[0], quarter_dof_size[1], r16);
+        let dof_q_coc_b = mk_view("postfx dof q coc b", quarter_dof_size[0], quarter_dof_size[1], r16);
+
         let mut bloom_sizes = [[1u32; 2]; 5];
         let mut bloom_textures = Vec::with_capacity(5);
         for level in 0..5 {
             let bw = (w >> (level + 1)).max(1);
             let bh = (h >> (level + 1)).max(1);
             bloom_sizes[level] = [bw, bh];
-            bloom_textures.push(mk_tex("postfx bloom", bw, bh, self.hdr_format, level == 0 || level == 2));
+            bloom_textures.push(mk_tex("postfx bloom", bw, bh, self.hdr_format, level == 0));
         }
         let bloom_views: Vec<_> = bloom_textures
             .iter()
@@ -993,201 +1209,34 @@ impl PostFx {
             })
         });
 
-        let sr_depth = mk_view("postfx sunrays depth", quarter_size[0], quarter_size[1], r16, false);
+        let sr_depth = mk_view("postfx sunrays depth", quarter_size[0], quarter_size[1], r16);
         let sr_march = mk_view(
             "postfx sunrays march",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
-            false,
         );
         let sr_radial = mk_view(
             "postfx sunrays radial",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
-            true,
         );
         let blur_a = mk_view(
             "postfx blur a",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
-            true,
         );
         let blur_b = mk_view(
             "postfx blur b",
             quarter_size[0],
             quarter_size[1],
             self.hdr_format,
-            false,
         );
 
-        let bg_scene_hdr = bg1("postfx scene", hdr_view);
-        let bg_bloom_down = std::array::from_fn(|i| bg1("postfx bloom down", &bloom_views[i]));
-        let bg_bloom_up = std::array::from_fn(|i| bg1("postfx bloom up", &bloom_views[i + 1]));
-        let bg_sr_march = bg2("postfx sr march", &sr_depth, &self.noise_view);
-        let bg_sr_radial = bg1("postfx sr radial", &sr_march);
-        let bg_blur_h = bg1("postfx blur h", &blur_a);
-        let bg_blur_v = bg1("postfx blur v", &blur_b);
-
-        let bloom_sources = [&self.black_view, &bloom_views[0], &bloom_views[2]];
-        let sr_sources = [&self.black_view, &sr_radial];
-
-        let bg_fx_comp = std::array::from_fn(|b| {
-            std::array::from_fn(|s| {
-                bg4(
-                    "postfx fx comp",
-                    &blur_b,
-                    bloom_sources[b],
-                    sr_sources[s],
-                    &self.black_view,
-                )
-            })
-        });
-
-        let bg_image_process_hdr = std::array::from_fn(|b| {
-            std::array::from_fn(|s| {
-                bg4(
-                    "postfx image process",
-                    hdr_view,
-                    bloom_sources[b],
-                    sr_sources[s],
-                    &blur_a,
-                )
-            })
-        });
-
-        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-        if let Some(err) = oom_err {
-            crate::gpu_health::mark_oom("postfx targets", &err.to_string());
-            return;
-        }
-        if let Some(err) = val_err {
-            log::warn!(target: "rustudio::gpu", "postfx target creation failed: {err}");
-            return;
-        }
-
-        self.targets = Some(PostFxTargets {
-            size,
-            samples,
-            hdr_view: hdr_view.clone(),
-            depth_bg,
-            dof: None,
-            bloom_sizes,
-            bloom_textures,
-            bloom_views,
-            bloom_bright_capture,
-            quarter_size,
-            sr_depth,
-            sr_march,
-            sr_radial,
-            blur_a,
-            blur_b,
-            bg_scene_hdr,
-            bg_bloom_down,
-            bg_bloom_up,
-            bg_sr_march,
-            bg_sr_radial,
-            bg_blur_h,
-            bg_blur_v,
-            bg_fx_comp,
-            bg_image_process_hdr,
-            owned_textures,
-        });
-    }
-
-    /// Lazily allocates Depth-of-Field targets only when an active
-    /// `DepthOfFieldEffect` runs and GPU memory is not under pressure.
-    fn ensure_dof_targets(&mut self, device: &wgpu::Device) -> bool {
-        let Some(t) = self.targets.as_mut() else { return false };
-        if t.dof.is_some() {
-            return true;
-        }
-        if crate::gpu_health::oom_seen() {
-            return false;
-        }
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut owned_textures: Vec<wgpu::Texture> = Vec::with_capacity(15);
-        let mut mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
-            let copy_src = label == "postfx dof scene a" || label == "postfx dof scene b";
-            let mut usage =
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-            if copy_src {
-                usage |= wgpu::TextureUsages::COPY_SRC;
-            }
-            let t = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w.max(1),
-                        height: h.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                });
-            let v = t.create_view(&Default::default());
-            owned_textures.push(t);
-            v
-        };
-        let bg4 = |label: &str,
-                   t0: &wgpu::TextureView,
-                   t1: &wgpu::TextureView,
-                   t2: &wgpu::TextureView,
-                   t3: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.tex_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(t0) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t1) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t2) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t3) },
-                ],
-            })
-        };
-        let bg1 = |label: &str, t0: &wgpu::TextureView| {
-            bg4(label, t0, &self.black_view, &self.black_view, &self.black_view)
-        };
-        let bg2 = |label: &str, t0: &wgpu::TextureView, t1: &wgpu::TextureView| {
-            bg4(label, t0, t1, &self.black_view, &self.black_view)
-        };
-
-        let [w, h] = t.size;
-        let half_size = [((w + (w & 1)) / 2).max(1), ((h + (h & 1)) / 2).max(1)];
-        let quarter_dof_size = [((w + (w & 1)) / 4).max(1), ((h + (h & 1)) / 4).max(1)];
-        let r16 = wgpu::TextureFormat::R16Float;
-
-        let dof_full_prep = mk_view("postfx dof prep", w, h, self.hdr_format);
-        let dof_scene_a = mk_view("postfx dof scene a", w, h, self.hdr_format);
-        let dof_scene_b = mk_view("postfx dof scene b", w, h, self.hdr_format);
-
-        let dof_half_h = mk_view("postfx dof half h", half_size[0], h, self.hdr_format);
-        let dof_half_col = mk_view("postfx dof half col", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_a = mk_view("postfx dof half a", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_b = mk_view("postfx dof half b", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_coc_a = mk_view("postfx dof half coc a", half_size[0], half_size[1], r16);
-        let dof_half_coc_b = mk_view("postfx dof half coc b", half_size[0], half_size[1], r16);
-
-        let dof_q_h = mk_view("postfx dof q h", quarter_dof_size[0], h, self.hdr_format);
-        let dof_q_col = mk_view("postfx dof q col", quarter_dof_size[0], quarter_dof_size[1], self.hdr_format);
-        let dof_q_a = mk_view("postfx dof q a", quarter_dof_size[0], quarter_dof_size[1], self.hdr_format);
-        let dof_q_b = mk_view("postfx dof q b", quarter_dof_size[0], quarter_dof_size[1], self.hdr_format);
-        let dof_q_coc_a = mk_view("postfx dof q coc a", quarter_dof_size[0], quarter_dof_size[1], r16);
-        let dof_q_coc_b = mk_view("postfx dof q coc b", quarter_dof_size[0], quarter_dof_size[1], r16);
-
-        let scenes = [&t.hdr_view, &dof_scene_a, &dof_scene_b];
-        let bg_scene = [
-            bg1("postfx scene a", &dof_scene_a),
-            bg1("postfx scene b", &dof_scene_b),
-        ];
+        let scenes = [hdr_view, &dof_scene_a, &dof_scene_b];
+        let bg_scene = std::array::from_fn(|i| bg1("postfx scene", scenes[i]));
         let bg_dof_cheap = bg1("postfx dof cheap", &dof_full_prep);
         let bg_dof_half_down_v = bg1("postfx dof half down v", &dof_half_h);
         let bg_dof_half_coc_from_col = bg1("postfx dof half coc col", &dof_half_col);
@@ -1211,35 +1260,44 @@ impl PostFx {
         let bg_dof_resolve_q =
             std::array::from_fn(|i| bg2("postfx dof resolve q", scenes[i], &dof_q_b));
 
-        let bloom_sources = [&self.black_view, &t.bloom_views[0], &t.bloom_views[2]];
-        let sr_sources = [&self.black_view, &t.sr_radial];
-        let dof_scenes = [&dof_scene_a, &dof_scene_b];
+        let bg_bloom_down = std::array::from_fn(|i| bg1("postfx bloom down", &bloom_views[i]));
+        let bg_bloom_up = std::array::from_fn(|i| bg1("postfx bloom up", &bloom_views[i + 1]));
+        let bg_sr_march = bg2("postfx sr march", &sr_depth, &self.noise_view);
+        let bg_sr_radial = bg1("postfx sr radial", &sr_march);
+        let bg_blur_h = bg1("postfx blur h", &blur_a);
+        let bg_blur_v = bg1("postfx blur v", &blur_b);
+
+        let bloom_sources = [&self.black_view, if cfg!(target_os = "android") { &bloom_views[1] } else { &bloom_views[0] }, &bloom_views[2]];
+        let sr_sources = [&self.black_view, &sr_radial];
+
+        let bg_fx_comp = std::array::from_fn(|b| {
+            std::array::from_fn(|s| {
+                bg4(
+                    "postfx fx comp",
+                    &blur_b,
+                    bloom_sources[b],
+                    sr_sources[s],
+                    &self.black_view,
+                )
+            })
+        });
+
         let bg_image_process = std::array::from_fn(|sc| {
             std::array::from_fn(|b| {
                 std::array::from_fn(|s| {
                     bg4(
-                        "postfx image process dof",
-                        dof_scenes[sc],
+                        "postfx image process",
+                        scenes[sc],
                         bloom_sources[b],
                         sr_sources[s],
-                        &t.blur_a,
+                        &blur_a,
                     )
                 })
             })
         });
 
-        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-        if let Some(err) = oom_err {
-            crate::gpu_health::mark_oom("postfx dof targets", &err.to_string());
-            return false;
-        }
-        if let Some(err) = val_err {
-            log::warn!(target: "rustudio::gpu", "postfx dof target creation failed: {err}");
-            return false;
-        }
-
-        t.dof = Some(PostFxDofTargets {
+        FullPostFxTargets {
+            depth_bg,
             dof_full_prep,
             dof_scene_a,
             dof_scene_b,
@@ -1257,6 +1315,16 @@ impl PostFx {
             dof_q_b,
             dof_q_coc_a,
             dof_q_coc_b,
+            bloom_sizes,
+            bloom_textures,
+            bloom_views,
+            bloom_bright_capture,
+            quarter_size,
+            sr_depth,
+            sr_march,
+            sr_radial,
+            blur_a,
+            blur_b,
             bg_scene,
             bg_dof_cheap,
             bg_dof_half_down_v,
@@ -1277,14 +1345,19 @@ impl PostFx {
             bg_dof_q_bokeh,
             bg_dof_q_tent,
             bg_dof_resolve_q,
+            bg_bloom_down,
+            bg_bloom_up,
+            bg_sr_march,
+            bg_sr_radial,
+            bg_blur_h,
+            bg_blur_v,
+            bg_fx_comp,
             bg_image_process,
-            owned_textures,
-        });
-        true
+        }
     }
 
     pub fn bloom_dump_textures(&self) -> Option<(&wgpu::Texture, Option<&wgpu::Texture>, [u32; 2])> {
-        let t = self.targets.as_ref()?;
+        let t = self.targets.as_ref()?.full.as_ref()?;
         Some((
             &t.bloom_textures[0],
             t.bloom_bright_capture.as_ref(),
@@ -1292,45 +1365,30 @@ impl PostFx {
         ))
     }
 
-    /// Encodes all active post-processing passes into `encoder` and writes the
-    /// final tone-mapped, color-corrected display image into `display_view`.
-    #[allow(clippy::too_many_arguments)]
+    pub fn needs_depth(&self, params: &PostFxParams) -> bool {
+        let bypass = params.raw_debug || params.terrain_capture_id;
+        let allow_expensive_fx = !self.is_powervr || self.powervr_full_postfx;
+        if bypass || !allow_expensive_fx || params.is_ortho || params.post_fx_tier < 3 {
+            return false;
+        }
+        let need_dof = params.dof[2] > 0.0 || params.dof[3] > 0.0;
+        let sr_on = params.sun_rays_enabled && params.sun_rays_intensity > 0.0;
+        need_dof || sr_on
+    }
+
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        display_tex: &wgpu::Texture,
         display_view: &wgpu::TextureView,
         params: &PostFxParams,
         with_gpu_timing: bool,
-        pixel_probe: Option<&crate::pixel_probe::PixelProbe>,
     ) {
-        let epoch = crate::gpu_health::oom_epoch();
-        if epoch != self.last_oom_epoch {
-            self.last_oom_epoch = epoch;
-            if let Some(t) = self.targets.as_mut() {
-                t.dof = None;
-            }
-        }
-        let Some(ref t) = self.targets else { return };
-        let samples = t.samples;
-        let dp_slot = usize::from(samples > 1);
-        if self.depth_pipes[dp_slot].is_none() {
-            self.ensure_depth_pipes(device, samples);
-        }
-        let bypass = params.raw_debug || params.terrain_capture_id;
-        let dof_allowed = !bypass && !params.is_ortho && params.post_fx_tier >= 3;
-        let mut far_i = if dof_allowed { params.dof[3] } else { 0.0 };
-        let mut near_i = if dof_allowed { params.dof[2] } else { 0.0 };
-        if (far_i > 0.0 || near_i > 0.0) && !self.ensure_dof_targets(device) {
-            far_i = 0.0;
-            near_i = 0.0;
-        }
-        let Some(ref t) = self.targets else { return };
-        let Some(ref dp) = self.depth_pipes[dp_slot] else { return };
-
-        let size = t.size;
+        let (samples, size) = match self.targets.as_ref() {
+            Some(t) => (t.samples, t.size),
+            None => return,
+        };
         let scale = post_fx_scale(size);
         let [cc_r, cc_g, cc_b] = studio_cc_matrix(
             params.cc_enabled && !params.raw_debug,
@@ -1352,6 +1410,69 @@ impl PostFx {
             params.sun_rays_spread,
         );
         let (sr_ray_m, sr_radial_n) = studio_sun_rays_taps(size);
+
+        let bypass = params.raw_debug || params.terrain_capture_id;
+        let allow_expensive_fx = !self.is_powervr || self.powervr_full_postfx;
+        let dof_allowed = allow_expensive_fx && !bypass && !params.is_ortho && params.post_fx_tier >= 3;
+        let far_i = if dof_allowed { params.dof[3] } else { 0.0 };
+        let near_i = if dof_allowed { params.dof[2] } else { 0.0 };
+        let need_dof = far_i > 0.0 || near_i > 0.0;
+        let bloom_on = allow_expensive_fx
+            && !bypass
+            && params.bloom_allowed
+            && (!self.is_powervr || params.bloom_effect_enabled)
+            && params.bloom_intensity > if cfg!(target_os = "android") { 0.005 } else { 0.0001 };
+        let sr_on = allow_expensive_fx
+            && !bypass
+            && !params.is_ortho
+            && params.post_fx_tier >= 3
+            && params.sun_rays_enabled
+            && sr_cb_intensity > 0.0;
+        let need_blur = blur_weight > 0.0;
+
+        let dp_slot = usize::from(samples > 1);
+        if (need_dof || sr_on) && self.depth_pipes[dp_slot].is_none() {
+            self.ensure_depth_pipes(device, samples);
+        }
+        if need_dof && self.dof_pipes.is_none() {
+            self.ensure_dof_pipes(device);
+        }
+        if sr_on && self.sunrays_pipes.is_none() {
+            self.ensure_sunrays_pipes(device);
+        }
+        if need_blur && self.blur_pipes.is_none() {
+            self.ensure_blur_pipes(device);
+        }
+        let light_blur = self.is_powervr || cfg!(target_os = "android");
+        let need_full_targets = need_dof || bloom_on || sr_on || (need_blur && !light_blur);
+        let need_blur_only = light_blur && need_blur && !need_dof && !bloom_on && !sr_on;
+        if need_full_targets && self.targets.as_ref().is_some_and(|t| t.full.is_none()) {
+            let (hdr_view, depth_view) = {
+                let t = self.targets.as_ref().expect("postfx targets");
+                (t.hdr_view.clone(), t.depth_view.clone())
+            };
+            let full = self.build_full_targets(device, size, samples, &hdr_view, &depth_view);
+            if let Some(t) = self.targets.as_mut() {
+                t.full = Some(full);
+            }
+        } else if need_blur_only
+            && self.targets.as_ref().is_some_and(|t| t.blur_only.is_none() && t.full.is_none())
+        {
+            let hdr_view = self.targets.as_ref().expect("postfx targets").hdr_view.clone();
+            let blur_only = self.build_blur_only_targets(device, size, &hdr_view);
+            if let Some(t) = self.targets.as_mut() {
+                t.blur_only = Some(blur_only);
+            }
+        }
+        // Ensure UBO capacity and uniform bind group are sized BEFORE any render pass
+        // binds `&self.uniform_bg`, so passes never reference a stale/undersized buffer.
+        let max_frame_slots = 1
+            + usize::from(need_dof) * 32
+            + usize::from(bloom_on) * 10
+            + usize::from(sr_on) * 4
+            + usize::from(need_blur) * 4;
+        self.ensure_ubo_capacity(device, max_frame_slots);
+        let Some(ref targets) = self.targets else { return };
 
         let flags = (u32::from(params.terrain_capture_id)) | (u32::from(params.raw_debug) << 1);
         let base_u = PostFxUniform {
@@ -1436,11 +1557,98 @@ impl PostFx {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let load = wgpu::LoadOp::Load;
 
+        if (self.is_powervr || cfg!(target_os = "android")) && !need_dof && !bloom_on && !sr_on && !need_blur {
+            // Fast path: no optional PostFX active — run tone-mapping/CC directly without
+            // touching optional DoF/Bloom/SunRays/Blur targets.
+            let op = push_u(base_u);
+            draw_pass(
+                encoder,
+                "postfx image process",
+                &self.image_process_plain,
+                display_view,
+                clear,
+                &self.uniform_bg,
+                op,
+                &targets.bg_image_process_plain,
+                None,
+            );
+            if with_gpu_timing {
+                crate::gpu_timing::mark(encoder, "gpu: post");
+            }
+        } else if let (false, false, false, true, Some(b)) =
+            (need_dof, bloom_on, sr_on, need_blur, targets.blur_only.as_ref())
+        {
+            // PowerVR blur-only fast path: only quarter-res blur_a/blur_b allocated.
+            let blur = self.blur_pipes.as_ref().expect("postfx blur pipes");
+            let qw = b.quarter_size[0] as f32;
+            let qh = b.quarter_size[1] as f32;
+            let hq_down = if params.post_fx_tier >= 2 { 1.0 } else { 0.0 };
+            let mut ud = base_u;
+            ud.extra = [hq_down, 1.0 / qw, 1.0 / qh, 0.0];
+            let od = push_u(ud);
+            draw_pass(
+                encoder,
+                "postfx blur down",
+                &blur.blur_down,
+                &b.blur_a,
+                clear,
+                &self.uniform_bg,
+                od,
+                &b.bg_scene_0,
+                None,
+            );
+            let mut uh = base_u;
+            uh.extra = [1.0 / qw, 0.0, blur_sigma, blur_k_pairs as f32];
+            let oh = push_u(uh);
+            draw_pass(
+                encoder,
+                "postfx blur h",
+                &blur.blur_1d,
+                &b.blur_b,
+                clear,
+                &self.uniform_bg,
+                oh,
+                &b.bg_blur_h,
+                None,
+            );
+            let mut uv = base_u;
+            uv.extra = [0.0, 1.0 / qh, blur_sigma, blur_k_pairs as f32];
+            let ov = push_u(uv);
+            draw_pass(
+                encoder,
+                "postfx blur v",
+                &blur.blur_1d,
+                &b.blur_a,
+                clear,
+                &self.uniform_bg,
+                ov,
+                &b.bg_blur_v,
+                None,
+            );
+            let op = push_u(base_u);
+            draw_pass(
+                encoder,
+                "postfx image process",
+                &self.image_process,
+                display_view,
+                clear,
+                &self.uniform_bg,
+                op,
+                &b.bg_image_process_blur,
+                None,
+            );
+            if with_gpu_timing {
+                crate::gpu_timing::mark(encoder, "gpu: post");
+            }
+        } else {
+        let Some(ref t) = targets.full else { return };
+
         // ----------------------------------------------------------- Stage 1: DepthOfField
         let mut scene_idx: usize = 0; // 0 = hdr_view, 1 = dof_scene_a, 2 = dof_scene_b
 
-        if let Some(ref dof) = t.dof {
         if far_i > 0.0 {
+            let dp = self.depth_pipes[dp_slot].as_ref().expect("postfx depth pipes");
+            let dof = self.dof_pipes.as_ref().expect("postfx dof pipes");
             if far_i < DOF_CHEAP_BELOW {
                 let mut u0 = base_u;
                 u0.extra = [0.0, 0.0, 0.0, 0.0]; // far
@@ -1449,11 +1657,11 @@ impl PostFx {
                     encoder,
                     "dof far cheap prep",
                     &dp.dof_cheap_prep,
-                    &dof.dof_full_prep,
+                    &t.dof_full_prep,
                     clear,
                     &self.uniform_bg,
                     o0,
-                    t.bg_scene(scene_idx),
+                    &t.bg_scene[scene_idx],
                     Some(&t.depth_bg),
                 );
                 let mut u1 = base_u;
@@ -1462,22 +1670,22 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof far cheap",
-                    &self.dof_cheap,
-                    &dof.dof_scene_a,
+                    &dof.cheap,
+                    &t.dof_scene_a,
                     clear,
                     &self.uniform_bg,
                     o1,
-                    &dof.bg_dof_cheap,
+                    &t.bg_dof_cheap,
                     None,
                 );
             } else {
                 // Studio Far HQ 1/2-res chain.
                 let full_w = size[0] as f32;
                 let full_h = size[1] as f32;
-                let hw = dof.half_size[0] as f32;
-                let hh = dof.half_size[1] as f32;
+                let hw = t.half_size[0] as f32;
+                let hh = t.half_size[1] as f32;
                 let red_x = 2.0 * (full_w - hw) / full_w;
-                let red_y = (full_w - hh) / full_w;
+                let red_y = 2.0 * (full_h - hh) / full_h;
 
                 let mut uh = base_u;
                 uh.extra = [0.5 * red_x / hw, 0.0, 0.0, 0.0];
@@ -1486,11 +1694,11 @@ impl PostFx {
                     encoder,
                     "dof far down h",
                     &dp.dof_far_down_h,
-                    &dof.dof_half_h,
+                    &t.dof_half_h,
                     clear,
                     &self.uniform_bg,
                     oh,
-                    t.bg_scene(scene_idx),
+                    &t.bg_scene[scene_idx],
                     Some(&t.depth_bg),
                 );
                 let mut uv = base_u;
@@ -1499,23 +1707,23 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof far down v",
-                    &self.dof_down_v,
-                    &dof.dof_half_col,
+                    &dof.down_v,
+                    &t.dof_half_col,
                     clear,
                     &self.uniform_bg,
                     ov,
-                    &dof.bg_dof_half_down_v,
+                    &t.bg_dof_half_down_v,
                     None,
                 );
 
                 // 6-pass Far CoC mask: Min H, Min V, Min H, Min V, Avg H, Avg V.
                 let coc_steps = [
-                    ([red_x / hw, 0.0], 1.0, 1.0, &dof.bg_dof_half_coc_from_col, &dof.dof_half_coc_b),
-                    ([0.0, red_y / hh], 1.0, 0.0, &dof.bg_dof_half_coc_b, &dof.dof_half_coc_a),
-                    ([far_i / hw, 0.0], 1.0, 0.0, &dof.bg_dof_half_coc_a, &dof.dof_half_coc_b),
-                    ([0.0, far_i / hh], 1.0, 0.0, &dof.bg_dof_half_coc_b, &dof.dof_half_coc_a),
-                    ([far_i / hw, 0.0], 2.0, 0.0, &dof.bg_dof_half_coc_a, &dof.dof_half_coc_b),
-                    ([0.0, far_i / hh], 2.0, 0.0, &dof.bg_dof_half_coc_b, &dof.dof_half_coc_a),
+                    ([red_x / hw, 0.0], 1.0, 1.0, &t.bg_dof_half_coc_from_col, &t.dof_half_coc_b),
+                    ([0.0, red_y / hh], 1.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
+                    ([far_i / hw, 0.0], 1.0, 0.0, &t.bg_dof_half_coc_a, &t.dof_half_coc_b),
+                    ([0.0, far_i / hh], 1.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
+                    ([far_i / hw, 0.0], 2.0, 0.0, &t.bg_dof_half_coc_a, &t.dof_half_coc_b),
+                    ([0.0, far_i / hh], 2.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
                 ];
                 for (step, mode, read_alpha, bg, dst) in coc_steps {
                     let mut uc = base_u;
@@ -1524,7 +1732,7 @@ impl PostFx {
                     draw_pass(
                         encoder,
                         "dof far coc mask",
-                        &self.dof_coc_filter,
+                        &dof.coc_filter,
                         dst,
                         clear,
                         &self.uniform_bg,
@@ -1539,24 +1747,24 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof far edge fatten",
-                    &self.dof_edge_fatten,
-                    &dof.dof_half_a,
+                    &dof.edge_fatten,
+                    &t.dof_half_a,
                     clear,
                     &self.uniform_bg,
                     oe,
-                    &dof.bg_dof_half_edge,
+                    &t.bg_dof_half_edge,
                     None,
                 );
                 let of = push_u(base_u);
                 draw_pass(
                     encoder,
                     "dof far fixup coc",
-                    &self.dof_fixup_coc,
-                    &dof.dof_half_b,
+                    &dof.fixup_coc,
+                    &t.dof_half_b,
                     clear,
                     &self.uniform_bg,
                     of,
-                    &dof.bg_dof_half_fixup_far,
+                    &t.bg_dof_half_fixup_far,
                     None,
                 );
                 let mut ub = base_u;
@@ -1565,24 +1773,24 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof far bokeh",
-                    &self.dof_bokeh_far,
-                    &dof.dof_half_a,
+                    &dof.bokeh_far,
+                    &t.dof_half_a,
                     clear,
                     &self.uniform_bg,
                     ob,
-                    &dof.bg_dof_half_bokeh,
+                    &t.bg_dof_half_bokeh,
                     None,
                 );
                 let ot = push_u(base_u);
                 draw_pass(
                     encoder,
                     "dof far tent",
-                    &self.dof_tent,
-                    &dof.dof_half_b,
+                    &dof.tent,
+                    &t.dof_half_b,
                     clear,
                     &self.uniform_bg,
                     ot,
-                    &dof.bg_dof_half_tent,
+                    &t.bg_dof_half_tent,
                     None,
                 );
                 let or = push_u(base_u);
@@ -1590,19 +1798,20 @@ impl PostFx {
                     encoder,
                     "dof far resolve",
                     &dp.dof_resolve_far,
-                    &dof.dof_scene_a,
+                    &t.dof_scene_a,
                     clear,
                     &self.uniform_bg,
                     or,
-                    &dof.bg_dof_resolve_half[scene_idx],
+                    &t.bg_dof_resolve_half[scene_idx],
                     Some(&t.depth_bg),
                 );
-                let _ = full_h;
             }
             scene_idx = 1;
         }
 
         if near_i > 0.0 {
+            let dp = self.depth_pipes[dp_slot].as_ref().expect("postfx depth pipes");
+            let dof = self.dof_pipes.as_ref().expect("postfx dof pipes");
             if near_i < DOF_CHEAP_BELOW {
                 let mut u0 = base_u;
                 u0.extra = [1.0, 0.0, 0.0, 0.0]; // near
@@ -1611,11 +1820,11 @@ impl PostFx {
                     encoder,
                     "dof near cheap prep",
                     &dp.dof_cheap_prep,
-                    &dof.dof_full_prep,
+                    &t.dof_full_prep,
                     clear,
                     &self.uniform_bg,
                     o0,
-                    t.bg_scene(scene_idx),
+                    &t.bg_scene[scene_idx],
                     Some(&t.depth_bg),
                 );
                 let mut u1 = base_u;
@@ -1624,62 +1833,63 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof near cheap",
-                    &self.dof_cheap,
-                    &dof.dof_scene_b,
+                    &dof.cheap,
+                    &t.dof_scene_b,
                     clear,
                     &self.uniform_bg,
                     o1,
-                    &dof.bg_dof_cheap,
+                    &t.bg_dof_cheap,
                     None,
                 );
             } else {
                 // Studio Near HQ chain: div=2 (h<=540 || near<0.36) else div=4.
                 let div = studio_near_dof_div(size[1], near_i);
                 let full_w = size[0] as f32;
+                let full_h = size[1] as f32;
                 let (rw, rh, taps, v_h, v_col, v_a, v_b, v_ca, v_cb, bg_dv, bg_ccol, bg_ca, bg_cb, bg_fx, bg_bk, bg_tn, bg_rs) =
                     if div == 2 {
                         (
-                            dof.half_size[0] as f32,
-                            dof.half_size[1] as f32,
+                            t.half_size[0] as f32,
+                            t.half_size[1] as f32,
                             2.0f32,
-                            &dof.dof_half_h,
-                            &dof.dof_half_col,
-                            &dof.dof_half_a,
-                            &dof.dof_half_b,
-                            &dof.dof_half_coc_a,
-                            &dof.dof_half_coc_b,
-                            &dof.bg_dof_half_down_v,
-                            &dof.bg_dof_half_coc_from_col,
-                            &dof.bg_dof_half_coc_a,
-                            &dof.bg_dof_half_coc_b,
-                            &dof.bg_dof_half_fixup_near,
-                            &dof.bg_dof_half_bokeh,
-                            &dof.bg_dof_half_tent,
-                            &dof.bg_dof_resolve_half[scene_idx],
+                            &t.dof_half_h,
+                            &t.dof_half_col,
+                            &t.dof_half_a,
+                            &t.dof_half_b,
+                            &t.dof_half_coc_a,
+                            &t.dof_half_coc_b,
+                            &t.bg_dof_half_down_v,
+                            &t.bg_dof_half_coc_from_col,
+                            &t.bg_dof_half_coc_a,
+                            &t.bg_dof_half_coc_b,
+                            &t.bg_dof_half_fixup_near,
+                            &t.bg_dof_half_bokeh,
+                            &t.bg_dof_half_tent,
+                            &t.bg_dof_resolve_half[scene_idx],
                         )
                     } else {
                         (
-                            dof.quarter_dof_size[0] as f32,
-                            dof.quarter_dof_size[1] as f32,
+                            t.quarter_dof_size[0] as f32,
+                            t.quarter_dof_size[1] as f32,
                             4.0f32,
-                            &dof.dof_q_h,
-                            &dof.dof_q_col,
-                            &dof.dof_q_a,
-                            &dof.dof_q_b,
-                            &dof.dof_q_coc_a,
-                            &dof.dof_q_coc_b,
-                            &dof.bg_dof_q_down_v,
-                            &dof.bg_dof_q_coc_from_col,
-                            &dof.bg_dof_q_coc_a,
-                            &dof.bg_dof_q_coc_b,
-                            &dof.bg_dof_q_fixup_near,
-                            &dof.bg_dof_q_bokeh,
-                            &dof.bg_dof_q_tent,
-                            &dof.bg_dof_resolve_q[scene_idx],
+                            &t.dof_q_h,
+                            &t.dof_q_col,
+                            &t.dof_q_a,
+                            &t.dof_q_b,
+                            &t.dof_q_coc_a,
+                            &t.dof_q_coc_b,
+                            &t.bg_dof_q_down_v,
+                            &t.bg_dof_q_coc_from_col,
+                            &t.bg_dof_q_coc_a,
+                            &t.bg_dof_q_coc_b,
+                            &t.bg_dof_q_fixup_near,
+                            &t.bg_dof_q_bokeh,
+                            &t.bg_dof_q_tent,
+                            &t.bg_dof_resolve_q[scene_idx],
                         )
                     };
                 let red_x = 2.0 * (full_w - rw) / full_w;
-                let red_y = (full_w - rh) / full_w;
+                let red_y = 2.0 * (full_h - rh) / full_h;
 
                 let mut uh = base_u;
                 uh.extra = [red_x / rw, taps, 0.0, 0.0];
@@ -1692,7 +1902,7 @@ impl PostFx {
                     clear,
                     &self.uniform_bg,
                     oh,
-                    t.bg_scene(scene_idx),
+                    &t.bg_scene[scene_idx],
                     Some(&t.depth_bg),
                 );
                 let mut uv = base_u;
@@ -1701,7 +1911,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof near down v",
-                    &self.dof_down_v,
+                    &dof.down_v,
                     v_col,
                     clear,
                     &self.uniform_bg,
@@ -1726,7 +1936,7 @@ impl PostFx {
                     draw_pass(
                         encoder,
                         "dof near coc mask",
-                        &self.dof_coc_filter,
+                        &dof.coc_filter,
                         dst,
                         clear,
                         &self.uniform_bg,
@@ -1740,7 +1950,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof near fixup coc",
-                    &self.dof_fixup_coc,
+                    &dof.fixup_coc,
                     v_b,
                     clear,
                     &self.uniform_bg,
@@ -1754,7 +1964,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof near bokeh",
-                    &self.dof_bokeh_near,
+                    &dof.bokeh_near,
                     v_a,
                     clear,
                     &self.uniform_bg,
@@ -1766,7 +1976,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "dof near tent",
-                    &self.dof_tent,
+                    &dof.tent,
                     v_b,
                     clear,
                     &self.uniform_bg,
@@ -1779,7 +1989,7 @@ impl PostFx {
                     encoder,
                     "dof near resolve",
                     &dp.dof_resolve_near,
-                    &dof.dof_scene_b,
+                    &t.dof_scene_b,
                     clear,
                     &self.uniform_bg,
                     or,
@@ -1789,37 +1999,13 @@ impl PostFx {
             }
             scene_idx = 2;
         }
-        }
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: dof");
         }
-        if scene_idx > 0 {
-            if let (Some(probe), Some(dof)) = (pixel_probe, t.dof.as_ref()) {
-                // owned_textures[1] = dof_scene_a (scene_idx 1), [2] = dof_scene_b (scene_idx 2)
-                if let Some(tex) = dof.owned_textures.get(scene_idx) {
-                    probe.tap_tex(
-                        encoder,
-                        crate::pixel_probe::TAP_DOF,
-                        tex,
-                        size,
-                        crate::pixel_probe::TapFormat::Rgba16Float,
-                        format!("far={far_i:.2}, near={near_i:.2}"),
-                    );
-                }
-            }
-        }
 
         // ----------------------------------------------------------- Stage 2: Bloom
-        let bloom_on = !bypass
-            && params.bloom_allowed
-            && params.bloom_intensity > 0.0001
-            && self.bloom_filterable
-            && self.bloom_up.is_some();
         let mut bloom_slot: usize = 0; // 0 = black, 1 = bloom[0] (HQ), 2 = bloom[2] (LQ)
         if bloom_on {
-            let Some(ref bloom_up) = self.bloom_up else {
-                unreachable!("bloom_on requires bloom_up pipeline");
-            };
             let (start_level, levels, lod) =
                 studio_bloom_schedule(size, params.bloom_size, params.post_fx_tier);
             for i in start_level..levels {
@@ -1828,7 +2014,7 @@ impl PostFx {
                 ub.extra = [1.0 / dst_sz[0] as f32, 1.0 / dst_sz[1] as f32, 0.0, 0.0];
                 let ob = push_u(ub);
                 let (pipe, bg) = if i == start_level {
-                    (&self.bloom_extract, t.bg_scene(scene_idx))
+                    (&self.bloom_extract, &t.bg_scene[scene_idx])
                 } else {
                     (&self.bloom_down, &t.bg_bloom_down[i - 1])
                 };
@@ -1867,7 +2053,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "postfx bloom up",
-                    bloom_up,
+                    &self.bloom_up,
                     &t.bloom_views[i],
                     load,
                     &self.uniform_bg,
@@ -1876,36 +2062,17 @@ impl PostFx {
                     None,
                 );
             }
-            bloom_slot = if start_level == 0 { 1 } else { 2 };
+            bloom_slot = if start_level <= 1 { 1 } else { 2 };
         }
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: bloom");
         }
-        if bloom_slot != 0 {
-            if let Some(probe) = pixel_probe {
-                let b_idx = if bloom_slot == 1 { 0 } else { 2 };
-                probe.tap_tex(
-                    encoder,
-                    crate::pixel_probe::TAP_BLOOM,
-                    &t.bloom_textures[b_idx],
-                    t.bloom_sizes[b_idx],
-                    crate::pixel_probe::TapFormat::Rgba16Float,
-                    format!(
-                        "int={:.2}, thresh={:.2}, mip={b_idx}",
-                        params.bloom_intensity, params.bloom_threshold
-                    ),
-                );
-            }
-        }
 
         // ----------------------------------------------------------- Stage 3: SunRays
-        let sr_on = !bypass
-            && !params.is_ortho
-            && params.post_fx_tier >= 3
-            && params.sun_rays_enabled
-            && sr_cb_intensity > 0.0;
         let sr_slot = usize::from(sr_on);
         if sr_on {
+            let dp = self.depth_pipes[dp_slot].as_ref().expect("postfx depth pipes");
+            let sr = self.sunrays_pipes.as_ref().expect("postfx sunrays pipes");
             let od = push_u(base_u);
             draw_pass(
                 encoder,
@@ -1915,7 +2082,7 @@ impl PostFx {
                 clear,
                 &self.uniform_bg,
                 od,
-                &t.bg_scene_hdr,
+                &t.bg_scene[0],
                 Some(&t.depth_bg),
             );
             let mut um = base_u;
@@ -1924,7 +2091,7 @@ impl PostFx {
             draw_pass(
                 encoder,
                 "postfx sunrays march",
-                &self.sunrays_march,
+                &sr.march,
                 &t.sr_march,
                 clear,
                 &self.uniform_bg,
@@ -1938,7 +2105,7 @@ impl PostFx {
             draw_pass(
                 encoder,
                 "postfx sunrays radial",
-                &self.sunrays_radial,
+                &sr.radial,
                 &t.sr_radial,
                 clear,
                 &self.uniform_bg,
@@ -1946,22 +2113,11 @@ impl PostFx {
                 &t.bg_sr_radial,
                 None,
             );
-            if let Some(probe) = pixel_probe {
-                if let Some(tex) = t.owned_textures.get(2) {
-                    probe.tap_tex(
-                        encoder,
-                        crate::pixel_probe::TAP_SUNRAYS,
-                        tex,
-                        t.quarter_size,
-                        crate::pixel_probe::TapFormat::Rgba16Float,
-                        format!("int={sr_cb_intensity:.2}"),
-                    );
-                }
-            }
         }
 
         // ----------------------------------------------------------- Stage 4: Blur + FXCompositing
         if blur_weight > 0.0 {
+            let blur = self.blur_pipes.as_ref().expect("postfx blur pipes");
             let qw = t.quarter_size[0] as f32;
             let qh = t.quarter_size[1] as f32;
             let hq_down = if params.post_fx_tier >= 2 { 1.0 } else { 0.0 };
@@ -1975,12 +2131,12 @@ impl PostFx {
             draw_pass(
                 encoder,
                 "postfx blur down",
-                &self.blur_down,
+                &blur.blur_down,
                 if need_fx_comp { &t.blur_b } else { &t.blur_a },
                 clear,
                 &self.uniform_bg,
                 od,
-                t.bg_scene(scene_idx),
+                &t.bg_scene[scene_idx],
                 None,
             );
             if need_fx_comp {
@@ -1988,7 +2144,7 @@ impl PostFx {
                 draw_pass(
                     encoder,
                     "postfx fx composite",
-                    &self.fx_composite,
+                    &blur.fx_composite,
                     &t.blur_a,
                     clear,
                     &self.uniform_bg,
@@ -2003,7 +2159,7 @@ impl PostFx {
             draw_pass(
                 encoder,
                 "postfx blur h",
-                &self.blur_1d,
+                &blur.blur_1d,
                 &t.blur_b,
                 clear,
                 &self.uniform_bg,
@@ -2017,7 +2173,7 @@ impl PostFx {
             draw_pass(
                 encoder,
                 "postfx blur v",
-                &self.blur_1d,
+                &blur.blur_1d,
                 &t.blur_a,
                 clear,
                 &self.uniform_bg,
@@ -2025,18 +2181,6 @@ impl PostFx {
                 &t.bg_blur_v,
                 None,
             );
-            if let Some(probe) = pixel_probe {
-                if let Some(tex) = t.owned_textures.get(3) {
-                    probe.tap_tex(
-                        encoder,
-                        crate::pixel_probe::TAP_BLUR,
-                        tex,
-                        t.quarter_size,
-                        crate::pixel_probe::TapFormat::Rgba16Float,
-                        format!("weight={blur_weight:.2}, sigma={blur_sigma:.1}"),
-                    );
-                }
-            }
         }
 
         // ----------------------------------------------------------- Stage 5: ImageProcess
@@ -2044,48 +2188,34 @@ impl PostFx {
         draw_pass(
             encoder,
             "postfx image process",
-            &self.image_process,
+            if bloom_slot == 0 && sr_slot == 0 && blur_weight <= 0.0 { &self.image_process_plain } else { &self.image_process },
             display_view,
             clear,
             &self.uniform_bg,
             op,
-            t.bg_image_process(scene_idx, bloom_slot, sr_slot),
+            &t.bg_image_process[scene_idx][bloom_slot][sr_slot],
             None,
         );
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: post");
         }
-        if let Some(probe) = pixel_probe {
-            probe.tap_tex(
-                encoder,
-                crate::pixel_probe::TAP_POST,
-                display_tex,
-                size,
-                crate::pixel_probe::TapFormat::DisplayRgba8,
-                String::new(),
-            );
         }
 
         // Upload all uniform slots for this frame in a single write before submission.
         let needed_slots = self.ubo_scratch.len() / stride;
+        debug_assert!(
+            needed_slots <= self.ubo_capacity_slots,
+            "postfx emitted {needed_slots} UBO slots, exceeding pre-sized capacity {}",
+            self.ubo_capacity_slots
+        );
         if needed_slots > self.ubo_capacity_slots {
-            // Unreachable under current pass counts (< 40 slots), but safe-guard anyway.
-            self.ubo_capacity_slots = needed_slots.next_power_of_two();
-            let old = std::mem::replace(
-                &mut self.ubo,
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("postfx ubo"),
-                    size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            );
-            #[cfg(target_arch = "wasm32")]
-            old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(old);
+            self.ensure_ubo_capacity(device, needed_slots);
         }
-        queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+        if self.last_ubo != self.ubo_scratch {
+            queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+            self.last_ubo.clear();
+            self.last_ubo.extend_from_slice(&self.ubo_scratch);
+        }
     }
 }
 

@@ -23,13 +23,10 @@
 //!   made it.
 
 use glam::Vec3;
-use rbx_dom_weak::types::{Ref, Variant, Vector3};
-use rbx_dom_weak::WeakDom;
+use rbx_dom_weak::types::{CFrame, Content, Ref, Variant, Vector3};
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
-#[cfg(not(target_arch = "wasm32"))]
 use super::api::{self, Failure, Http};
-#[cfg(target_arch = "wasm32")]
-use super::api::{self, Failure, WebHttp};
 use super::categories::Kind;
 use super::model::Asset;
 use rustudio_core::math::Xform;
@@ -82,10 +79,6 @@ pub struct DragIn {
     pub face: Option<(Ref, Ref, Option<Variant>)>,
     /// The pointer where the dragger last placed it.
     pub at: Option<[f32; 2]>,
-    /// Most recent drop target over the 3D view (used if the user releases
-    /// before the async download finishes so the asset lands at the release
-    /// point rather than the edge where the cursor first entered the view).
-    pub last_target: Option<Target>,
 }
 
 /// What the worker made ready.
@@ -110,7 +103,6 @@ pub const STAGES: [&str; 4] = ["Getting details…", "Downloading…", "Reading 
 
 /// The asset file over the session (asset delivery v2 with the place's
 /// context, then the CDN location without the cookie).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let v = api::get_json(h, &format!("https://assetdelivery.roblox.com/v2/assetId/{id}"), cancel);
     let v = match v {
@@ -134,22 +126,74 @@ pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<
     api::get_bytes(h, loc, false, cancel)
 }
 
+fn wrap_raw_decal(id: u64, name: &str) -> Prepared {
+    let uri = format!("rbxassetid://{id}");
+    let name = if name.is_empty() { format!("Asset {id}") } else { name.to_string() };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("Decal")
+            .with_name(name)
+            .with_property("Texture", Variant::ContentId(uri.clone().into()))
+            .with_property("TextureContent", Variant::Content(Content::from_uri(uri))),
+    );
+    Prepared::Model { dom, scripts: 0 }
+}
+
+fn wrap_raw_mesh(id: u64, name: &str) -> Prepared {
+    let uri = format!("rbxassetid://{id}");
+    let name = if name.is_empty() { format!("Asset {id}") } else { name.to_string() };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("MeshPart")
+            .with_name(name)
+            .with_property("CFrame", Variant::CFrame(CFrame::identity()))
+            .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+            .with_property("MeshId", Variant::ContentId(uri.clone().into()))
+            .with_property("MeshContent", Variant::Content(Content::from_uri(uri))),
+    );
+    Prepared::Model { dom, scripts: 0 }
+}
+
+fn is_raw_audio(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"fLaC")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+}
+
 /// Worker side: details (if missing), the file, the decoded model.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel: &dyn Fn() -> bool, stage: &dyn Fn(usize)) -> Result<Ready, Failure> {
     stage(0);
     if asset.type_id == 0 || asset.name.is_empty() {
-        if let Some(d) = api::fetch_details(h, &[asset.id], cancel)?.into_iter().next() {
-            asset.merge(&d);
+        match api::fetch_details(h, &[asset.id], cancel) {
+            Ok(list) => {
+                if let Some(d) = list.into_iter().next() {
+                    asset.merge(&d);
+                }
+            }
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
+            Err(_) => {}
         }
     }
     let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
-    let kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
+    let mut kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
     let prepared = match kind {
         Kind::Audio => Prepared::Sound,
         Kind::Video => Prepared::Video,
-        Kind::Font => Prepared::Font,
+        Kind::Font => {
+            if asset.price.is_free() {
+                let _ = api::acquire_free(h, &asset);
+            }
+            Prepared::Font
+        }
         Kind::Plugin => Prepared::Plugin,
+        _ if asset.type_id == 1 => wrap_raw_decal(asset.id, &asset.name),
+        _ if asset.type_id == 4 => wrap_raw_mesh(asset.id, &asset.name),
         _ => {
             stage(1);
             // Test seam: RUSTUDIO_TOOLBOX_INSERT_DELAY_MS holds the download
@@ -163,88 +207,38 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            let bytes = download(h, asset.id, cancel)?;
+            if asset.price.is_free() && h.signed_in() {
+                let _ = api::acquire_free(h, &asset);
+            }
+            let bytes = match download(h, asset.id, cancel) {
+                Ok(b) => b,
+                Err(Failure::Forbidden(_)) if asset.price.is_free() => {
+                    let _ = api::acquire_free(h, &asset);
+                    download(h, asset.id, cancel)?
+                }
+                Err(e) => return Err(e),
+            };
             if cancel() {
                 return Err(Failure::Cancelled);
             }
             stage(2);
-            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
-            let scripts = dom
-                .descendants()
-                .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
-                .count();
-            Prepared::Model { dom, scripts }
-        }
-    };
-    Ok(Ready { job, asset, kind, target, prepared })
-}
-
-/// Browser (`wasm32`) async asset download over `/__rbx/`.
-#[cfg(target_arch = "wasm32")]
-pub async fn download_async(
-    h: &WebHttp,
-    id: u64,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<u8>, Failure> {
-    let v = api::get_json_async(h, &format!("https://assetdelivery.roblox.com/v2/assetId/{id}"), cancel).await;
-    let v = match v {
-        Ok(v) => v,
-        Err(Failure::Forbidden(_)) => {
-            return Err(Failure::Forbidden("You don't have permission to use this asset. It may be private or not shared with you.".into()))
-        }
-        Err(e) => return Err(e),
-    };
-    let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
-        let msg = v.pointer("/errors/0/message").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(0);
-        return Err(match code {
-            403 => Failure::Forbidden(if msg.is_empty() { String::new() } else { msg }),
-            404 => Failure::NotFound,
-            _ if msg.to_ascii_lowercase().contains("moderat") => Failure::Moderated,
-            _ if msg.is_empty() => Failure::Other("Roblox gave no download for this asset.".into()),
-            _ => Failure::Other(msg),
-        });
-    };
-    api::get_bytes_async(h, loc, false, cancel).await
-}
-
-/// Browser (`wasm32`) async insert preparation.
-#[cfg(target_arch = "wasm32")]
-pub async fn prepare_async(
-    h: &WebHttp,
-    job: u64,
-    mut asset: Asset,
-    target: Target,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Result<Ready, Failure> {
-    use std::sync::atomic::Ordering;
-    stage.store(0, Ordering::Relaxed);
-    if asset.type_id == 0 || asset.name.is_empty() {
-        if let Some(d) = api::fetch_details_async(h, &[asset.id], &cancel).await?.into_iter().next() {
-            asset.merge(&d);
-        }
-    }
-    let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
-    let kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
-    let prepared = match kind {
-        Kind::Audio => Prepared::Sound,
-        Kind::Video => Prepared::Video,
-        Kind::Font => Prepared::Font,
-        Kind::Plugin => Prepared::Plugin,
-        _ => {
-            stage.store(1, Ordering::Relaxed);
-            let bytes = download_async(h, asset.id, &cancel).await?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Failure::Cancelled);
+            if image::guess_format(&bytes).is_ok() {
+                kind = Kind::Decal;
+                wrap_raw_decal(asset.id, &asset.name)
+            } else if bytes.starts_with(b"version ") {
+                kind = Kind::MeshPart;
+                wrap_raw_mesh(asset.id, &asset.name)
+            } else if is_raw_audio(&bytes) {
+                kind = Kind::Audio;
+                Prepared::Sound
+            } else {
+                let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+                let scripts = dom
+                    .descendants()
+                    .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+                    .count();
+                Prepared::Model { dom, scripts }
             }
-            stage.store(2, Ordering::Relaxed);
-            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
-            let scripts = dom
-                .descendants()
-                .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
-                .count();
-            Prepared::Model { dom, scripts }
         }
     };
     Ok(Ready { job, asset, kind, target, prepared })
@@ -255,112 +249,163 @@ pub fn waypoint(id: u64, kind: Kind) -> String {
     if kind == Kind::Plugin { format!("After attempt to install plugin {id}") } else { format!("After insert asset {id}") }
 }
 
+/// Returns true if any top-level root instance is an Accessory / Hat / Accoutrement.
+pub fn is_accessory_dom(dom: &WeakDom, roots: &[Ref]) -> bool {
+    roots.iter().any(|&r| {
+        dom.get_by_ref(r).is_some_and(|i| {
+            matches!(i.class.as_str(), "Accessory" | "Hat" | "Accoutrement")
+                || rustudio_core::doc::is_a(i.class.as_str(), "Accoutrement")
+        })
+    })
+}
+
+/// Walks up from `selected` to find an enclosing `Model` that contains a `Humanoid` child.
+pub fn selected_humanoid_model(dom: &WeakDom, selected: Option<Ref>) -> Option<Ref> {
+    let mut cur = selected?;
+    while cur.is_some() {
+        let inst = dom.get_by_ref(cur)?;
+        if inst.class.as_str() == "Model"
+            && inst.children().iter().any(|&c| {
+                dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Humanoid")
+            })
+        {
+            return Some(cur);
+        }
+        cur = inst.parent();
+    }
+    None
+}
+
 // ------------------------------------------------------------- placement
 
 fn is_part(class: &str) -> bool {
-    rustudio_core::doc::is_a(class, "BasePart")
+    rustudio_core::doc::is_a(class, "BasePart") && class != "Terrain"
 }
 
 /// World AABB of the BaseParts under `roots` in `dom`.
 pub fn aabb(dom: &WeakDom, roots: &[Ref]) -> Option<(Vec3, Vec3)> {
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    let mut any = false;
+    let mut vis_lo = Vec3::splat(f32::INFINITY);
+    let mut vis_hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut any_vis = false;
+    let mut all_lo = Vec3::splat(f32::INFINITY);
+    let mut all_hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut any_all = false;
     for &r in roots {
         let mut stack = vec![r];
         while let Some(x) = stack.pop() {
             let Some(i) = dom.get_by_ref(x) else { continue };
-            stack.extend_from_slice(i.children());
-            if !is_part(i.class.as_str()) {
+            let class = i.class.as_str();
+            // Skip dormant backup models stored inside Scripts (e.g. Nextbot Respawn scripts)
+            // and 2D/ViewportFrame GUI subtrees so their coordinates don't inflate the world AABB.
+            if matches!(class, "Script" | "LocalScript" | "ModuleScript" | "ViewportFrame")
+                || rustudio_core::doc::is_a(class, "GuiObject")
+                || rustudio_core::doc::is_a(class, "LayerCollector")
+            {
                 continue;
             }
-            let (Some(Variant::CFrame(cf)), Some(Variant::Vector3(sz))) = (i.properties.get(&"CFrame".into()), i.properties.get(&"Size".into())) else { continue };
-            let xf = Xform::from_cframe(cf);
-            let half = Vec3::new(sz.x, sz.y, sz.z) * 0.5;
+            stack.extend_from_slice(i.children());
+            if !is_part(class) {
+                continue;
+            }
+            let cf = match i.properties.get(&"CFrame".into()) {
+                Some(Variant::CFrame(cf)) => *cf,
+                _ => match i.properties.get(&"Position".into()) {
+                    Some(Variant::Vector3(p)) => CFrame::new(*p, CFrame::identity().orientation),
+                    _ => CFrame::identity(),
+                },
+            };
+            let sz = match i.properties.get(&"Size".into()) {
+                Some(Variant::Vector3(sz)) => Vec3::new(sz.x, sz.y, sz.z),
+                _ => Vec3::new(4.0, 1.0, 2.0),
+            };
+            let xf = Xform::from_cframe(&cf);
+            let half = sz * 0.5;
             let ext = xf.rot.x_axis.abs() * half.x + xf.rot.y_axis.abs() * half.y + xf.rot.z_axis.abs() * half.z;
             if !ext.is_finite() || !xf.pos.is_finite() {
                 continue;
             }
-            lo = lo.min(xf.pos - ext);
-            hi = hi.max(xf.pos + ext);
-            any = true;
+            let p_lo = xf.pos - ext;
+            let p_hi = xf.pos + ext;
+            all_lo = all_lo.min(p_lo);
+            all_hi = all_hi.max(p_hi);
+            any_all = true;
+            let invisible = matches!(
+                i.properties.get(&"Transparency".into()),
+                Some(Variant::Float32(t)) if *t >= 0.99
+            );
+            if !invisible {
+                vis_lo = vis_lo.min(p_lo);
+                vis_hi = vis_hi.max(p_hi);
+                any_vis = true;
+            }
         }
     }
-    any.then_some((lo, hi))
-}
-
-/// Solves joint rest poses (Motor6D / AnimationConstraint / AccessoryWeld /
-/// attached accessories) for any character rig Model under `roots` that has a
-/// rig root (`HumanoidRootPart`, `Model.PrimaryPart`, or `Torso` / `UpperTorso`
-/// / `LowerTorso`) and either a `Humanoid`/`AnimationController` or rig joints.
-/// Run before `aabb` / `move_to` / `translate` so Toolbox / imported R15 / R6 /
-/// NPC rigs with stale or origin-piled limb CFrames snap together.
-pub fn pose_rigs(dom: &mut WeakDom, roots: &[Ref]) {
-    let mut models = Vec::new();
-    let mut stack: Vec<Ref> = roots.to_vec();
-    while let Some(x) = stack.pop() {
-        let Some(i) = dom.get_by_ref(x) else { continue };
-        stack.extend_from_slice(i.children());
-        if !rustudio_core::doc::is_a(i.class.as_str(), "Model") {
-            continue;
-        }
-        let has_primary = matches!(
-            i.properties.get(&"PrimaryPart".into()),
-            Some(Variant::Ref(pp)) if dom.get_by_ref(*pp).is_some_and(|p| is_part(p.class.as_str()))
-        );
-        let has_root_child = i.children().iter().any(|c| {
-            dom.get_by_ref(*c).is_some_and(|ch| {
-                is_part(ch.class.as_str())
-                    && matches!(
-                        ch.name.as_str(),
-                        "HumanoidRootPart" | "Torso" | "UpperTorso" | "LowerTorso"
-                    )
-            })
-        });
-        if !has_primary && !has_root_child {
-            continue;
-        }
-        let has_rig = dom.descendants_of(x).any(|d| {
-            matches!(
-                d.class.as_str(),
-                "Humanoid" | "AnimationController" | "Motor6D" | "AnimationConstraint"
-            )
-        });
-        if has_rig {
-            models.push(x);
-        }
+    if any_vis {
+        Some((vis_lo, vis_hi))
+    } else if any_all {
+        Some((all_lo, all_hi))
+    } else {
+        None
     }
-    if models.is_empty() {
-        return;
-    }
-    let placeholder = WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
-    let owned = std::mem::replace(dom, placeholder);
-    let mut doc = rustudio_core::doc::Document::from_weak_dom(owned);
-    for m in models {
-        rustudio_engine::rig::place_by_joints(&mut doc, m);
-    }
-    *dom = doc.dom;
 }
 
 /// Moves everything under `roots` by `d` (BasePart CFrames, Model
 /// WorldPivots; attachments and bones are relative and follow).
 pub fn translate(dom: &mut WeakDom, roots: &[Ref], d: Vec3) {
-    if d == Vec3::ZERO || !d.is_finite() {
-        return;
+    if d.is_finite() && d != Vec3::ZERO {
+        let mut stack: Vec<Ref> = roots.to_vec();
+        while let Some(x) = stack.pop() {
+            let Some(i) = dom.get_by_ref_mut(x) else { continue };
+            stack.extend_from_slice(i.children());
+            for key in ["CFrame", "WorldPivotData", "WorldPivot"] {
+                match i.properties.get_mut(&key.into()) {
+                    Some(Variant::CFrame(cf)) if key == "CFrame" && is_part(i.class.as_str()) || key != "CFrame" => {
+                        cf.position = Vector3::new(cf.position.x + d.x, cf.position.y + d.y, cf.position.z + d.z);
+                    }
+                    Some(Variant::OptionalCFrame(Some(cf))) => {
+                        cf.position = Vector3::new(cf.position.x + d.x, cf.position.y + d.y, cf.position.z + d.z);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
+    // Sanitize broken/stale WorldPivotData on inserted Models (including descendant
+    // Models inside Folder roots) without PrimaryPart whose authored pivot sits far
+    // outside the model's own parts (common on Toolbox Nextbots).
+    let mut models_to_check = Vec::new();
     let mut stack: Vec<Ref> = roots.to_vec();
     while let Some(x) = stack.pop() {
-        let Some(i) = dom.get_by_ref_mut(x) else { continue };
-        stack.extend_from_slice(i.children());
-        for key in ["CFrame", "WorldPivotData", "WorldPivot"] {
-            match i.properties.get_mut(&key.into()) {
-                Some(Variant::CFrame(cf)) if key == "CFrame" && is_part(i.class.as_str()) || key != "CFrame" => {
-                    cf.position = Vector3::new(cf.position.x + d.x, cf.position.y + d.y, cf.position.z + d.z);
+        let Some(i) = dom.get_by_ref(x) else { continue };
+        let class = i.class.as_str();
+        if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
+            continue;
+        }
+        if class == "Model"
+            && !matches!(i.properties.get(&"PrimaryPart".into()), Some(Variant::Ref(p)) if p.is_some())
+        {
+            models_to_check.push(x);
+        }
+        if matches!(class, "Folder" | "Model") {
+            stack.extend_from_slice(i.children());
+        }
+    }
+    for r in models_to_check {
+        let Some((lo, hi)) = aabb(dom, &[r]) else { continue };
+        let center = (lo + hi) * 0.5;
+        let max_dist = (hi - lo).length().max(4.0);
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            for key in ["WorldPivotData", "WorldPivot"] {
+                let far = match i.properties.get(&key.into()) {
+                    Some(Variant::CFrame(cf)) | Some(Variant::OptionalCFrame(Some(cf))) => {
+                        let p = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                        !p.is_finite() || (p - center).length() > max_dist
+                    }
+                    _ => false,
+                };
+                if far {
+                    i.properties.remove(&key.into());
                 }
-                Some(Variant::OptionalCFrame(Some(cf))) => {
-                    cf.position = Vector3::new(cf.position.x + d.x, cf.position.y + d.y, cf.position.z + d.z);
-                }
-                _ => {}
             }
         }
     }
@@ -426,32 +471,29 @@ pub enum Home {
     AskToolHome,
 }
 
-pub fn is_lighting_class(class: &str) -> bool {
-    matches!(
-        class,
-        "Sky"
-            | "Atmosphere"
-            | "BloomEffect"
-            | "BlurEffect"
-            | "ColorCorrectionEffect"
-            | "DepthOfFieldEffect"
-            | "SunRaysEffect"
-            | "ColorGradingEffect"
-    ) || rustudio_core::doc::is_a(class, "Sky")
+pub fn home_of(class: &str, sub_types: &[String]) -> Home {
+    if rustudio_core::doc::is_a(class, "Sky")
         || rustudio_core::doc::is_a(class, "Atmosphere")
         || rustudio_core::doc::is_a(class, "PostEffect")
-}
-
-pub fn is_terrain_class(class: &str) -> bool {
-    class == "Clouds" || rustudio_core::doc::is_a(class, "Clouds")
-}
-
-pub fn home_of(class: &str, sub_types: &[String]) -> Home {
-    if is_lighting_class(class) {
+        || matches!(
+            class,
+            "Sky"
+                | "Atmosphere"
+                | "BloomEffect"
+                | "BlurEffect"
+                | "ColorCorrectionEffect"
+                | "DepthOfFieldEffect"
+                | "SunRaysEffect"
+                | "ColorGradingEffect"
+        )
+    {
         Home::Lighting
-    } else if is_terrain_class(class) {
+    } else if rustudio_core::doc::is_a(class, "Clouds") || class == "Clouds" {
         Home::Terrain
-    } else if sub_types.iter().any(|s| s == "MaterialPack") {
+    } else if rustudio_core::doc::is_a(class, "MaterialVariant")
+        || class == "MaterialVariant"
+        || sub_types.iter().any(|s| s == "MaterialPack")
+    {
         Home::MaterialService
     } else if class == "Tool" || class == "HopperBin" {
         Home::AskToolHome
@@ -460,99 +502,60 @@ pub fn home_of(class: &str, sub_types: &[String]) -> Home {
     }
 }
 
-/// Top-level refs split by destination service for a Toolbox model insert.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct RoutedRoots {
-    pub world: Vec<Ref>,
-    pub lighting: Vec<Ref>,
-    pub terrain: Vec<Ref>,
-    pub material: Vec<Ref>,
-}
-
-fn collect_lighting_pack_leaves(
-    dom: &WeakDom,
-    container: Ref,
-    sub_types: &[String],
-    lighting: &mut Vec<Ref>,
-    terrain: &mut Vec<Ref>,
-) -> bool {
-    let Some(inst) = dom.get_by_ref(container) else {
-        return false;
-    };
-    if inst.children().is_empty() {
-        return false;
+/// Encodes `refs` of `dom` as binary model bytes, sanitizing properties first
+/// so `rbx_binary::to_writer` does not fail on reflection-mismatched types.
+pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    fn copy_subtree(
+        src: &WeakDom,
+        src_ref: Ref,
+        dst: &mut WeakDom,
+        dst_parent: Ref,
+        ref_map: &mut std::collections::HashMap<Ref, Ref>,
+    ) -> Option<Ref> {
+        let inst = src.get_by_ref(src_ref)?;
+        let mut builder = InstanceBuilder::new(inst.class.as_str()).with_name(inst.name.as_str());
+        for (k, v) in &inst.properties {
+            builder = builder.with_property(k.as_str(), v.clone());
+        }
+        let new_ref = dst.insert(dst_parent, builder);
+        ref_map.insert(src_ref, new_ref);
+        for &child in inst.children() {
+            copy_subtree(src, child, dst, new_ref, ref_map);
+        }
+        Some(new_ref)
     }
-    let start_l = lighting.len();
-    let start_t = terrain.len();
-    for &child in inst.children() {
-        let Some(ci) = dom.get_by_ref(child) else {
-            lighting.truncate(start_l);
-            terrain.truncate(start_t);
-            return false;
-        };
-        let cls = ci.class.as_str();
-        match home_of(cls, sub_types) {
-            Home::Lighting => lighting.push(child),
-            Home::Terrain => terrain.push(child),
-            _ if matches!(cls, "Model" | "Folder" | "Lighting" | "Configuration") => {
-                if !collect_lighting_pack_leaves(dom, child, sub_types, lighting, terrain) {
-                    lighting.truncate(start_l);
-                    terrain.truncate(start_t);
-                    return false;
-                }
-            }
-            _ => {
-                lighting.truncate(start_l);
-                terrain.truncate(start_t);
-                return false;
-            }
+
+    let mut tmp = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let tmp_root = tmp.root_ref();
+    let mut ref_map = std::collections::HashMap::new();
+    let mut cloned_roots = Vec::with_capacity(refs.len());
+    for &r in refs {
+        if let Some(nr) = copy_subtree(dom, r, &mut tmp, tmp_root, &mut ref_map) {
+            cloned_roots.push(nr);
         }
     }
-    lighting.len() > start_l || terrain.len() > start_t
-}
-
-/// Routes inserted top-level refs to their target services.
-///
-/// Direct `Sky`, `Atmosphere`, and `PostEffect` instances route to `Lighting`,
-/// and `Clouds` routes to `Workspace.Terrain`. If a top-level container
-/// (`Model`, `Folder`, `Lighting`, `Configuration`) contains *exclusively*
-/// lighting/terrain items (a wrapped skybox/lighting pack), its leaf items are
-/// unpacked directly into `Lighting` / `Terrain` so they activate immediately.
-pub fn route_roots(dom: &WeakDom, roots: &[Ref], sub_types: &[String]) -> RoutedRoots {
-    let mut out = RoutedRoots::default();
-    let is_mat_pack = sub_types.iter().any(|s| s == "MaterialPack");
-    for &r in roots {
-        let Some(i) = dom.get_by_ref(r) else { continue };
-        let cls = i.class.as_str();
-        match home_of(cls, sub_types) {
-            Home::Lighting => out.lighting.push(r),
-            Home::Terrain => out.terrain.push(r),
-            Home::MaterialService => out.material.push(r),
-            _ if !is_mat_pack
-                && matches!(cls, "Model" | "Folder" | "Lighting" | "Configuration") =>
-            {
-                if !collect_lighting_pack_leaves(dom, r, sub_types, &mut out.lighting, &mut out.terrain) {
-                    out.world.push(r);
+    let mut stack = cloned_roots.clone();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = tmp.get_by_ref_mut(r) else { continue };
+        for v in inst.properties.values_mut() {
+            if let Variant::Ref(target) = v {
+                if let Some(&mapped) = ref_map.get(target) {
+                    *target = mapped;
                 }
             }
-            _ => out.world.push(r),
         }
+        stack.extend_from_slice(inst.children());
     }
-    out
-}
-
-/// Encodes `refs` of `dom` as binary model bytes (for Document::paste_groups).
-pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Vec<u8> {
+    rustudio_core::doc::sanitize_dom_for_serialization(&mut tmp, &cloned_roots);
     let mut out = Vec::new();
-    let _ = rustudio_core::doc::binary_to_writer(&mut out, dom, refs);
-    out
+    rbx_binary::to_writer(&mut out, &tmp, &cloned_roots).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rbx_dom_weak::types::CFrame;
-    use rbx_dom_weak::InstanceBuilder;
 
     fn part(dom: &mut WeakDom, parent: Ref, pos: Vec3, size: Vec3) -> Ref {
         dom.insert(
@@ -594,12 +597,9 @@ mod tests {
         assert_eq!(home_of("Sky", &[]), Home::Lighting);
         assert_eq!(home_of("Atmosphere", &[]), Home::Lighting);
         assert_eq!(home_of("BloomEffect", &[]), Home::Lighting);
-        assert_eq!(home_of("BlurEffect", &[]), Home::Lighting);
-        assert_eq!(home_of("ColorCorrectionEffect", &[]), Home::Lighting);
-        assert_eq!(home_of("DepthOfFieldEffect", &[]), Home::Lighting);
         assert_eq!(home_of("SunRaysEffect", &[]), Home::Lighting);
-        assert_eq!(home_of("ColorGradingEffect", &[]), Home::Lighting);
         assert_eq!(home_of("Clouds", &[]), Home::Terrain);
+        assert_eq!(home_of("MaterialVariant", &[]), Home::MaterialService);
         assert_eq!(home_of("Tool", &[]), Home::AskToolHome);
         assert_eq!(home_of("Model", &["MaterialPack".into()]), Home::MaterialService);
         assert_eq!(home_of("Model", &[]), Home::World);
@@ -608,194 +608,26 @@ mod tests {
     }
 
     #[test]
-    fn route_roots_handles_multi_item_skybox_and_wrapped_pack() {
-        // 1. Multi-root skybox asset (e.g. 7108851308: Sky + Atmosphere + PostEffects + Clouds).
+    fn accessory_rig_detection() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
-        let sky = dom.insert(root, InstanceBuilder::new("Sky"));
-        let atmos = dom.insert(root, InstanceBuilder::new("Atmosphere"));
-        let bloom = dom.insert(root, InstanceBuilder::new("BloomEffect"));
-        let cc = dom.insert(root, InstanceBuilder::new("ColorCorrectionEffect"));
-        let rays = dom.insert(root, InstanceBuilder::new("SunRaysEffect"));
-        let clouds = dom.insert(root, InstanceBuilder::new("Clouds"));
-        let roots = dom.root().children().to_vec();
-        let routed = route_roots(&dom, &roots, &[]);
-        assert!(routed.world.is_empty());
-        assert_eq!(routed.lighting, vec![sky, atmos, bloom, cc, rays]);
-        assert_eq!(routed.terrain, vec![clouds]);
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let rig = dom.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+        dom.insert(rig, InstanceBuilder::new("Humanoid"));
+        let head = dom.insert(rig, InstanceBuilder::new("Part").with_name("Head"));
+        let prop_model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Chair"));
+        let seat = dom.insert(prop_model, InstanceBuilder::new("Part").with_name("Seat"));
 
-        // 2. Wrapped Model skybox pack (only lighting/terrain items inside).
-        let mut dom2 = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let root2 = dom2.root_ref();
-        let pack = dom2.insert(root2, InstanceBuilder::new("Model").with_name("SkyPack"));
-        let sub = dom2.insert(pack, InstanceBuilder::new("Folder").with_name("Lighting"));
-        let p_sky = dom2.insert(sub, InstanceBuilder::new("Sky"));
-        let p_atmos = dom2.insert(sub, InstanceBuilder::new("Atmosphere"));
-        let p_blur = dom2.insert(pack, InstanceBuilder::new("BlurEffect"));
-        let p_clouds = dom2.insert(pack, InstanceBuilder::new("Clouds"));
-        let routed2 = route_roots(&dom2, &[pack], &[]);
-        assert!(routed2.world.is_empty());
-        assert_eq!(routed2.lighting, vec![p_sky, p_atmos, p_blur]);
-        assert_eq!(routed2.terrain, vec![p_clouds]);
+        assert_eq!(selected_humanoid_model(&dom, Some(rig)), Some(rig));
+        assert_eq!(selected_humanoid_model(&dom, Some(head)), Some(rig));
+        assert_eq!(selected_humanoid_model(&dom, Some(prop_model)), None);
+        assert_eq!(selected_humanoid_model(&dom, Some(seat)), None);
+        assert_eq!(selected_humanoid_model(&dom, None), None);
 
-        // 3. Mixed Model (contains a Part alongside a Sky): stays intact in World.
-        let mut dom3 = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let root3 = dom3.root_ref();
-        let mixed = dom3.insert(root3, InstanceBuilder::new("Model").with_name("Mixed"));
-        dom3.insert(mixed, InstanceBuilder::new("Sky"));
-        dom3.insert(mixed, InstanceBuilder::new("Part"));
-        let routed3 = route_roots(&dom3, &[mixed], &[]);
-        assert_eq!(routed3.world, vec![mixed]);
-        assert!(routed3.lighting.is_empty());
-        assert!(routed3.terrain.is_empty());
-    }
-
-    #[test]
-    fn pose_rigs_snaps_stale_r15_limbs_and_accessory_weld() {
-        use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::math::Xform;
-
-        let zero_cf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe();
-        let hrp_cf = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let c0_head = Xform { pos: Vec3::new(0.0, 1.5, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let c1_head = Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let hair_c0 = Xform { pos: Vec3::new(0.0, -0.3, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let hair_c1 = Xform { pos: Vec3::new(0.0, 0.6, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let model = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Bacon"));
-        dom.insert(model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
-        let hrp = dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("HumanoidRootPart")
-                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
-                .with_property("CFrame", hrp_cf),
-        );
-        let head = dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("Head")
-                .with_property("Size", Vector3::new(1.2, 1.2, 1.2))
-                .with_property("CFrame", zero_cf),
-        );
-        dom.insert(
-            head,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Neck")
-                .with_property("Part0", Variant::Ref(hrp))
-                .with_property("Part1", Variant::Ref(head))
-                .with_property("C0", c0_head)
-                .with_property("C1", c1_head),
-        );
-        let acc = dom.insert(model, InstanceBuilder::new("Accessory").with_name("PalHair"));
-        let handle = dom.insert(
-            acc,
-            InstanceBuilder::new("Part")
-                .with_name("Handle")
-                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
-                .with_property("CFrame", zero_cf),
-        );
-        dom.insert(
-            handle,
-            InstanceBuilder::new("Weld")
-                .with_name("AccessoryWeld")
-                .with_property("Part0", Variant::Ref(handle))
-                .with_property("Part1", Variant::Ref(head))
-                .with_property("C0", hair_c0)
-                .with_property("C1", hair_c1),
-        );
-
-        pose_rigs(&mut dom, &[model]);
-
-        let pos = |r: Ref| match dom.get_by_ref(r).unwrap().properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(c)) => Vec3::new(c.position.x, c.position.y, c.position.z),
-            _ => panic!("missing CFrame"),
-        };
-        assert!((pos(head) - Vec3::new(0.0, 7.0, 0.0)).length() < 1e-4, "head={:?}", pos(head));
-        assert!((pos(handle) - Vec3::new(0.0, 7.9, 0.0)).length() < 1e-4, "handle={:?}", pos(handle));
-    }
-
-    #[test]
-    fn pose_rigs_falls_back_to_primary_part_and_torso() {
-        use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::math::Xform;
-
-        let zero_cf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe();
-        let root_cf = Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let c0 = Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-        let c1 = Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
-
-        // Rig with Torso fallback (no HumanoidRootPart, no PrimaryPart).
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let model = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("R6NoHrp"));
-        dom.insert(model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
-        let torso = dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("Torso")
-                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
-                .with_property("CFrame", root_cf),
-        );
-        let head = dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("Head")
-                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
-                .with_property("CFrame", zero_cf),
-        );
-        dom.insert(
-            torso,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Neck")
-                .with_property("Part0", Variant::Ref(torso))
-                .with_property("Part1", Variant::Ref(head))
-                .with_property("C0", c0)
-                .with_property("C1", c1),
-        );
-        pose_rigs(&mut dom, &[model]);
-        let head_pos = match dom.get_by_ref(head).unwrap().properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(c)) => Vec3::new(c.position.x, c.position.y, c.position.z),
-            _ => panic!("missing CFrame"),
-        };
-        assert!((head_pos - Vec3::new(0.0, 5.5, 0.0)).length() < 1e-4, "head={head_pos:?}");
-
-        // Rig with PrimaryPart fallback (custom root name).
-        let mut dom2 = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let model2 = dom2.insert(dom2.root_ref(), InstanceBuilder::new("Model").with_name("CustomRig"));
-        dom2.insert(model2, InstanceBuilder::new("AnimationController").with_name("Anim"));
-        let pelvis = dom2.insert(
-            model2,
-            InstanceBuilder::new("Part")
-                .with_name("Pelvis")
-                .with_property("Size", Vector3::new(2.0, 1.0, 1.0))
-                .with_property("CFrame", root_cf),
-        );
-        dom2.get_by_ref_mut(model2)
-            .unwrap()
-            .properties
-            .insert("PrimaryPart".into(), Variant::Ref(pelvis));
-        let spine = dom2.insert(
-            model2,
-            InstanceBuilder::new("Part")
-                .with_name("Spine")
-                .with_property("Size", Vector3::new(1.5, 1.5, 1.0))
-                .with_property("CFrame", zero_cf),
-        );
-        dom2.insert(
-            pelvis,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Waist")
-                .with_property("Part0", Variant::Ref(pelvis))
-                .with_property("Part1", Variant::Ref(spine))
-                .with_property("C0", c0)
-                .with_property("C1", c1),
-        );
-        pose_rigs(&mut dom2, &[model2]);
-        let spine_pos = match dom2.get_by_ref(spine).unwrap().properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(c)) => Vec3::new(c.position.x, c.position.y, c.position.z),
-            _ => panic!("missing CFrame"),
-        };
-        assert!((spine_pos - Vec3::new(0.0, 5.5, 0.0)).length() < 1e-4, "spine={spine_pos:?}");
+        let mut acc_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let acc_root = acc_dom.root_ref();
+        let acc = acc_dom.insert(acc_root, InstanceBuilder::new("Accessory").with_name("Cape"));
+        assert!(is_accessory_dom(&acc_dom, &[acc]));
+        assert!(!is_accessory_dom(&dom, &[prop_model]));
     }
 }

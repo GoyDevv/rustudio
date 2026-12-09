@@ -9,14 +9,17 @@
 //! This file: the state and the menus' contents; studio_actions.rs: what
 //! each item does; studio_ribbon.rs: the top row and the ribbon.
 
+#[path = "theme.rs"]
+pub mod theme;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use egui::KeyboardShortcut;
+use egui::{Key, KeyboardShortcut, Modifiers};
 
 use crate::app::Tab;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
     Home,
     Model,
@@ -45,6 +48,17 @@ impl RibbonTab {
             RibbonTab::Plugins => "Plugins",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            RibbonTab::Home => "home",
+            RibbonTab::Model => "cube",
+            RibbonTab::Avatar => "user",
+            RibbonTab::Ui => "app-window",
+            RibbonTab::Script => "file-code",
+            RibbonTab::Plugins => "plug",
+        }
+    }
 }
 
 /// Studio's test drop-down: what the Play button starts.
@@ -66,6 +80,7 @@ impl RunType {
             RunType::ServerClients => "Server & Clients",
         }
     }
+    /// All run types (including Server & Clients multi-client playtest) are available.
     pub fn available(self) -> bool {
         true
     }
@@ -79,81 +94,21 @@ pub struct InsertPopup {
     pub opened_frame: u64,
 }
 
-/// Default presentation for newly opened Client tabs/windows in "Server & Clients" mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum PlayClientOpenMode {
-    /// Separate popped-out OS window per Client (falls back to `Docked` on
-    /// platforms where secondary OS windows aren't supported).
-    #[default]
-    OsWindow,
-    /// Docked as a center tab alongside the Server Viewport.
-    Docked,
-    /// Floating in-app dock window (`egui_dock`) inside the main Studio window.
-    InAppFloating,
-}
-
-impl PlayClientOpenMode {
-    pub const ALL: [PlayClientOpenMode; 3] = [
-        PlayClientOpenMode::OsWindow,
-        PlayClientOpenMode::Docked,
-        PlayClientOpenMode::InAppFloating,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PlayClientOpenMode::OsWindow => "OS Window",
-            PlayClientOpenMode::Docked => "Docked",
-            PlayClientOpenMode::InAppFloating => "In-App Floating",
-        }
-    }
-
-    pub fn os_window_supported() -> bool {
-        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-        {
-            false
-        }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-        {
-            !rustudio_core::rustudio_settings::mobile_ui()
-                && !rustudio_core::rustudio_settings::touch_device()
-        }
-    }
-
-    pub fn effective(self, embedded_backend: bool) -> Self {
-        if std::env::var_os("RUSTUDIO_IN_APP_CLIENTS").is_some() {
-            return PlayClientOpenMode::Docked;
-        }
-        if self == PlayClientOpenMode::OsWindow
-            && (!Self::os_window_supported() || embedded_backend)
-        {
-            PlayClientOpenMode::Docked
-        } else {
-            self
-        }
-    }
-}
-
 pub struct UiState {
     pub tab: RibbonTab,
+    /// Collapse the horizontal ribbon into the floating viewport icon palette.
+    pub ribbon_collapsed: bool,
+    /// Screen rects occupied by the floating collapsed viewport toolbar this frame.
+    pub collapsed_toolbar_rects: Vec<egui::Rect>,
     pub run_type: RunType,
-    /// Number of clients to spawn when `run_type == RunType::ServerClients` (`0..=8`, default `2`).
+    /// Number of simulated clients to launch in `RunType::ServerClients` (1..=4).
     pub server_client_count: u8,
-    /// Where new Client views open by default (`OsWindow`, `Docked`, `InAppFloating`).
-    pub play_client_open_mode: PlayClientOpenMode,
-    /// Whether Server & Client views default to Full Quality (HQ) on start/join.
-    pub play_clients_default_hq: bool,
-    /// Mobile play HUD clients dropdown popover open state.
-    pub mobile_clients_menu_open: bool,
-    /// Pending client disconnect triggered from a `Tab::PlayClient` context menu.
-    pub play_client_disconnect_req: Option<u64>,
-    /// Current frame dt for `Tab::PlayClient` viewport rendering inside `Viewer::ui`.
-    pub play_client_frame_dt: f32,
-    /// Per-frame focus bookkeeping across docked/floating/popped `Tab::PlayClient` tabs.
-    pub play_client_popped_focused: Option<usize>,
-    pub play_client_main_drawn: Vec<usize>,
-    pub play_client_main_clicked: Option<usize>,
-    pub play_server_drawn: bool,
-    pub play_server_clicked: bool,
+    /// Show the multi-client split / viewport selector bar over the 3D viewport while playing.
+    pub multi_client_split_view: bool,
+    /// When `multi_client_split_view` is open, arrange client tiles in a 2-column grid instead of a single row.
+    pub multi_client_grid_layout: bool,
+    /// Screen rect occupied by the floating multi-client viewport selector bar this frame.
+    pub multi_client_bar_rect: Option<egui::Rect>,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
     /// Panels open in the dock last frame (their menu checkmarks).
@@ -164,6 +119,11 @@ pub struct UiState {
     /// Main-window tabs in a floating window inside it (their pop-out
     /// button docks them back).
     pub floating_tabs: Vec<Tab>,
+    pub minimized_tabs: Vec<Tab>,
+    pub minimize_requests: Vec<Tab>,
+    pub restore_requests: Vec<Tab>,
+    pub expand_toggle_requests: Vec<Tab>,
+    pub minimized_tray_collapsed: bool,
     /// The panel windows last frame: key and tabs (menus and the self-test).
     pub popped: Vec<(String, Vec<Tab>)>,
     /// The tabs in the 3D view's tab group last frame.
@@ -175,111 +135,64 @@ pub struct UiState {
     pub popped_class: Option<egui::ViewportClass>,
     pub zoom: f32,
     pub show_gui: bool,
-    pub show_core_gui: bool,
-    /// The saved Core UI choice while `--show-core-ui` / `--no-core-ui`
-    /// overrides it for this run, so the override isn't written back to the
-    /// layout. A toggle in the session drops it.
-    pub show_core_gui_saved: Option<bool>,
     pub show_view_selector: bool,
-    pub show_status_bar: bool,
-    /// Set by UI toggles persisted in `layout_store` to flush immediately (important on mobile).
-    pub layout_dirty: bool,
+    /// View > Play Fills the Screen: a played game alone over the window
+    /// (RustudioApp::play_fills_screen); on by default on a phone or
+    /// tablet, RUSTUDIO_PLAY_FULL=1 / 0 sets it.
+    pub play_full: bool,
     pub grid_size: f32,
     pub about: bool,
-    /// Help > Send Debug Report… modal & Desktop crash notice (src/debug_report.rs).
-    pub debug_report: crate::debug_report::DebugReportDialog,
-    /// Set by Help / Mobile Menu "Check for Updates" to trigger `Updater::check_now`.
-    pub check_updates_requested: bool,
-    /// First-run / quick Setup Screen (theme, mobile/desktop layout, perf, haptics).
-    pub setup_open: bool,
+    /// View > GPU Driver (src/graphics_settings.rs).
+    pub graphics_settings: bool,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
-    /// File > Customize Shortcuts (src/shortcuts.rs).
-    pub shortcuts: crate::shortcuts::ShortcutBindings,
-    /// File > Manage Addons… (src/addons/ui.rs).
-    pub manage_addons: crate::addons::ui::ManageAddonsDialog,
-    /// Programmable Luau addon runtime host (src/addons/host.rs).
-    pub addon_host: crate::addons::host::AddonHost,
-    /// View > Command Palette… modal (src/addons/palette.rs).
-    pub command_palette: crate::addons::palette::CommandPalette,
-    /// Open dockable addon panel IDs last frame (`Window > Addon Panels` checkmarks).
-    pub open_addon_panels: HashSet<String>,
     pub insert_popup: Option<InsertPopup>,
-    /// Explicit screen position & last rendered rect for the 3D viewport right-click menu.
-    pub viewport_menu_pos: Option<egui::Pos2>,
-    pub viewport_menu_rect: Option<egui::Rect>,
+    pub tools: crate::studio_panels::studio_tools_panels::StudioToolsState,
+    pub anim: crate::studio_panels::anim_editor::AnimEditorState,
+    pub smart_bones: crate::smart_bones::SmartBonesState,
     pub recent: Vec<PathBuf>,
-}
-
-pub fn default_ui_zoom_for_sw_dp(sw_dp: f32) -> f32 {
-    if sw_dp > 0.0 && sw_dp < 360.0 {
-        0.8
-    } else if sw_dp > 0.0 && sw_dp < 420.0 {
-        0.85
-    } else {
-        1.0
-    }
-}
-
-fn default_ui_zoom() -> f32 {
-    #[cfg(target_os = "android")]
-    {
-        return default_ui_zoom_for_sw_dp(rustudio_core::android_ffi::smallest_screen_width_dp());
-    }
-    #[cfg(target_os = "ios")]
-    {
-        if !rustudio_core::ios_ffi::is_ipad() {
-            return 0.85;
-        }
-    }
-    1.0
 }
 
 impl Default for UiState {
     fn default() -> Self {
         UiState {
             tab: RibbonTab::Home,
+            ribbon_collapsed: false,
+            collapsed_toolbar_rects: Vec::new(),
             run_type: RunType::Test,
             server_client_count: 2,
-            play_client_open_mode: PlayClientOpenMode::OsWindow,
-            play_clients_default_hq: false,
-            mobile_clients_menu_open: false,
-            play_client_disconnect_req: None,
-            play_client_frame_dt: 1.0 / 60.0,
-            play_client_popped_focused: None,
-            play_client_main_drawn: Vec::new(),
-            play_client_main_clicked: None,
-            play_server_drawn: false,
-            play_server_clicked: false,
+            multi_client_split_view: false,
+            multi_client_grid_layout: false,
+            multi_client_bar_rect: None,
             panel_requests: Vec::new(),
             panels_open: HashSet::new(),
             dock_moves: Vec::new(),
             floating_tabs: Vec::new(),
+            minimized_tabs: Vec::new(),
+            minimize_requests: Vec::new(),
+            restore_requests: Vec::new(),
+            expand_toggle_requests: Vec::new(),
+            minimized_tray_collapsed: false,
             popped: Vec::new(),
             viewport_group: Vec::new(),
             viewport_hidden: false,
             popped_class: None,
-            zoom: default_ui_zoom(),
+            zoom: 1.0,
             show_gui: true,
-            show_core_gui: true,
-            show_core_gui_saved: None,
-            show_view_selector: true,
-            show_status_bar: true,
-            layout_dirty: false,
+            show_view_selector: rustudio_core::rustudio_settings::show_view_selector(),
+            play_full: match std::env::var("RUSTUDIO_PLAY_FULL").ok().as_deref() {
+                Some("0") => false,
+                Some(_) => true,
+                None => cfg!(target_os = "android"),
+            },
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
-            debug_report: Default::default(),
-            check_updates_requested: false,
-            setup_open: false,
+            graphics_settings: false,
             studio_settings: Default::default(),
-            shortcuts: Default::default(),
-            manage_addons: Default::default(),
-            addon_host: Default::default(),
-            command_palette: Default::default(),
-            open_addon_panels: HashSet::new(),
             insert_popup: None,
-            viewport_menu_pos: None,
-            viewport_menu_rect: None,
+            tools: Default::default(),
+            anim: Default::default(),
+            smart_bones: Default::default(),
             recent: load_recent(),
         }
     }
@@ -345,8 +258,12 @@ pub const FILE: &[M] = &[
     S,
     I("Close Place", "Ctrl+F4", "close_place"),
     S,
-    I("Import", "Ctrl+M", "import_3d"),
-    I("Import Roblox Model", "", "import_model"),
+    I("Import 3D…", "Ctrl+M", "import_3d"),
+    I("Import Roblox Model…", "", "import_model"),
+    I("Import Animation…", "", "import_animation"),
+    I("Import Image…", "", "import_image"),
+    I("Import Audio…", "", "import_audio"),
+    I("Import Script…", "", "import_script"),
     I("Export as .obj", "", "export_obj"),
     I("Export as glTF", "", "export_gltf"),
     S,
@@ -363,10 +280,9 @@ pub const FILE: &[M] = &[
     I("Avatar Settings", "", "avatar_settings"),
     I("Open Configs", "", "open_configs"),
     S,
-    I("Studio Settings", "", "studio_settings"),
+    I("Studio Settings", "Alt+S", "studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
-    I("Manage Addons…", "", "manage_addons"),
     S,
     I("Open Auto Saves", "", "auto_saves"),
     S,
@@ -391,7 +307,7 @@ pub const EDIT: &[M] = &[
     S,
     Sub("Group", &[I("Group as Model", "Ctrl+G", "group"), I("Group as Folder", "Ctrl+Alt+G", "group_folder")]),
     I("Ungroup", "Ctrl+U", "ungroup"),
-    Sub("Lock", &[I("Lock Tool", "Alt+L", "lock_tool"), I("Lock Selection", "", "lock")]),
+    Sub("Lock", &[I("Lock Selection", "Alt+L", "lock"), I("Lock Tool", "", "lock_tool")]),
     I("Unlock All", "", "unlock_all"),
     Sub("Anchor", &[I("Anchor Selection", "Alt+A", "anchor"), I("Anchor Tool", "", "anchor_tool")]),
     I("Select All", "Ctrl+A", "select_all"),
@@ -410,15 +326,17 @@ pub const EDIT: &[M] = &[
 pub const VIEW: &[M] = &[
     I("Zoom In", "Ctrl+=", "zoom_in"),
     I("Zoom Out", "Ctrl+-", "zoom_out"),
-    I("Viewport Fullscreen", "F11", "full_screen"),
-    I("Mobile UI", "", "mobile_ui"),
-    I("Virtual Keyboard", "", "virtual_keyboard"),
-    Sub("Movement Gizmos", &[
-        I("Show Movement Gizmos", "", "fly_pad"),
-        I("Customize Movement Gizmos…", "", "customize_fly_pad"),
-    ]),
+    I("Full Screen", "F11", "full_screen"),
+    I("Play Fills the Screen", "", "play_full"),
+    // Which adapter and driver draw the 3D view; on Android the Mesa
+    // driver switch (src/graphics_settings.rs). The quality settings are
+    // File > Studio Settings > rustudio > Performance.
+    I("GPU & Display Info...", "", "graphics_settings"),
+    I("Performance Overlay", "", "perf_overlay"),
+    I("Editor Virtual Joystick", "", "editor_joystick"),
+    I("Floating Mobile Windows", "", "mobile_floating_windows"),
+    I("Virtual Mouse Pointer", "", "virtual_mouse"),
     S,
-    I("Show Status Bar", "", "show_status_bar"),
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),
     Sub("Show Grid", &[
@@ -430,14 +348,9 @@ pub const VIEW: &[M] = &[
     I("Show Grid Material", "", "grid_material"),
     I("Show Wireframe Rendering", "", "wireframe"),
     I("Show UI", "", "show_ui"),
-    I("Show Core UI", "", "show_core_ui"),
     S,
     I("Show Welds", "Alt+W", "show_welds"),
     I("Show Constraint Details", "Alt+D", "constraint_details"),
-    I("Draw On Top", "", "draw_constraints_on_top"),
-    I("Show Light Guides", "", "show_light_guides"),
-    I("Show Part Comments", "", "show_part_comments"),
-    I("Toggle Comment Cursor", "C", "toggle_comment_cursor"),
     S,
     I("Expand Script Folds", "Ctrl+E", "expand_folds"),
     I("Collapse Script Folds", "Ctrl+Shift+E", "collapse_folds"),
@@ -445,16 +358,13 @@ pub const VIEW: &[M] = &[
     S,
     I("Screenshot", "", "screenshot"),
     I("MicroProfiler", "Ctrl+F6", "microprofiler"),
-    I("Command Palette…", "F1", "command_palette"),
     S,
     I("Mute", "", "mute"),
 ];
 
 pub const PLUGINS: &[M] = &[
     I("Manage Plugins", "", "manage_plugins"),
-    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-    I("Import Local Plugin…", "", "plugins_folder"),
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    I("Import Plugin...", "", "import_local_plugin"),
     I("Plugins Folder", "", "plugins_folder"),
     S,
     I("Save as Local Plugin", "", "save_local_plugin"),
@@ -473,8 +383,6 @@ pub const TEST: &[M] = &[
     I("Device Simulator", "", "device_simulator"),
     I("Controller Emulator", "", "controller_emulator"),
     I("Player Emulator", "", "player_emulator"),
-    I("Event Emulator", "", "event_emulator"),
-    I("Force Visualization", "", "force_visualization"),
     S,
     Sub("Debug Error", &[
         I("Never", "", "break_never"),
@@ -497,7 +405,6 @@ pub const TEST: &[M] = &[
 ];
 
 pub const WINDOW: &[M] = &[
-    I("AI Assistant", "Ctrl+J", "panel_assistant"),
     I("Toolbox", "", "toolbox"),
     I("File Sync", "", "file_sync"),
     I("Properties", "", "panel_properties"),
@@ -516,12 +423,6 @@ pub const WINDOW: &[M] = &[
     ]),
     Sub("Avatar", &[I("Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
     Sub("Audio", &[I("View Sounds", "", "audio_discovery")]),
-    Sub("UI & 2D", &[
-        I("Style Editor", "", "style_editor"),
-        I("9-Slice Editor", "", "nine_slice_editor"),
-        I("Path2D Editor", "", "path_editor"),
-        I("Texture Viewer", "", "texture_viewer"),
-    ]),
     Sub("Collaboration", &[I("Live Collaborators", "", "live_collaborators"), I("Invite Collaborators", "", "invite_collaborators")]),
     Sub("Debug", &[I("Breakpoints", "", "breakpoints"), I("Call Stack", "", "call_stack"), I("Watch", "", "watch")]),
     Sub("Localization", &[I("Localization Tools", "", "localization_tools")]),
@@ -536,7 +437,6 @@ pub const WINDOW: &[M] = &[
         I("Scene Analysis", "", "scene_analysis"),
     ]),
     Sub("Script", &[
-        I("Bytecode", "", "panel_bytecode"),
         I("Command Bar", "", "command_bar"),
         I("Drafts", "", "drafts"),
         I("Find in Place", "", "find_in_place"),
@@ -559,10 +459,6 @@ pub const HELP: &[M] = &[
     S,
     I("Start Studio Tour", "", "studio_tour"),
     S,
-    I("Send Debug Report…", "", "debug_report"),
-    I("Check for Updates", "", "check_updates"),
-    I("Setup Wizard…", "", "setup_screen"),
-    I("Debug Logging", "", "debug_logging"),
     I("Open Logs Folder", "", "logs_folder"),
 ];
 
@@ -605,7 +501,30 @@ fn mac_shortcut_label(s: &str) -> String {
 
 /// Shortcut text ("Ctrl+Shift+V", "Alt+P", "F5", "Del") → egui shortcut.
 pub fn parse_shortcut(s: &str) -> Option<KeyboardShortcut> {
-    crate::shortcuts::parse_shortcut(s)
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('+').collect();
+    let (key, mods) = (parts.last().copied().unwrap_or(""), &parts[..parts.len() - 1]);
+    let mut m = Modifiers::NONE;
+    for p in mods {
+        match *p {
+            "Ctrl" => m = m | Modifiers::COMMAND,
+            "Shift" => m = m | Modifiers::SHIFT,
+            "Alt" => m = m | Modifiers::ALT,
+            _ => return None,
+        }
+    }
+    let k = match key {
+        "Del" => Key::Delete,
+        "=" => Key::Equals,
+        "-" => Key::Minus,
+        "/" => Key::Slash,
+        "]" => Key::CloseBracket,
+        "[" => Key::OpenBracket,
+        other => Key::from_name(other)?,
+    };
+    Some(KeyboardShortcut::new(m, k))
 }
 
 /// Every (shortcut, action) in the menus, most modifiers first (so
@@ -712,12 +631,20 @@ mod tests {
     }
 
     #[test]
-    fn compact_phone_default_ui_zoom() {
-        assert_eq!(default_ui_zoom_for_sw_dp(0.0), 1.0);
-        assert_eq!(default_ui_zoom_for_sw_dp(320.0), 0.8);
-        assert_eq!(default_ui_zoom_for_sw_dp(360.0), 0.85);
-        assert_eq!(default_ui_zoom_for_sw_dp(412.0), 0.85);
-        assert_eq!(default_ui_zoom_for_sw_dp(420.0), 1.0);
-        assert_eq!(default_ui_zoom_for_sw_dp(600.0), 1.0);
+    fn ribbon_tab_icons_exist() {
+        for tab in RibbonTab::ALL {
+            assert!(
+                rustudio_engine::ti::has(tab.icon()),
+                "RibbonTab::{tab:?} icon {:?} missing from Tabler",
+                tab.icon()
+            );
+        }
+    }
+
+    #[test]
+    fn server_clients_available_and_default_count() {
+        assert!(RunType::ServerClients.available());
+        let ui = UiState::default();
+        assert_eq!(ui.server_client_count, 2);
     }
 }

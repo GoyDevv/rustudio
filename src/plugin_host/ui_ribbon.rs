@@ -41,7 +41,7 @@ use crate::app::{Editor, Level, Tool};
 use crate::plugin_host::api::menus::{self, MenuView, OpenMenu};
 use crate::plugin_host::api::toolbar::{self, RibbonButton, RibbonGroup};
 use rustudio_engine::runtime::Side;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 use super::{Trigger, UiKind};
 
@@ -53,13 +53,7 @@ const CELL_PAD: f32 = 6.0;
 const LABEL_MAX: f32 = 76.0;
 const GROUP_LEFT: f32 = 7.0;
 const GROUP_RIGHT: f32 = 4.0;
-const STRIP_H: f32 = 50.0;
-#[inline]
-fn failed_box() -> Color32 { theme::panel_alt() }
-#[inline]
-fn active_box() -> Color32 { if theme::is_dark() { theme::active_tab() } else { theme::select_bg() } }
-#[inline]
-fn tip_bg() -> Color32 { theme::panel_dark() }
+const STRIP_H: f32 = 54.0;
 
 /// Which VM's toolbars the editor shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,17 +88,32 @@ pub struct PluginUi {
     pub icons: IconCache,
     pub shortcuts: super::ui_shortcuts::Shortcuts,
     scroll: f32,
+    drag_active: bool,
+    drag_moved: f32,
     was_plugins_tab: bool,
     /// The ribbon tool while a plugin is activated (drawn unselected).
     saved_tool: Option<Tool>,
     /// The tool last frame, to see the person picking one.
     last_tool: Option<Tool>,
     popup_pos: HashMap<u64, Pos2>,
+    /// Last non-`None` pointer position (used when `latest_pos()` is `None`
+    /// right after touch `PointerGone` so ShowAsync popups open at the tap).
+    last_pointer_pos: Option<Pos2>,
     /// Button rects of the last drawn Plugins tab ("toolbar/button id"),
     /// the Plugins menu's toolbar entries, open popups (--ui-shots, tests).
     pub rects: Vec<(String, Rect)>,
     pub menu_rects: Vec<(String, Rect)>,
     pub popup_rects: Vec<(u64, Rect)>,
+    /// Cache key for skipping `snapshot` on idle edit frames:
+    /// `(at, doc.id, vm.ui_rev, deferred_rev, has_vm)`.
+    last_sync: Option<(Where, u64, u64, u64, bool)>,
+}
+
+impl PluginUi {
+    pub fn clear_textures(&mut self) {
+        self.icons.clear();
+        self.last_sync = None;
+    }
 }
 
 // ------------------------------------------------------------------ icons
@@ -125,21 +134,16 @@ pub struct IconCache {
     rx: Receiver<(String, Result<egui::ColorImage, String>)>,
     /// Ids whose failure Output already got, and with which message.
     kind: HashMap<String, bool>,
-    repaint_ctx: Option<egui::Context>,
 }
 
 impl Default for IconCache {
     fn default() -> Self {
         let (tx, rx) = channel();
-        IconCache { map: HashMap::new(), tx, rx, kind: HashMap::new(), repaint_ctx: None }
+        IconCache { map: HashMap::new(), tx, rx, kind: HashMap::new() }
     }
 }
 
 impl IconCache {
-    pub fn set_repaint_context(&mut self, ctx: egui::Context) {
-        self.repaint_ctx = Some(ctx);
-    }
-
     /// Starts loading `id` (once). `button`: the Output message on failure
     /// is a toolbar button's (else a PluginAction's / PluginMenu's).
     pub fn request(&mut self, id: &str, button: bool) {
@@ -151,24 +155,9 @@ impl IconCache {
         self.map.insert(id.to_string(), Icon::Loading);
         let tx = self.tx.clone();
         let owned = id.to_string();
-        let repaint = self.repaint_ctx.clone();
-        #[cfg(target_arch = "wasm32")]
-        {
-            wasm_bindgen_futures::spawn_local(async move {
-                let r = load_icon_web(&owned).await;
-                let _ = tx.send((owned, r));
-                if let Some(ctx) = repaint {
-                    ctx.request_repaint();
-                }
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let r = load_icon(&owned);
             let _ = tx.send((owned, r));
-            if let Some(ctx) = repaint {
-                ctx.request_repaint();
-            }
         });
     }
 
@@ -184,17 +173,10 @@ impl IconCache {
                 Err(_) => {
                     let local = id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://");
                     self.map.insert(id.clone(), Icon::Failed { local });
-                    #[cfg(target_arch = "wasm32")]
-                    let skipped_mobile_svg = rustudio_core::rustudio_settings::mobile_ui()
-                        && id.starts_with("rbxasset://studio_svg_textures/");
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let skipped_mobile_svg = false;
-                    if !skipped_mobile_svg {
-                        if self.kind.get(&id).copied().unwrap_or(true) {
-                            out.push(format!("Unable to load plugin icon: {id}"));
-                        } else {
-                            out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format."));
-                        }
+                    if self.kind.get(&id).copied().unwrap_or(true) {
+                        out.push(format!("Unable to load plugin icon: {id}"));
+                    } else {
+                        out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format."));
                     }
                 }
             }
@@ -204,6 +186,12 @@ impl IconCache {
 
     pub fn busy(&self) -> bool {
         self.map.values().any(|i| matches!(i, Icon::Loading))
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.kind.clear();
+        while self.rx.try_recv().is_ok() {}
     }
 
     fn texture(&mut self, ctx: &egui::Context, id: &str) -> Option<Result<egui::TextureHandle, bool>> {
@@ -224,160 +212,10 @@ impl IconCache {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-async fn fetch_rbx_asset_web(aid: rustudio_core::assets::AssetRef) -> Result<Vec<u8>, String> {
-    if aid.version.is_none() {
-        if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(aid.id) {
-            return Ok(b.as_ref().clone());
-        }
-        if rustudio_core::studio_vfs::has_local_rbx_asset(aid.id).await {
-            let url = format!("./rbx-assets/{}.bin", aid.id);
-            if let Ok(bytes) = rustudio_core::studio_vfs::fetch_url_bytes(&url).await {
-                rustudio_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
-                return Ok(bytes);
-            }
-        }
-    }
-    // Wait briefly if session restore is in flight so authenticated downloads work on boot.
-    if !rustudio_core::assets::signed_in() && rustudio_core::assets::session_is_checking() {
-        for _ in 0..80 {
-            if !rustudio_core::assets::session_is_checking() || rustudio_core::assets::signed_in() {
-                break;
-            }
-            rustudio_account::web::web_http::sleep_ms(100).await;
-        }
-    }
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        let downloader = rustudio_core::assets::session_client()
-            .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
-        let fetched = if let Some(d) = downloader {
-            match d.download_asset_async(aid.id, aid.version).await {
-                Ok(b) => Ok(b),
-                Err(_) if aid.version.is_none() => rustudio_account::public_asset_async(aid.id).await,
-                Err(e) => Err(e),
-            }
-        } else if aid.version.is_none() {
-            rustudio_account::public_asset_async(aid.id).await
-        } else {
-            Err(rustudio_account::Error::new("sign in to download versioned asset"))
-        };
-        match fetched {
-            Ok(bytes) => {
-                if aid.version.is_none() {
-                    rustudio_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
-                }
-                return Ok(bytes);
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                if attempt == 0 {
-                    rustudio_account::web::web_http::sleep_ms(350).await;
-                }
-            }
-        }
-    }
-    Err(last_err)
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
-    let try_read = || {
-        rustudio_core::studio_vfs::read_uri(id)
-            .or_else(|| id.strip_prefix("rbxasset://").and_then(rustudio_core::assets::read_studio_file))
-    };
-    if let Some(b) = try_read() {
-        return Some(b.as_ref().clone());
-    }
-    // Wait for boot / background studio pack unpacking before giving up.
-    for _ in 0..200 {
-        if !rustudio_core::studio_vfs::is_loaded() || rustudio_core::studio_vfs::is_bg_loading() {
-            rustudio_account::web::web_http::sleep_ms(100).await;
-            if let Some(b) = try_read() {
-                return Some(b.as_ref().clone());
-            }
-        } else {
-            break;
-        }
-    }
-    // Lazily fetch content-studio_svg_textures.zip from Roblox's CDN when not in the local pack.
-    let lower = id.to_ascii_lowercase();
-    if lower.starts_with("rbxlocaltheme://") || lower.starts_with("rbxasset://studio_svg_textures/") {
-        if rustudio_core::studio_vfs::ensure_svg_textures_loading() {
-            for _ in 0..200 {
-                if let Some(b) = try_read() {
-                    return Some(b.as_ref().clone());
-                }
-                if !rustudio_core::studio_vfs::is_bg_loading() {
-                    break;
-                }
-                rustudio_account::web::web_http::sleep_ms(100).await;
-            }
-        }
-        if let Some(b) = try_read() {
-            return Some(b.as_ref().clone());
-        }
-    }
-    None
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
-    let bytes: Vec<u8> = if let Some(g) = rustudio_core::assets::generated(id) {
-        g.as_ref().clone()
-    } else if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-        if let Some(b) = load_studio_uri_web(id).await {
-            b
-        } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
-            fetch_rbx_asset_web(aid).await?
-        } else {
-            return Err(format!("missing studio asset {id}"));
-        }
-    } else if let Some(q) = id.strip_prefix("rbxthumb://") {
-        let field = |k: &str| {
-            q.split('&')
-                .find_map(|kv| kv.split_once('=').filter(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string()))
-        };
-        let tid: u64 = field("id").and_then(|v| v.parse().ok()).ok_or("rbxthumb without an id")?;
-        let is_user = matches!(field("type").unwrap_or_default().as_str(), "AvatarHeadShot" | "Avatar" | "AvatarBust");
-        let list = if is_user {
-            rustudio_account::headshots_async(&[tid]).await.map_err(|e| e.to_string())?
-        } else {
-            rustudio_account::web::cloud::CloudApi::asset_thumbnails_async(&[tid])
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        list.into_iter().next().map(|(_, b)| b).ok_or("thumbnail not ready")?
-    } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
-        fetch_rbx_asset_web(aid).await?
-    } else if id.starts_with("http://") || id.starts_with("https://") {
-        let resp = rustudio_account::web::web_http::rbx_fetch("GET", id, None, None, None, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("HTTP {}", resp.status));
-        }
-        resp.bytes
-    } else {
-        return Err(format!("unsupported icon id {id}"));
-    };
-    match decode(&bytes) {
-        Ok(img) => Ok(img),
-        Err(e) => match extract_decal_image_ref(&bytes) {
-            Some(inner) => {
-                let b = fetch_rbx_asset_web(inner).await?;
-                decode(&b)
-            }
-            None => Err(e),
-        },
-    }
-}
-
 /// An icon's image: rbxassetid / roblox.com asset URLs and rbxasset://
 /// files through the asset pipeline, rbxthumb:// through the thumbnails
 /// API, other http(s) URLs fetched directly. A Decal's model leads to its
 /// Texture.
-#[cfg(not(target_arch = "wasm32"))]
 fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
     let bytes: Vec<u8> = if let Some(q) = id.strip_prefix("rbxthumb://") {
         let field = |k: &str| {
@@ -403,22 +241,25 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
     };
     match decode(&bytes) {
         Ok(img) => Ok(img),
-        Err(e) => match extract_decal_image_ref(&bytes) {
-            Some(inner) => {
-                let uri = match inner.version {
-                    Some(v) => format!("rbxassetid://{}?version={v}", inner.id),
-                    None => format!("rbxassetid://{}", inner.id),
-                };
-                let b = rustudio_core::assets::content_blocking(&uri)?;
-                decode(&b)
+        Err(e) => {
+            // A binary or XML Decal / Texture / ImageLabel wrapper: follow its inner texture id once.
+            match extract_decal_image_ref(&bytes) {
+                Some(inner) => {
+                    let uri = match inner.version {
+                        Some(v) => format!("rbxassetid://{}?version={v}", inner.id),
+                        None => format!("rbxassetid://{}", inner.id),
+                    };
+                    let b = rustudio_core::assets::content_blocking(&uri)?;
+                    decode(&b)
+                }
+                None => Err(e),
             }
-            None => Err(e),
-        },
+        }
     }
 }
 
 /// Extracts an inner image asset ref from a Roblox XML or binary Decal /
-/// ImageLabel / ShirtGraphic wrapper asset.
+/// Texture / ImageLabel / ShirtGraphic wrapper asset.
 fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetRef> {
     let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let start = trimmed.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(trimmed.len());
@@ -435,39 +276,32 @@ fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetR
                 "ShirtGraphic" => &["Graphic"],
                 _ => continue,
             };
-            for &name in props {
-                let Some(val) = inst.properties.get(&rbx_dom_weak::ustr(name)) else { continue };
-                let uri = match val {
-                    Variant::Content(c) => c.as_uri(),
-                    Variant::ContentId(c) => Some(c.as_str()),
-                    Variant::String(s) => Some(s.as_str()),
+            for &prop in props {
+                let uri = match inst.properties.get(&prop.into()) {
+                    Some(Variant::Content(c)) => c.as_uri(),
+                    Some(Variant::ContentId(c)) => Some(c.as_str()),
+                    Some(Variant::String(s)) => Some(s.as_str()),
                     _ => None,
                 };
-                if let Some(a) = uri.and_then(rustudio_core::assets::asset_ref) {
-                    return Some(a);
+                if let Some(u) = uri {
+                    if let Some(aref) = rustudio_core::assets::asset_ref(u) {
+                        return Some(aref);
+                    }
                 }
             }
         }
     }
-    let text = String::from_utf8_lossy(trimmed);
-    ["rbxassetid://", "?id=", "&id="].iter().find_map(|p| {
+    let text = String::from_utf8_lossy(bytes);
+    ["rbxassetid://", "?id="].iter().find_map(|p| {
         let i = text.find(p)? + p.len();
         let n: String = text[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
         let id = n.parse::<u64>().ok()?;
-        (id != 0).then_some(rustudio_core::assets::AssetRef { id, version: None })
+        Some(rustudio_core::assets::AssetRef { id, version: None })
     })
 }
 
 fn decode(bytes: &[u8]) -> Result<egui::ColorImage, String> {
-    let img = match image::load_from_memory(bytes) {
-        Ok(img) => img,
-        Err(e) => {
-            let rgba = rustudio_core::texture::decode(bytes).map_err(|_| e.to_string())?;
-            let buf = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.pixels)
-                .ok_or_else(|| e.to_string())?;
-            image::DynamicImage::ImageRgba8(buf)
-        }
-    };
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     // Icons are drawn at 24 px; keep up to 64 for crisp scaling.
     let img = if img.width() > 64 || img.height() > 64 {
         img.resize(64, 64, image::imageops::FilterType::Triangle)
@@ -520,14 +354,13 @@ mod elide_tests {
     }
 }
 
-/// True when a plugin ribbon group belongs to a built-in plugin (Roblox
-/// Studio's `builtin_*.rbxm` or Rustudio's own bundled `rustudio_*` suite).
-/// Real Studio 0.748 routes all built-in toolbars into Home, Model, Avatar,
-/// UI, Script, or top menus (File/View/Test/Window) via `Ribbon.rbxm` and
-/// `PluginUIRelayGuard`; only user/third-party plugins belong on the Plugins
-/// ribbon tab and Plugins menu.
+/// True when a plugin ribbon group belongs to one of Roblox Studio's built-in
+/// plugins (`builtin_*.rbxm`). Real Studio 0.748 routes all built-in toolbars
+/// into Home, Model, Avatar, UI, Script, or top menus (File/View/Test/Window)
+/// via `Ribbon.rbxm` and `PluginUIRelayGuard`; only user/third-party plugins
+/// belong on the Plugins ribbon tab and Plugins menu.
 pub fn is_builtin_plugin_group(plugin_name: &str) -> bool {
-    plugin_name.starts_with("builtin_") || plugin_name.starts_with("rustudio_")
+    plugin_name.starts_with("builtin_")
 }
 
 /// If a plugin ribbon group belongs to a Roblox built-in plugin that is
@@ -580,63 +413,6 @@ impl Editor {
                 (usable, Some(b.active))
             }
             None => (false, Some(false)),
-        }
-    }
-
-    /// Looks up a ribbon button belonging to a Rustudio bundled Luau plugin
-    /// (`rustudio_<stem>`) matching capability `cap` (by button id or toolbar name).
-    pub fn bundled_capability_button(&self, cap: &str) -> Option<&RibbonButton> {
-        let want_plugin = match cap {
-            "clip_editor" => Some("rustudio_AnimationEditor"),
-            "tag_editor" => Some("rustudio_TagEditor"),
-            "align" => Some("rustudio_AlignmentTool"),
-            "wind_direction" => Some("rustudio_WindControl"),
-            "collision_groups" => Some("rustudio_CollisionGroups"),
-            "audio_discovery" => Some("rustudio_AudioDiscovery"),
-            "material_manager" => Some("rustudio_MaterialManager"),
-            "pivot" | "pivot_reset" => Some("rustudio_PivotEditor"),
-            "style_editor" => Some("rustudio_StyleEditor"),
-            "nine_slice_editor" => Some("rustudio_9SliceEditor"),
-            "path_editor" => Some("rustudio_PathEditor"),
-            "texture_viewer" => Some("rustudio_TextureViewer"),
-            "player_emulator" => Some("rustudio_PlayerEmulator"),
-            "event_emulator" => Some("rustudio_EventEmulator"),
-            "force_visualization" => Some("rustudio_ForceVisualizationControl"),
-            "localization_tools" => Some("rustudio_LocalizationTools"),
-            "find_in_place" => Some("rustudio_FindInPlace"),
-            "object_browser" => Some("rustudio_ObjectBrowser"),
-            _ => None,
-        };
-        let groups: Vec<&RibbonGroup> = self
-            .plugin_bar
-            .model
-            .groups
-            .iter()
-            .filter(|g| g.plugin_name.starts_with("rustudio_"))
-            .filter(|g| {
-                want_plugin.is_some_and(|w| g.plugin_name.eq_ignore_ascii_case(w))
-                    || g.name.eq_ignore_ascii_case(cap)
-            })
-            .collect();
-        groups
-            .iter()
-            .flat_map(|g| g.buttons.iter())
-            .find(|b| b.id.eq_ignore_ascii_case(cap))
-            .or_else(|| want_plugin.and_then(|_| groups.iter().flat_map(|g| g.buttons.iter()).next()))
-    }
-
-    pub fn bundled_capability_state(&self, cap: &str) -> Option<(bool, Option<bool>)> {
-        let b = self.bundled_capability_button(cap)?;
-        let usable = b.enabled && (!self.viewport_hidden() || b.clickable_when_viewport_hidden);
-        Some((usable, Some(b.active)))
-    }
-
-    pub fn trigger_bundled_capability(&mut self, cap: &str) -> bool {
-        if let Some(r) = self.bundled_capability_button(cap).map(|b| b.r) {
-            self.plugin_fire(r, "Click");
-            true
-        } else {
-            false
         }
     }
 
@@ -711,23 +487,13 @@ impl Editor {
         None
     }
 
-    /// Plugin stem of whichever Roblox dragger button is currently active.
-    pub fn active_roblox_dragger_stem(&self) -> Option<&'static str> {
-        for stem in ["SelectDragger", "MoveDragger", "ScaleDragger", "RotateDragger"] {
-            if self.promoted_plugin_button(stem).is_some_and(|b| b.active) {
-                return Some(stem);
-            }
-        }
-        None
-    }
-
     /// Switches a Select/Move/Scale/Rotate tool using either Roblox's dragger
     /// plugin or rustudio's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
         if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);
-        } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
+        } else {
             self.tool = self.tool.toggle(tool);
         }
     }
@@ -744,23 +510,35 @@ impl Editor {
             Some(p) => Where::Play(p.showing),
             None => Where::Edit,
         };
+        let mut rebuilt = true;
         let model = match at {
             Where::Edit => {
                 let doc = match self.game.play_saved_doc() {
                     Some(d) => d,
                     None => &self.game.doc,
                 };
-                // Do not cache the Edit snapshot. A place switch destroys the
-                // old VM and creates a new one; during that transition the old
-                // and new VMs can have the same `ui_rev`. Rebuilding here is
-                // cheap and guarantees that every toolbar/button created by
-                // the current VM reaches the ribbon.
-                self.plugins.ui_model_for_edit(doc)
+                let drev = self.plugins.deferred_rev();
+                let key = match self.plugins.edit_lua() {
+                    Some(lua) => {
+                        let rev = lua.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui_rev).unwrap_or(0);
+                        (at, doc.id, rev, drev, true)
+                    }
+                    None => (at, doc.id, 0, drev, false),
+                };
+                if self.plugin_bar.last_sync == Some(key) {
+                    rebuilt = false;
+                    UiModel::default()
+                } else {
+                    self.plugin_bar.last_sync = Some(key);
+                    self.plugins.ui_model_for_edit(doc)
+                }
             }
             Where::Play(side) if self.game.has_play_worker() => {
+                self.plugin_bar.last_sync = None;
                 self.plugins.play_ribbon(side)
             }
             Where::Play(side) => {
+                self.plugin_bar.last_sync = None;
                 self.game
                     .with_play_side(side, |rt, _, _| match rustudio_engine::runtime::world(&rt.lua) {
                         Ok(w) => {
@@ -772,34 +550,25 @@ impl Editor {
                     .unwrap_or_default()
             }
         };
-        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
-            for g in &model.groups {
-                eprintln!(
-                    "[plugin-trace] ribbon plugin={} toolbar={} buttons={} hidden={}",
-                    g.plugin_name,
-                    g.name,
-                    g.buttons.len(),
-                    self.is_hidden_from_plugins_tab(g)
-                );
+        if rebuilt {
+            self.plugin_bar.model = UiModel { at: Some(at), ..model };
+            // Icons load as soon as a button or action exists (Studio reports a
+            // bad one in Output whether or not the tab is shown).
+            let mut want: Vec<(String, bool)> = Vec::new();
+            for g in &self.plugin_bar.model.groups {
+                for b in &g.buttons {
+                    want.push((b.icon.clone(), true));
+                }
             }
-        }
-        self.plugin_bar.model = UiModel { at: Some(at), ..model };
-        // Icons load as soon as a button or action exists (Studio reports a
-        // bad one in Output whether or not the tab is shown).
-        let mut want: Vec<(String, bool)> = Vec::new();
-        for g in &self.plugin_bar.model.groups {
-            for b in &g.buttons {
-                want.push((b.icon.clone(), true));
+            for u in self.plugins.ui_items() {
+                match &u.kind {
+                    UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
+                    _ => {}
+                }
             }
-        }
-        for u in self.plugins.ui_items() {
-            match &u.kind {
-                UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
-                _ => {}
+            for (id, button) in want {
+                self.plugin_bar.icons.request(&id, button);
             }
-        }
-        for (id, button) in want {
-            self.plugin_bar.icons.request(&id, button);
         }
         for line in self.plugin_bar.icons.poll() {
             self.push_log(Level::Error, line);
@@ -813,17 +582,21 @@ impl Editor {
     fn plugin_activation_sync(&mut self) {
         let changed = self.plugins.take_activation_change();
         let active = self.plugins.active_plugin();
+        let exclusive = self.plugins.active_plugin_exclusive_mouse();
         if changed {
             match active {
-                Some(_) => {
+                Some(_) if exclusive => {
                     if self.tool != Tool::None {
                         self.plugin_bar.saved_tool = Some(self.tool);
                     }
                     self.tool = Tool::None;
                 }
+                Some(_) => {}
                 None => {
                     if let Some(t) = self.plugin_bar.saved_tool.take() {
-                        let native_ok = self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID)
+                        let native_ok = !self
+                            .builtin_tools
+                            .use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
                             || !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate);
                         if self.tool == Tool::None && native_ok {
                             self.tool = t;
@@ -888,7 +661,6 @@ impl Editor {
                 "view_selector": c.view_selector.id(),
                 "rig_builder": c.rig_builder.id(),
                 "material_picker": c.material_picker.id(),
-                "animation_editor": c.animation_editor.id(),
             },
             "actions": m.actions.iter().map(|a| serde_json::json!({"action_id": a.key, "text": a.text, "status_tip": a.status_tip})).collect::<Vec<_>>(),
             "open_menus": m.menus.len(),
@@ -944,7 +716,58 @@ impl Editor {
 
     // --------------------------------------------------------- Plugins tab
 
-    /// The ribbon's Plugins tab: every plugin toolbar as a group.
+    fn failed_ribbon_plugins(
+        &self,
+        groups: &[RibbonGroup],
+        bridge_map: &HashMap<super::PluginId, String>,
+    ) -> Vec<(Option<super::PluginId>, Option<String>, String, String)> {
+        let mut out: Vec<(Option<super::PluginId>, Option<String>, String, String)> = Vec::new();
+        let mut seen_store: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let store_list = self.plugin_store.store.list();
+        for info in self.plugins.loaded() {
+            if info.source.is_builtin() {
+                continue;
+            }
+            let has_buttons = groups.iter().any(|g| g.plugin == info.id && !g.buttons.is_empty());
+            if has_buttons || (info.running && info.errors.is_empty()) {
+                continue;
+            }
+            let store_src = bridge_map
+                .get(&info.id)
+                .and_then(|sid| store_list.iter().find(|p| p.id == *sid))
+                .or_else(|| store_list.iter().find(|p| p.id == info.name));
+            let store_id = store_src.map(|p| p.id.clone());
+            if let Some(sid) = &store_id {
+                seen_store.insert(sid.clone());
+            }
+            let display_name = store_src
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| info.name.clone());
+            let err_msg = if !info.errors.is_empty() {
+                info.errors.join("\n")
+            } else {
+                "Plugin did not finish loading.".to_string()
+            };
+            out.push((Some(info.id), store_id, display_name, err_msg));
+        }
+        for p in &store_list {
+            if !p.enabled || self.plugin_store.busy.contains(&p.id) || seen_store.contains(&p.id) {
+                continue;
+            }
+            if let Some(err) = self.plugin_store.errors.get(&p.id) {
+                let has_buttons = groups
+                    .iter()
+                    .any(|g| (bridge_map.get(&g.plugin).is_some_and(|sid| sid == &p.id) || g.plugin_name == p.id) && !g.buttons.is_empty());
+                if !has_buttons {
+                    out.push((None, Some(p.id.clone()), p.name.clone(), err.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The ribbon's Plugins tab: every plugin toolbar as a group, plus warning/reload
+    /// entries for failed plugins and touch-drag + overflow menu on narrow screens.
     pub fn plugins_ribbon(&mut self, ui: &mut egui::Ui) {
         if !self.plugin_bar.was_plugins_tab {
             self.plugin_bar.scroll = 0.0;
@@ -960,8 +783,16 @@ impl Editor {
             .filter(|g| !self.is_hidden_from_plugins_tab(g))
             .cloned()
             .collect();
+        let bridge_map: HashMap<super::PluginId, String> = self
+            .plugin_store
+            .runtime
+            .bridge()
+            .map(|b| b.ids.iter().map(|(sid, pid)| (*pid, sid.clone())).collect())
+            .unwrap_or_default();
+        let failed = self.failed_ribbon_plugins(&groups, &bridge_map);
         // Layout: x of every cell from the strip's left edge.
         let mut cells: Vec<(usize, usize, f32, f32, String)> = Vec::new();
+        let mut failed_cells: Vec<(usize, f32, f32, String)> = Vec::new();
         let mut dividers: Vec<f32> = Vec::new();
         let mut x = 0.0;
         ui.fonts_mut(|f| {
@@ -970,66 +801,335 @@ impl Editor {
                     dividers.push(x);
                 }
                 x += if gi > 0 { GROUP_LEFT } else { GROUP_LEFT - 2.0 };
+                let measure_col = theme::current().text;
                 for (bi, b) in g.buttons.iter().enumerate() {
-                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x, &b.label, LABEL_MAX);
-                    let tw = f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x;
+                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), measure_col).size().x, &b.label, LABEL_MAX);
+                    let tw = f.layout_no_wrap(label.clone(), font.clone(), measure_col).size().x;
                     let w = (tw + CELL_PAD).max(CELL_MIN);
                     cells.push((gi, bi, x, w, label));
                     x += w;
                 }
                 x += GROUP_RIGHT;
             }
+            if !failed.is_empty() {
+                if !groups.is_empty() {
+                    dividers.push(x);
+                    x += GROUP_LEFT;
+                } else {
+                    x += GROUP_LEFT - 2.0;
+                }
+                let measure_col = theme::current().text;
+                for (fi, (_, _, name, _)) in failed.iter().enumerate() {
+                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), measure_col).size().x, name, LABEL_MAX);
+                    let tw = f.layout_no_wrap(label.clone(), font.clone(), measure_col).size().x;
+                    let w = (tw + CELL_PAD).max(CELL_MIN);
+                    failed_cells.push((fi, x, w, label));
+                    x += w;
+                }
+                x += GROUP_RIGHT;
+            }
         });
         let total = x;
-        // `studio_ribbon` owns horizontal scrolling, drag/fling, and overflow
-        // fades for every tab (including Plugins + addon toolbar buttons), so
-        // allocate our exact content width and clip to the visible ribbon rect.
-        self.plugin_bar.scroll = 0.0;
-        let (strip, _) = ui.allocate_exact_size(Vec2::new(total.max(0.0), STRIP_H), Sense::hover());
-        let vis = strip.intersect(ui.clip_rect());
-        let ox = strip.min.x;
-        let painter = ui.painter_at(vis);
+        let avail = ui.available_width().max(0.0);
+        const OVERFLOW_W: f32 = 24.0;
+        let overflows = total > avail + 0.5 && avail > OVERFLOW_W + 16.0;
+        let strip_w = if overflows { (avail - OVERFLOW_W).max(0.0) } else { avail };
+        let (full_rect, _) = ui.allocate_exact_size(Vec2::new(avail, STRIP_H), Sense::hover());
+        let strip = Rect::from_min_size(full_rect.min, Vec2::new(strip_w, STRIP_H));
+        // Wheel and touch/pointer horizontal drag scroll when the strip doesn't fit.
+        let strip_hovered = ui.rect_contains_pointer(strip);
+        if strip_hovered && total > strip.width() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            self.plugin_bar.scroll -= d.y + d.x;
+        }
+        let mut drag_suppressed_click = false;
+        if total > strip.width() {
+            let (primary_pressed, primary_down, pointer_pos, delta) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.pointer.delta(),
+                )
+            });
+            if primary_pressed && pointer_pos.is_some_and(|p| strip.contains(p)) {
+                self.plugin_bar.drag_active = true;
+                self.plugin_bar.drag_moved = 0.0;
+            }
+            if self.plugin_bar.drag_active && primary_down {
+                if delta.x.abs() > 0.0 {
+                    self.plugin_bar.drag_moved += delta.x.abs();
+                    if self.plugin_bar.drag_moved > 6.0 {
+                        self.plugin_bar.scroll -= delta.x;
+                    }
+                }
+            }
+            if self.plugin_bar.drag_active && !primary_down {
+                if self.plugin_bar.drag_moved > 6.0 {
+                    drag_suppressed_click = true;
+                }
+                self.plugin_bar.drag_active = false;
+                self.plugin_bar.drag_moved = 0.0;
+            }
+        } else {
+            self.plugin_bar.drag_active = false;
+            self.plugin_bar.drag_moved = 0.0;
+        }
+        self.plugin_bar.scroll = self.plugin_bar.scroll.clamp(0.0, (total - strip.width()).max(0.0));
+        let ox = strip.min.x - self.plugin_bar.scroll;
+        let painter = ui.painter_at(strip);
+        let pal = theme::current();
         for d in dividers {
             let r = Rect::from_min_size(egui::pos2(ox + d, strip.min.y + 4.0), Vec2::new(1.0, STRIP_H - 6.0));
-            painter.rect_filled(r, 0.0, theme::divider());
+            painter.rect_filled(r, 0.0, pal.divider);
+        }
+        enum RibbonPluginAction {
+            SetEnabled { store_id: String, enabled: bool },
+            ReloadStore(String),
+            ReloadHost(super::PluginId),
+            UnloadHost(super::PluginId),
+            Permissions(String),
+            ManagePlugins,
+            ConfirmRemove(String),
         }
         self.plugin_bar.rects.clear();
         let ctx = ui.ctx().clone();
         let mut clicked: Option<Ref> = None;
+        let mut action: Option<RibbonPluginAction> = None;
         for (gi, bi, cx, w, label) in cells {
-            let b = &groups[gi].buttons[bi];
+            let group = &groups[gi];
+            let b = &group.buttons[bi];
             let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, STRIP_H));
-            self.plugin_bar.rects.push((format!("{}/{}", groups[gi].name, b.id), cell));
-            if !cell.intersects(vis) {
+            self.plugin_bar.rects.push((format!("{}/{}", group.name, b.id), cell));
+            if !cell.intersects(strip) {
                 continue;
             }
             let usable = b.enabled && (!hidden || b.clickable_when_viewport_hidden);
             let id = egui::Id::new(("plugin_button", b.r));
-            let resp = ui.interact(cell.intersect(vis), id, Sense::click());
-            let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 1.0 + BOX / 2.0), Vec2::splat(BOX));
+            let resp = ui.interact(cell.intersect(strip), id, Sense::click());
+            let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX / 2.0), Vec2::splat(BOX));
             if b.active {
-                painter.rect_filled(boxr, 4.0, active_box());
+                painter.rect_filled(boxr, 4.0, pal.tab_active);
             } else if usable && resp.hovered() {
-                painter.rect_filled(boxr, 4.0, theme::hover_bg());
+                painter.rect_filled(boxr, 4.0, pal.hover);
             }
             let dim = |c: Color32| if usable { c } else { c.gamma_multiply(0.45) };
-            self.paint_plugin_icon(&ctx, &painter, boxr, &b.icon, dim(Color32::WHITE), dim(theme::text()));
+            self.paint_plugin_icon(&ctx, &painter, boxr, &b.icon, dim(Color32::WHITE), dim(pal.text));
             painter.text(
-                egui::pos2(cell.center().x, strip.min.y + 1.0 + BOX + 9.0),
+                egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX + 11.0),
                 egui::Align2::CENTER_CENTER,
                 label,
                 font.clone(),
-                dim(theme::text()),
+                dim(pal.text),
             );
-            if resp.hovered() {
+            resp.context_menu(|ui| {
+                let store_list = self.plugin_store.store.list();
+                let store_src = bridge_map
+                    .get(&group.plugin)
+                    .and_then(|sid| store_list.iter().find(|p| p.id == *sid))
+                    .or_else(|| store_list.iter().find(|p| p.id == group.plugin_name));
+                let header = store_src.map(|p| p.name.as_str()).unwrap_or(group.plugin_name.as_str());
+                ui.label(egui::RichText::new(header).small().color(pal.text_dim));
+                ui.separator();
+                if let Some(p) = store_src {
+                    let toggle_label = if p.enabled { "Shut Off / Disable" } else { "Enable" };
+                    if ui.button(toggle_label).clicked() {
+                        action = Some(RibbonPluginAction::SetEnabled {
+                            store_id: p.id.clone(),
+                            enabled: !p.enabled,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Reload").clicked() {
+                        action = Some(RibbonPluginAction::ReloadStore(p.id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Permissions…").clicked() {
+                        action = Some(RibbonPluginAction::Permissions(p.id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Manage Plugins…").clicked() {
+                        action = Some(RibbonPluginAction::ManagePlugins);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let remove_label = match p.kind {
+                        crate::plugin_store::PluginKind::Installed => "Uninstall…",
+                        crate::plugin_store::PluginKind::Local => "Delete…",
+                    };
+                    if ui.button(egui::RichText::new(remove_label).color(pal.danger)).clicked() {
+                        action = Some(RibbonPluginAction::ConfirmRemove(p.id.clone()));
+                        ui.close();
+                    }
+                } else {
+                    if ui.button("Reload").clicked() {
+                        action = Some(RibbonPluginAction::ReloadHost(group.plugin));
+                        ui.close();
+                    }
+                    if ui.button("Shut Off (Unload)").clicked() {
+                        action = Some(RibbonPluginAction::UnloadHost(group.plugin));
+                        ui.close();
+                    }
+                    if ui.button("Manage Plugins…").clicked() {
+                        action = Some(RibbonPluginAction::ManagePlugins);
+                        ui.close();
+                    }
+                }
+            });
+            if resp.hovered() && !resp.context_menu_opened() {
                 self.plugin_tooltip(&ctx, cell, strip.max.y, b);
             }
-            if usable && resp.clicked() {
+            if usable && resp.clicked() && !drag_suppressed_click {
                 clicked = Some(b.r);
             }
         }
+        // Render warning + Reload cells for any installed/loaded plugin that failed to load.
+        let warn_col = pal.warning;
+        let warn_bg = pal.warning.gamma_multiply(0.16);
+        for (fi, cx, w, label) in failed_cells {
+            let (pid, store_id, name, err_msg) = &failed[fi];
+            let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, STRIP_H));
+            if !cell.intersects(strip) {
+                continue;
+            }
+            let id = egui::Id::new(("plugin_failed", fi, name.as_str()));
+            let resp = ui.interact(cell.intersect(strip), id, Sense::click());
+            let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX / 2.0), Vec2::splat(BOX));
+            painter.rect_filled(boxr, 4.0, if resp.hovered() { pal.hover } else { warn_bg });
+            painter.rect_stroke(boxr, 4.0, egui::Stroke::new(1.0, warn_col), egui::StrokeKind::Inside);
+            painter.text(
+                boxr.center(),
+                egui::Align2::CENTER_CENTER,
+                "!",
+                egui::FontId::proportional(16.0),
+                warn_col,
+            );
+            painter.text(
+                egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX + 11.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                warn_col,
+            );
+            if resp.clicked() && !drag_suppressed_click {
+                if let Some(sid) = store_id {
+                    action = Some(RibbonPluginAction::ReloadStore(sid.clone()));
+                } else if let Some(id) = pid {
+                    action = Some(RibbonPluginAction::ReloadHost(*id));
+                }
+            }
+            resp.context_menu(|ui| {
+                ui.label(egui::RichText::new(format!("{name} (Error)")).small().color(warn_col));
+                ui.separator();
+                if let Some(sid) = store_id {
+                    if ui.button("Reload").clicked() {
+                        action = Some(RibbonPluginAction::ReloadStore(sid.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Manage Plugins…").clicked() {
+                        action = Some(RibbonPluginAction::ManagePlugins);
+                        ui.close();
+                    }
+                } else if let Some(id) = pid {
+                    if ui.button("Reload").clicked() {
+                        action = Some(RibbonPluginAction::ReloadHost(*id));
+                        ui.close();
+                    }
+                    if ui.button("Manage Plugins…").clicked() {
+                        action = Some(RibbonPluginAction::ManagePlugins);
+                        ui.close();
+                    }
+                }
+            });
+            if resp.hovered() && !resp.context_menu_opened() {
+                egui::Area::new(egui::Id::new(("plugin_failed_tip", fi)))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(egui::pos2(cell.min.x, strip.max.y + 2.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(pal.popup_bg)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
+                            .corner_radius(3.0)
+                            .inner_margin(egui::Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(160.0);
+                                ui.label(egui::RichText::new(format!("{name} — Load Error")).strong().size(12.5).color(warn_col));
+                                ui.label(egui::RichText::new(err_msg).size(11.5).color(pal.text));
+                                ui.label(egui::RichText::new("Click to Reload").size(11.0).color(pal.text_dim));
+                            });
+                    });
+            }
+        }
+        // Overflow menu button (`»`) when plugins exceed the available ribbon width.
+        if overflows {
+            let ov_rect = Rect::from_min_size(egui::pos2(strip.max.x, full_rect.min.y), Vec2::new(OVERFLOW_W, STRIP_H));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(ov_rect), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.menu_button(egui::RichText::new("»").strong().size(15.0).color(pal.text), |ui| {
+                        for g in &groups {
+                            if g.buttons.is_empty() {
+                                continue;
+                            }
+                            ui.label(egui::RichText::new(&g.name).small().color(pal.text_dim));
+                            for b in &g.buttons {
+                                let usable = b.enabled && (!hidden || b.clickable_when_viewport_hidden);
+                                if ui.add_enabled(usable, egui::Button::new(b.label.as_str())).clicked() {
+                                    clicked = Some(b.r);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                        }
+                        if !failed.is_empty() {
+                            ui.label(egui::RichText::new("Failed Plugins").small().color(warn_col));
+                            for (pid, store_id, name, _) in &failed {
+                                if ui.button(format!("Reload {name}")).clicked() {
+                                    if let Some(sid) = store_id {
+                                        action = Some(RibbonPluginAction::ReloadStore(sid.clone()));
+                                    } else if let Some(id) = pid {
+                                        action = Some(RibbonPluginAction::ReloadHost(*id));
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
         if let Some(r) = clicked {
             self.plugin_fire(r, "Click");
+        }
+        if let Some(act) = action {
+            match act {
+                RibbonPluginAction::SetEnabled { store_id, enabled } => {
+                    let client = self.game.account.shared_client();
+                    self.plugin_store.set_enabled(client, &store_id, enabled);
+                }
+                RibbonPluginAction::ReloadStore(store_id) => {
+                    self.plugin_store.reload(&store_id);
+                }
+                RibbonPluginAction::ReloadHost(pid) => {
+                    self.plugins.reload(pid);
+                }
+                RibbonPluginAction::UnloadHost(pid) => {
+                    self.plugins.unload(pid);
+                }
+                RibbonPluginAction::Permissions(store_id) => {
+                    self.plugin_store.ui.open = true;
+                    self.plugin_store.ui.find = false;
+                    self.plugin_store.ui.perms_page = Some(store_id);
+                }
+                RibbonPluginAction::ManagePlugins => {
+                    self.plugin_store.ui.open = true;
+                    self.plugin_store.ui.find = false;
+                    self.plugin_store.ui.perms_page = None;
+                }
+                RibbonPluginAction::ConfirmRemove(store_id) => {
+                    self.plugin_store.ui.confirm_remove = Some(store_id);
+                }
+            }
         }
     }
 
@@ -1038,18 +1138,7 @@ impl Editor {
         self.plugin_bar.was_plugins_tab = false;
     }
 
-    /// Plugin toolbar groups currently visible to the user (excluding hidden built-in duplicates).
-    pub(crate) fn visible_plugin_groups(&self) -> Vec<RibbonGroup> {
-        self.plugin_bar
-            .model
-            .groups
-            .iter()
-            .filter(|g| !self.is_hidden_from_plugins_tab(g))
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn paint_plugin_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, boxr: Rect, icon: &str, tint: Color32, line: Color32) {
+    fn paint_plugin_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, boxr: Rect, icon: &str, tint: Color32, line: Color32) {
         if icon.trim().is_empty() {
             // Studio's placeholder: an outlined diamond.
             let c = boxr.center();
@@ -1064,7 +1153,7 @@ impl Editor {
                 p.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
             }
             Some(Err(true)) => {
-                p.rect_filled(boxr, 4.0, failed_box());
+                p.rect_filled(boxr, 4.0, theme::current().panel_alt);
             }
             _ => {}
         }
@@ -1081,13 +1170,19 @@ impl Editor {
             .fixed_pos(egui::pos2(cell.min.x, below + 2.0))
             .interactable(false)
             .show(ctx, |ui| {
-                egui::Frame::new().fill(tip_bg()).stroke(egui::Stroke::new(1.0, theme::divider())).corner_radius(3.0).inner_margin(egui::Margin::symmetric(9, 6)).show(ui, |ui| {
-                    ui.set_min_width(134.0);
-                    ui.label(egui::RichText::new(&b.label).strong().size(12.5).color(theme::text()));
-                    if !b.tooltip.is_empty() {
-                        ui.label(egui::RichText::new(&b.tooltip).size(12.0).color(theme::text()));
-                    }
-                });
+                let pal = theme::current();
+                egui::Frame::new()
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(3.0)
+                    .inner_margin(egui::Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(134.0);
+                        ui.label(egui::RichText::new(&b.label).strong().size(12.5).color(pal.text));
+                        if !b.tooltip.is_empty() {
+                            ui.label(egui::RichText::new(&b.tooltip).size(12.0).color(pal.text));
+                        }
+                    });
             });
     }
 
@@ -1107,12 +1202,21 @@ impl Editor {
             .filter(|g| !self.is_hidden_from_plugins_tab(g))
             .cloned()
             .collect();
+        let bridge_map: HashMap<super::PluginId, String> = self
+            .plugin_store
+            .runtime
+            .bridge()
+            .map(|b| b.ids.iter().map(|(sid, pid)| (*pid, sid.clone())).collect())
+            .unwrap_or_default();
+        let failed = self.failed_ribbon_plugins(&groups, &bridge_map);
         self.plugin_bar.menu_rects.clear();
-        if groups.is_empty() {
+        if groups.is_empty() && failed.is_empty() {
             return;
         }
         ui.separator();
         let mut fire = None;
+        let mut reload_store: Option<String> = None;
+        let mut reload_host: Option<super::PluginId> = None;
         for g in &groups {
             let r = ui.menu_button(g.name.as_str(), |ui| {
                 for b in &g.buttons {
@@ -1124,8 +1228,23 @@ impl Editor {
             });
             self.plugin_bar.menu_rects.push((g.name.clone(), r.response.rect));
         }
+        for (pid, store_id, name, _) in &failed {
+            if ui.button(format!("Reload {name} (Load Error)")).clicked() {
+                if let Some(sid) = store_id {
+                    reload_store = Some(sid.clone());
+                } else if let Some(id) = pid {
+                    reload_host = Some(*id);
+                }
+                ui.close();
+            }
+        }
         if let Some(r) = fire {
             self.plugin_fire(r, "Click");
+        }
+        if let Some(sid) = reload_store {
+            self.plugin_store.reload(&sid);
+        } else if let Some(pid) = reload_host {
+            self.plugins.reload(pid);
         }
     }
 
@@ -1134,16 +1253,23 @@ impl Editor {
     /// Draws the open PluginMenu popups (top-left at the mouse when each
     /// opened); a pick, Escape or a click outside answers the top one.
     pub fn plugin_popups(&mut self, ctx: &egui::Context) {
+        if let Some(p) = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos())) {
+            self.plugin_bar.last_pointer_pos = Some(p);
+        }
         let open = self.plugin_bar.model.menus.clone();
         if open.is_empty() {
             self.plugin_bar.popup_pos.clear();
             return;
         }
-        let mouse = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(egui::pos2(200.0, 120.0));
+        let mouse = ctx
+            .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+            .or(self.plugin_bar.last_pointer_pos)
+            .unwrap_or(egui::pos2(200.0, 120.0));
         let shortcuts = self.plugin_bar.shortcuts.labels();
         let mut answer: Option<(u64, Option<Ref>)> = None;
         self.plugin_bar.popup_rects.clear();
         let top = open.last().map(|(m, _)| m.token);
+        let top_newly_opened = top.is_some_and(|t| !self.plugin_bar.popup_pos.contains_key(&t));
         let mut any_hovered = false;
         for (m, items) in &open {
             let pos = *self.plugin_bar.popup_pos.entry(m.token).or_insert(mouse);
@@ -1168,10 +1294,11 @@ impl Editor {
                 // A press outside every popup and its open submenus (egui
                 // menus live on the Foreground layer).
                 let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
-                let away = press.is_some_and(|p| {
-                    !any_hovered
-                        && !ctx.layer_id_at(p).is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip))
-                });
+                let away = !top_newly_opened
+                    && press.is_some_and(|p| {
+                        !any_hovered
+                            && !ctx.layer_id_at(p).is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip))
+                    });
                 if esc || away {
                     answer = Some((t, None));
                 }
@@ -1220,7 +1347,7 @@ pub fn ribbon_tool_name(t: Tool) -> &'static str {
         Tool::Scale => "Scale",
         Tool::Rotate => "Rotate",
         Tool::Transform => "Transform",
-        Tool::Lock | Tool::None => "None",
+        Tool::None => "None",
     }
 }
 
@@ -1239,9 +1366,7 @@ pub fn tool_for_ribbon(name: &str) -> Option<Tool> {
 
 /// The UI model of a VM whose objects live in `doc`.
 pub(super) fn snapshot(lua: &mlua::Lua, doc: &rustudio_core::doc::Document) -> UiModel {
-    let mut groups = toolbar::ribbon(lua, doc);
-    // Stable partition: installed/built-in plugins first, local plugins last.
-    groups.sort_by_key(|group| group.plugin_name.starts_with("user_"));
+    let groups = toolbar::ribbon(lua, doc);
     let s = |r: Ref, k: &str| match doc.prop(r, k) {
         Some(rbx_dom_weak::types::Variant::String(s)) => s,
         _ => String::new(),

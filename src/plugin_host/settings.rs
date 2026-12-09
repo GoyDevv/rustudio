@@ -9,13 +9,12 @@
 //! ("Grass"), anything else (an Instance, a function) as its type name.
 //! GetSetting of a missing key is nil.
 //!
-//! The files live under rustudio's plugin store root (`<data>/rustudio`,
-//! matching `plugin_store::default_root()`; `RUSTUDIO_PLUGIN_DATA` moves it,
-//! for tests), never in a Studio or Vinegar folder. Legacy files written
-//! under `<data>/plugin-data` are still read as a fallback if no file exists
-//! at the store root yet.
+//! The files live under rustudio's own data folder (paths::data()/
+//! plugin-data; RUSTUDIO_PLUGIN_DATA moves it, for tests), never in a
+//! Studio or Vinegar folder.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -30,72 +29,77 @@ pub use rustudio_engine::runtime::domains::plugin_api::{set_user_id, user_id};
 /// Serializes reads and writes of the settings files (the edit and Play
 /// VMs share them).
 static LOCK: Mutex<()> = Mutex::new(());
-#[cfg(not(target_arch = "wasm32"))]
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Retry backoff (in ms) after transient read, parse, or rename errors (6 attempts total).
-#[cfg(not(target_arch = "wasm32"))]
-const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 120];
-
-#[cfg(not(target_arch = "wasm32"))]
-struct FileLockGuard(std::fs::File);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+pub(crate) fn push_warning(msg: String) {
+    eprintln!("[plugin_host::settings] warning: {msg}");
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.contains(&msg) {
+        w.push(msg);
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn lock_settings_dir(dir: &std::path::Path, exclusive: bool) -> Result<Option<FileLockGuard>, String> {
-    if !exclusive && !dir.exists() {
-        return Ok(None);
+/// Drains any settings / persistence recovery warnings for the Output panel.
+pub fn take_warnings() -> Vec<String> {
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *w)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file + `sync_all` + rename,
+/// so a sudden shutdown mid-write never leaves a truncated or corrupt JSON file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{}: missing parent directory", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{base}.tmp.{pid}.{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
     }
-    let lock_path = dir.join(".settings.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    let res = if exclusive { file.lock() } else { file.lock_shared() };
-    match res {
-        Ok(()) => Ok(Some(FileLockGuard(file))),
-        // Android (and some sandboxed/network filesystems) do not support
-        // `File::lock()`; in-process serialization is already guaranteed by `LOCK`.
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
-        Err(e) => Err(format!("{}: {e}", lock_path.display())),
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+            if let Err(e2) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: {e2}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", path.display()));
+        }
     }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 pub fn data_root() -> PathBuf {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return crate::plugin_store::default_root();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     match std::env::var_os("RUSTUDIO_PLUGIN_DATA") {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => crate::plugin_store::default_root(),
+        _ => rustudio_core::paths::data().join("plugin-data"),
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn legacy_file(key: &str) -> Option<PathBuf> {
-    if std::env::var_os("RUSTUDIO_PLUGIN_DATA").is_some_and(|p| !p.is_empty())
-        || std::env::var_os("RUSTUDIO_PLUGIN_ROOT").is_some_and(|p| !p.is_empty())
-    {
-        return None;
-    }
-    Some(
-        rustudio_core::paths::data()
-            .join("plugin-data")
-            .join(user_id().to_string())
-            .join("InstalledPlugins")
-            .join(key)
-            .join("settings.json"),
-    )
 }
 
 pub fn file(key: &str) -> PathBuf {
@@ -106,79 +110,54 @@ pub fn file(key: &str) -> PathBuf {
         .join("settings.json")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_json_map(path: &std::path::Path) -> Result<Option<Map<String, Json>>, String> {
-    for attempt in 0..=RETRY_DELAYS_MS.len() {
-        match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Json>(&bytes) {
-                Ok(Json::Object(m)) => return Ok(Some(m)),
-                Ok(_) => {
-                    let msg = format!("plugin settings file {} is not a JSON object", path.display());
-                    log::warn!("{msg}");
-                    return Err(msg);
-                }
-                Err(err) => {
-                    if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
-                        std::thread::sleep(std::time::Duration::from_millis(delay));
-                        let _ = err;
-                        continue;
-                    }
-                    let msg = format!("could not parse plugin settings {}: {err}", path.display());
-                    log::warn!("{msg}");
-                    return Err(msg);
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    let _ = err;
-                    continue;
-                }
-                let msg = format!("could not read plugin settings {}: {err}", path.display());
-                log::warn!("{msg}");
-                return Err(msg);
-            }
+fn read_all(key: &str) -> Map<String, Json> {
+    let path = file(key);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Map::new(),
+        Err(e) => {
+            push_warning(format!(
+                "Could not read plugin settings {}: {e}; using empty settings",
+                path.display()
+            ));
+            return Map::new();
+        }
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        push_warning(format!(
+            "Plugin settings file {} was empty/truncated; recovering with empty settings",
+            path.display()
+        ));
+        return Map::new();
+    }
+    match serde_json::from_slice::<Json>(&bytes) {
+        Ok(Json::Object(m)) => m,
+        Ok(_) => {
+            push_warning(format!(
+                "Plugin settings file {} did not contain a JSON object; recovering with empty settings",
+                path.display()
+            ));
+            Map::new()
+        }
+        Err(e) => {
+            push_warning(format!(
+                "Plugin settings file {} is corrupt ({e}); recovering with empty settings",
+                path.display()
+            ));
+            Map::new()
         }
     }
-    unreachable!()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_all(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Result<Option<Map<String, Json>>, String> {
-    if let Some(m) = read_json_map(path)? {
-        return Ok(Some(m));
-    }
-    if let Some(old) = legacy {
-        if let Some(m) = read_json_map(old)? {
-            return Ok(Some(m));
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn get_at(path: &std::path::Path, legacy: Option<&std::path::Path>, name: &str) -> Option<Json> {
+pub fn get(key: &str, name: &str) -> Option<Json> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _flock = path.parent().and_then(|dir| lock_settings_dir(dir, false).ok().flatten());
-    match read_all(path, legacy) {
-        Ok(Some(mut m)) => m.remove(name),
-        Ok(None) | Err(_) => None,
-    }
+    read_all(key).remove(name)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn set_at(
-    path: &std::path::Path,
-    legacy: Option<&std::path::Path>,
-    name: &str,
-    value: Option<Json>,
-) -> Result<(), String> {
+/// Sets (or with None removes) one setting and writes the file atomically.
+pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = path.parent().ok_or_else(|| format!("no parent for {}", path.display()))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let _flock = lock_settings_dir(dir, true)?;
-    let mut all = read_all(path, legacy)?.unwrap_or_default();
+    let mut all = read_all(key);
     match value {
         Some(v) => {
             all.insert(name.to_string(), v);
@@ -187,78 +166,9 @@ fn set_at(
             all.remove(name);
         }
     }
+    let path = file(key);
     let text = studio_json(&Json::Object(all), true);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".settings.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut last_err = None;
-    for attempt in 0..=RETRY_DELAYS_MS.len() {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    Err(format!("{}: {}", path.display(), last_err.unwrap()))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn web_settings_key(key: &str) -> String {
-    format!("rustudio.plugin_settings.v1.{}.{key}", user_id())
-}
-
-pub fn get(key: &str, name: &str) -> Option<Json> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let raw = crate::plugin_store::web_fs::local_storage_get(&web_settings_key(key))?;
-        let Ok(Json::Object(mut m)) = serde_json::from_str::<Json>(&raw) else {
-            return None;
-        };
-        return m.remove(name);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let path = file(key);
-        let legacy = legacy_file(key);
-        get_at(&path, legacy.as_deref(), name)
-    }
-}
-
-/// Sets (or with None removes) one setting and writes the file atomically.
-pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let sk = web_settings_key(key);
-        let mut all = crate::plugin_store::web_fs::local_storage_get(&sk)
-            .and_then(|raw| match serde_json::from_str::<Json>(&raw).ok()? {
-                Json::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
-        match value {
-            Some(v) => {
-                all.insert(name.to_string(), v);
-            }
-            None => {
-                all.remove(name);
-            }
-        }
-        let text = studio_json(&Json::Object(all), true);
-        return crate::plugin_store::web_fs::local_storage_set(&sk, &text);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let path = file(key);
-        let legacy = legacy_file(key);
-        set_at(&path, legacy.as_deref(), name, value)
-    }
+    write_atomic(&path, text.as_bytes())
 }
 
 /// Studio's own layout for the file: `{ "a":1, "t":{  "x":[ true,"y" ] } }`.
@@ -331,7 +241,7 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize) -> Option<Json> {
                         other => lua_tostring(lua, other),
                     };
                     if let Some(j) = to_json(lua, &v, depth + 1) {
-                        m.insert(key, j);
+                        m.insert(key.replace('.', "_"), j);
                     }
                 }
                 Json::Object(m)
@@ -400,79 +310,5 @@ mod tests {
     fn studio_layout() {
         let v: Json = serde_json::from_str(r#"{"a":1,"t":{"x":[true,"y"],"e":[]}}"#).unwrap();
         assert_eq!(studio_json(&v, true), r#"{ "a":1, "t":{  "x":[ true,"y" ], "e":[  ] } }"#);
-    }
-
-    #[test]
-    fn nested_table_keys_preserve_dots() {
-        let lua = Lua::new();
-        let v: Value = lua.load(r#"return { ["user_Plugin.rbxm"] = { ["1.2.3"] = true } }"#).eval().unwrap();
-        let j = to_json(&lua, &v, 0).unwrap();
-        assert_eq!(j["user_Plugin.rbxm"]["1.2.3"], Json::Bool(true));
-    }
-
-    #[test]
-    fn corrupt_settings_file_is_not_wiped_by_set() {
-        let dir = std::env::temp_dir().join(format!(
-            "rustudio-settings-corrupt-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-
-        // Corrupt JSON must cause set() to return Err and leave the file untouched.
-        let corrupt = r#"{ "eclipse_key": 123, broken"#;
-        std::fs::write(&path, corrupt).unwrap();
-        let err = set_at(&path, None, "new_key", Some(Json::Bool(true))).unwrap_err();
-        assert!(err.contains("could not parse"), "unexpected error: {err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
-
-        // Non-object JSON must also be preserved rather than silently overwritten.
-        let non_obj = "[1, 2, 3]";
-        std::fs::write(&path, non_obj).unwrap();
-        let err = set_at(&path, None, "new_key", Some(Json::Bool(true))).unwrap_err();
-        assert!(err.contains("not a JSON object"), "unexpected error: {err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), non_obj);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn concurrent_set_preserves_all_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "rustudio-settings-concurrent-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-
-        let mut threads = Vec::new();
-        for t in 0..8 {
-            let p = path.clone();
-            threads.push(std::thread::spawn(move || {
-                for i in 0..10 {
-                    let key = format!("t{t}_k{i}");
-                    set_at(&p, None, &key, Some(Json::from((t * 100 + i) as i64))).unwrap();
-                    assert_eq!(get_at(&p, None, &key), Some(Json::from((t * 100 + i) as i64)));
-                }
-            }));
-        }
-        for th in threads {
-            th.join().unwrap();
-        }
-
-        for t in 0..8 {
-            for i in 0..10 {
-                let key = format!("t{t}_k{i}");
-                assert_eq!(
-                    get_at(&path, None, &key),
-                    Some(Json::from((t * 100 + i) as i64)),
-                    "missing key {key} after concurrent writes"
-                );
-            }
-        }
-        assert!(dir.join(".settings.lock").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

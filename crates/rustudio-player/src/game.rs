@@ -7,17 +7,6 @@ use rbx_dom_weak::{InstanceBuilder, types::{Ref, Variant}};
 use rustudio_core::{doc::{self, Document}, log::{Level, LogLine, tee_log}, mech};
 use rustudio_render::{camera::Camera, render::Renderer, scene::Scene};
 
-/// A device without a keyboard or mouse that was given one (Device Simulator).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum InputFlip {
-    #[default]
-    None,
-    /// A console's mouse was clicked: keyboard and mouse on, Gamepad still preferred.
-    Mouse,
-    /// A key was pressed: keyboard and mouse on, KeyboardAndMouse preferred.
-    Key,
-}
-
 /// State shared by Studio and the player.
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
@@ -26,6 +15,11 @@ pub struct Game {
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
+    pub last_render_target: [u32; 2],
+    pub last_viewport_size: [f32; 2],
+    pub used_cached_drag_tex: bool,
+    pub last_render_scale: f32,
+    pub scene_synced_frame: u64,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -38,6 +32,7 @@ pub struct Game {
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -56,52 +51,13 @@ pub struct Game {
     /// Play opens on the client's view, as Studio does (the self-test's
     /// older steps turn this off to watch the server).
     pub play_shows_client: bool,
-    /// Allows multi-client Play (`Server & Clients`) to open separate per-client
-    /// tabs/OS windows while keeping the main viewport on Server. Disabled in
-    /// single-viewport hosts (`rustudio-player` and `--no-ui`).
-    pub allow_multi_window: bool,
     pub game_cursor_hidden: bool,
     /// Cursor commands sent, newest last (the self-test checks them).
     pub cursor_log: Vec<String>,
     /// Test Here: the character's first spawn point (the camera's position).
     pub play_here: Option<Vec3>,
-    /// Where the 3D image is: the whole panel, or a simulated device's screen.
     pub viewport_rect: egui::Rect,
-    /// Real device safe-area insets `[left, top, right, bottom]` in logical
-    /// points (e.g. iOS Dynamic Island / notch & home bar on mobile web/Android).
-    /// Used when `device` (the desktop Device Simulator) is `None`.
-    pub native_safe_insets: [f32; 4],
-    /// The simulated device (Device Simulator) and its place in the panel.
-    pub device: Option<crate::device_view::DeviceView>,
-    /// The 3D panel, around the device.
-    pub view_panel: egui::Rect,
-    /// Mouse-as-touch on a simulated phone or tablet, and whether each
-    /// finger began over a GUI that took it (gameProcessedEvent).
-    pub touch: crate::touch::TouchEmu,
-    pub(crate) touch_gpe: HashMap<u32, bool>,
-    /// Native multi-touch tracker for real touchscreens (mobile web / Android).
-    pub multi_touch: crate::touch::MultiTouchTracker,
-    pub(crate) multi_touch_active_frame: bool,
-    pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
-    /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
-    pub(crate) hotbar_touch_slot: std::collections::HashMap<u32, (usize, egui::Pos2)>,
-    /// Native hotbar slots tapped via direct touch this frame (drained in `game_viewport`).
-    pub(crate) pending_hotbar_touch_slots: Vec<usize>,
-    /// Native hotbar slot drag-to-reorder moves `(from, to)` queued via touch this frame.
-    pub(crate) pending_hotbar_slot_moves: Vec<(usize, usize)>,
-    /// Active mouse drag source slot index on the native hotbar.
-    pub(crate) hotbar_mouse_drag: Option<usize>,
-    /// A key (or a console's mouse) was used on a device without them.
-    pub input_flip: InputFlip,
-    /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
-    /// for the flip above).
-    pub(crate) mods_prev: egui::Modifiers,
-    /// The Device Simulator's virtual controller is on (its Controller
-    /// Emulator panel is open): keys drive a gamepad.
-    pub controller_on: bool,
     pub frame_no: u64,
-    /// Last `frame_no` on which `sync_view_draws` uploaded scene draws to the GPU.
-    pub(crate) last_view_draws_frame: u64,
     pub snap_move: bool,
     pub move_inc: f32,
     pub snap_rotate: bool,
@@ -111,29 +67,25 @@ pub struct Game {
     pub gui: rustudio_engine::gui::Gui,
     /// The game holds the cursor (UserInputService.MouseBehavior while playing).
     pub game_grab: Option<crate::game_view::LookGrab>,
+    /// Active mouse-to-touch emulation state during Playtest Device Emulator.
+    pub(crate) emu_touch_down: bool,
+    pub(crate) emu_touch_pos: Option<egui::Pos2>,
     /// Active right-drag camera look with the cursor grabbed.
     pub look_grab: Option<crate::game_view::LookGrab>,
+    /// Frame number on which a right-mouse camera drag ended after moving,
+    /// used to suppress the context menu when RMB is locked at press origin.
+    pub look_ended_frame: u64,
     /// Locked grab failed once (e.g. X11): use Confined from then on.
     pub grab_use_confined: bool,
-    /// The engine's right-mouse pan is on: a right press the GUI didn't
-    /// take holds the mouse until the button comes up (game_view
-    /// `update_game_mouse`).
-    pub right_pan: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
-    pub renderer: Option<Box<Renderer>>,
+    pub renderer: Option<Renderer>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
-    pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
+    pub(crate) quality_frame_at: Option<(std::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
-    /// The document's ForceFields, kept from its change journal (game_view.rs).
-    pub forcefield_index: Option<rustudio_core::doc::ClassIndex>,
-    /// Accumulated animation clock (seconds) for ForceField visuals in Edit and Play.
-    pub forcefield_clock: f32,
     /// ParticleEmitters, Beams and Trails (round 25).
     pub effects: rustudio_render::effects::Effects,
-    /// Accumulated dt for `effects` across skipped background-Server render frames.
-    pub(crate) effects_accum_dt: f32,
     /// Loaded MeshPart / SpecialMesh geometry.
     pub meshes: rustudio_core::assets::MeshCache,
     pub textures: rustudio_core::assets::TextureCache,
@@ -151,12 +103,9 @@ pub struct Game {
     /// Bumped whenever a downloaded asset arrives (parts waiting on one are redone).
     pub asset_gen: u64,
     pub draws_asset_gen: u64,
-    /// matpack::generation(), wrap::generation(), skin::base_generation(),
-    /// and studio_vfs::generation() last seen.
+    /// matpack::generation() and wrap::generation() last seen.
     pub material_gen: u64,
     pub wrap_gen: u64,
-    pub skin_gen: u64,
-    pub vfs_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -166,17 +115,15 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, rustudio_core::terrain::Voxels)>,
-    /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
-    /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
-    pub terrain_grid_sig: Option<(usize, u64)>,
-    /// The shared grid the drawn voxels copy (`rustudio_core::terrain_store`)
-    /// and the revision they are at, when the SmoothGrid stands for one.
-    pub terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     /// Terrain shader parameters to rebuild (colours, packs arriving), and
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
     pub terrain_params_gen: u64,
     pub terrain_present: [bool; 23],
+    /// Chunks currently holding uploaded GPU terrain geometry (to skip redundant
+    /// empty clears on untouched neighbor chunks during brush strokes).
+    pub terrain_drawn_chunks: std::collections::HashSet<[i32; 3]>,
+    pub terrain_pending_chunks: Vec<[i32; 3]>,
     /// Chunks with Grass tops (decoration candidates) and those whose blades
     /// are built.
     pub terrain_grass_chunks: std::collections::HashSet<[i32; 3]>,
@@ -192,13 +139,6 @@ pub struct Game {
     /// A brush stroke's voxels, the chunks it touched and whether water may
     /// have changed: drawn next frame without decoding the grid.
     pub terrain_brushed: Option<(rustudio_core::terrain::Voxels, Vec<[i32; 3]>, bool)>,
-    /// Coarse terrain levels (a streaming game's distant terrain), drawn
-    /// beyond the voxels and never collided with; their changed chunks are
-    /// meshed each frame.
-    pub terrain_lod: rustudio_core::terrain::LodTerrain,
-    /// Coarse terrain chunks meshed elsewhere (the gameplay worker's Game),
-    /// to hand to the renderer.
-    pub terrain_lod_meshes: Vec<rustudio_core::terrain::LodMesh>,
     /// Local lights, sky faces and the sky-visibility map.
     pub lighting: crate::game_view::LightingState,
     /// The 3D view rendered at this many pixels instead of its panel's
@@ -209,199 +149,12 @@ pub struct Game {
     pub extra_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
     pub extra_highlights: Vec<rustudio_render::highlight::HighlightDraw>,
-    /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
-    /// is shown (View > Show Core UI; off by default in `--headless` runs).
-    pub show_core_gui: bool,
-    #[cfg(test)]
-    pub(crate) force_native_touch: bool,
+    /// Fingers (touch screens): what the viewport laid out for them and the
+    /// movement stick's state (crates/rustudio-engine/src/touch_input.rs).
+    pub touch: rustudio_engine::touch_input::Touch,
 }
 
 impl Game {
-    /// Active native safe-area insets `[left, top, right, bottom]` clamped so
-    /// the safe rect stays valid inside `rect`, or `[0.0; 4]` when none are
-    /// active (desktop, or when the Device Simulator overrides them).
-    pub fn active_native_safe_insets(&self, rect: egui::Rect) -> [f32; 4] {
-        if self.device.is_some() || !self.native_touch_mode() || !rect.is_positive() {
-            return [0.0; 4];
-        }
-        let [mut l, mut t, mut r, mut b] = self.native_safe_insets;
-        l = if l.is_finite() { l.max(0.0) } else { 0.0 };
-        t = if t.is_finite() { t.max(0.0) } else { 0.0 };
-        r = if r.is_finite() { r.max(0.0) } else { 0.0 };
-        b = if b.is_finite() { b.max(0.0) } else { 0.0 };
-        let max_h = (rect.width() - 64.0).max(0.0);
-        if l + r > max_h && (l + r) > 0.0 {
-            let s = max_h / (l + r);
-            l *= s;
-            r *= s;
-        }
-        let max_v = (rect.height() - 64.0).max(0.0);
-        if t + b > max_v && (t + b) > 0.0 {
-            let s = max_v / (t + b);
-            t *= s;
-            b *= s;
-        }
-        [l, t, r, b]
-    }
-
-    /// Safe-area rectangle inside `rect` in window/egui points when running on
-    /// a real touch device with hardware cutouts (`native_safe_insets`).
-    pub fn native_safe_rect(&self, rect: egui::Rect) -> egui::Rect {
-        if !rect.is_positive() {
-            return rect;
-        }
-        let [l, t, r, b] = self.active_native_safe_insets(rect);
-        egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + l, rect.min.y + t),
-            egui::pos2(
-                (rect.max.x - r).max(rect.min.x + l + 1.0),
-                (rect.max.y - b).max(rect.min.y + t + 1.0),
-            ),
-        )
-    }
-
-    /// Camera.ViewportSize: a simulated device's safe area in its points,
-    /// else a real touch device's safe area, else the view in window points.
-    pub fn script_view_size(&self) -> [f32; 2] {
-        match &self.device {
-            Some(v) => v.safe_size(),
-            None => {
-                let r = self.native_safe_rect(self.viewport_rect);
-                [r.width(), r.height()]
-            }
-        }
-    }
-
-    /// True when running on a real touch device (mobile web / Android) without
-    /// the desktop Device Simulator active.
-    pub fn native_touch_mode(&self) -> bool {
-        #[cfg(test)]
-        if self.device.is_none() && self.force_native_touch {
-            return true;
-        }
-        #[cfg(target_os = "android")]
-        if rustudio_core::android_ffi::is_chromeos() && !rustudio_core::rustudio_settings::mobile_ui() {
-            return false;
-        }
-        #[cfg(target_os = "ios")]
-        if rustudio_core::ios_ffi::has_hardware_keyboard() {
-            return false;
-        }
-        self.device.is_none()
-            && (cfg!(any(target_os = "android", target_os = "ios"))
-                || (cfg!(target_arch = "wasm32")
-                    && (rustudio_core::rustudio_settings::mobile_ui()
-                        || rustudio_core::rustudio_settings::touch_device())))
-    }
-
-    /// What the client is told about its device: the simulated device's own
-    /// input, else real mobile touch when running on a touch screen, else
-    /// Studio's desktop; a key on a phone, or a mouse or key on a console,
-    /// turns its keyboard and mouse on until the next touch.
-    pub fn device_input(&self) -> rustudio_engine::runtime::ext::DeviceInput {
-        use rustudio_core::devices::{DisplaySize, InputFlags, Preferred};
-        let mut d = match &self.device {
-            Some(v) => v.input(),
-            None if self.native_touch_mode() => {
-                let w = self.viewport_rect.width().max(1.0);
-                let h = self.viewport_rect.height().max(1.0);
-                let safe = self.active_native_safe_insets(self.viewport_rect);
-                rustudio_engine::runtime::ext::DeviceInput {
-                    flags: InputFlags {
-                        touch: true,
-                        keyboard: false,
-                        mouse: false,
-                        gamepad: false,
-                        ten_foot: false,
-                        preferred: Preferred::Touch,
-                    },
-                    portrait: h > w,
-                    screen: [w, h],
-                    safe,
-                    display_size: if w.min(h) < 600.0 {
-                        DisplaySize::Small
-                    } else {
-                        DisplaySize::Medium
-                    },
-                    simulated: false,
-                    flip: false,
-                    id: 0,
-                    own_pad: false,
-                }
-            }
-            None => Default::default(),
-        };
-        if (d.simulated || self.native_touch_mode()) && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
-            d.flip = true;
-            d.flags.keyboard = true;
-            d.flags.mouse = true;
-            if self.input_flip == InputFlip::Key || d.flags.preferred == Preferred::Touch {
-                d.flags.preferred = Preferred::KeyboardAndMouse;
-            }
-        }
-        // The virtual controller connects a gamepad at once; PreferredInput
-        // turns Gamepad with its first key, or at once on a device that
-        // already has one (the TV) (measured).
-        if self.controller_on {
-            let used = self.play.as_ref().is_some_and(|s| s.virtual_pad.used);
-            if used || d.flags.gamepad {
-                d.flags.preferred = Preferred::Gamepad;
-            }
-            d.flags.gamepad = true;
-        }
-        d
-    }
-
-    /// Touch mode: Play on a simulated touch device without a mouse (phones,
-    /// tablets, the TV), or natively on a real mobile touchscreen.
-    pub fn touch_mode(&self) -> bool {
-        let sim_touch = self
-            .device
-            .as_ref()
-            .map(|v| v.device.flags())
-            .is_some_and(|f| f.touch && !f.mouse);
-        (sim_touch || self.native_touch_mode())
-            && self.play.as_ref().is_some_and(|s| {
-                s.mode == rustudio_engine::runtime::RunMode::Play
-                    && s.showing == rustudio_engine::runtime::Side::Client
-            })
-    }
-
-    /// The device screen's centre and extent in GUI coordinates (the
-    /// second finger mirrors about the whole screen's centre, measured).
-    pub fn touch_frame(&self) -> Option<(egui::Pos2, egui::Rect)> {
-        if let Some(v) = self.device.as_ref() {
-            let o = egui::vec2(-v.safe.left, -v.safe.top - mech::GUI_TOP_INSET);
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO + o, egui::vec2(v.logical[0], v.logical[1]));
-            Some((screen.center(), screen))
-        } else if self.native_touch_mode() {
-            let [l, t, _, _] = self.active_native_safe_insets(self.viewport_rect);
-            let screen = egui::Rect::from_min_size(
-                egui::pos2(-l, -t - mech::GUI_TOP_INSET),
-                self.viewport_rect.size(),
-            );
-            Some((screen.center(), screen))
-        } else {
-            None
-        }
-    }
-
-    /// A window point in the view as GUI-space coordinates (InputObject /
-    /// Mouse positions are below the top bar, from the safe area's corner on
-    /// a device): x, y from the view's (or safe area's) top-left.
-    pub fn view_xy(&self, p: egui::Pos2) -> [f32; 2] {
-        match &self.device {
-            Some(v) => {
-                let q = v.to_device(p);
-                [q.x - v.safe.left, q.y - v.safe.top]
-            }
-            None => {
-                let [l, t, _, _] = self.active_native_safe_insets(self.viewport_rect);
-                [p.x - self.viewport_rect.min.x - l, p.y - self.viewport_rect.min.y - t]
-            }
-        }
-    }
-
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
@@ -412,7 +165,14 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
+            let t0 = std::time::Instant::now();
+            let r = Renderer::with_caps(&rs.device, &rs.queue, &caps);
+            // (a phone shows black until the first frame: logcat
+            // `RustStdoutStderr` tells how long the renderer took of it)
+            if cfg!(target_os = "android") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some() {
+                eprintln!("[startup] renderer built in {} ms", t0.elapsed().as_millis());
+            }
+            r
         });
         Self {
             phys: Default::default(),
@@ -421,6 +181,11 @@ impl Game {
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,
+            last_render_target: [0, 0],
+            last_viewport_size: [0.0, 0.0],
+            used_cached_drag_tex: false,
+            last_render_scale: 1.0,
+            scene_synced_frame: 0,
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),
@@ -430,6 +195,7 @@ impl Game {
             play: None,
             edit_audio: Default::default(),
             play_thread: None,
+            play_starting: None,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,
@@ -438,28 +204,11 @@ impl Game {
             fixed_dt: None,
             play_rig: None,
             play_shows_client: true,
-            allow_multi_window: true,
             game_cursor_hidden: false,
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
-            native_safe_insets: [0.0; 4],
-            device: None,
-            view_panel: egui::Rect::NOTHING,
-            touch: Default::default(),
-            touch_gpe: HashMap::new(),
-            multi_touch: Default::default(),
-            multi_touch_active_frame: false,
-            multi_touch_frame_events: Vec::new(),
-            hotbar_touch_slot: std::collections::HashMap::new(),
-            pending_hotbar_touch_slots: Vec::new(),
-            pending_hotbar_slot_moves: Vec::new(),
-            hotbar_mouse_drag: None,
-            input_flip: InputFlip::None,
-            mods_prev: egui::Modifiers::NONE,
-            controller_on: false,
             frame_no: 0,
-            last_view_draws_frame: u64::MAX,
             snap_move: mech::SNAP_ON_BY_DEFAULT,
             move_inc: mech::MOVE_SNAP,
             snap_rotate: mech::SNAP_ON_BY_DEFAULT,
@@ -467,19 +216,18 @@ impl Game {
             local_space: false,
             gui: Default::default(),
             game_grab: None,
+            emu_touch_down: false,
+            emu_touch_pos: None,
             look_grab: None,
+            look_ended_frame: 0,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
-            right_pan: false,
             render_state,
             renderer,
             automatic_quality: Default::default(),
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,
-            forcefield_index: None,
-            forcefield_clock: 0.0,
             effects: Default::default(),
-            effects_accum_dt: 0.0,
             meshes: Default::default(),
             textures: Default::default(),
             clothing_meshes: Default::default(),
@@ -492,17 +240,15 @@ impl Game {
             draws_asset_gen: 0,
             material_gen: 0,
             wrap_gen: 0,
-            skin_gen: 0,
-            vfs_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
-            terrain_grid_sig: None,
-            terrain_shared: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
             terrain_present: [false; 23],
+            terrain_drawn_chunks: Default::default(),
+            terrain_pending_chunks: Vec::new(),
             terrain_grass_chunks: Default::default(),
             terrain_grass_built: Default::default(),
             terrain_grass_density: -1.0,
@@ -511,23 +257,19 @@ impl Game {
             water_waves: Default::default(),
             env_probe: Default::default(),
             terrain_brushed: None,
-            terrain_lod: Default::default(),
-            terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
-            show_core_gui: true,
-            #[cfg(test)]
-            force_native_touch: false,
+            touch: Default::default(),
         }
     }
 }
 
 fn timestamp() -> String {
     // Studio's Output timestamp: HH:MM:SS.mmm in local time.
-    let ms = rustudio_core::time::SystemTime::now()
-        .duration_since(rustudio_core::time::UNIX_EPOCH)
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let secs = (ms / 1000) as i64;
@@ -541,9 +283,10 @@ fn timestamp() -> String {
 impl Game {
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
-        if matches!(level, Level::Warn | Level::Error) {
+        // Android: every Output line to logcat (`RustStdoutStderr`); the
+        // panel is small on a phone and a report needs the Info lines too.
+        if level != Level::Info || cfg!(target_os = "android") {
             eprintln!("[{level:?}] {text}");
-            rustudio_core::log::mirror_play_log(level, &text);
         }
         tee_log(&text);
         self.log.push(LogLine {
@@ -563,13 +306,90 @@ impl Game {
 
     fn trim_output(&mut self) {
         // Studio Settings > Output > Maximum Output Lines (5000: past it the
-        // oldest fifth goes).
-        let max = max_output_lines().clamp(10.0, 1e7) as usize;
+        // oldest fifth goes). On Android, clamp max lines to 10_000 and cap
+        // total retained bytes at 4 MiB to avoid OOM from noisy scripts.
+        let upper = if cfg!(target_os = "android") { 10_000.0 } else { 1e7 };
+        let max = max_output_lines().clamp(10.0, upper) as usize;
         if self.log.len() > max {
             let n = self.log.len() - max - 1 + max / 5;
             self.log.drain(0..n);
             self.log_drained += n;
         }
+        #[cfg(target_os = "android")]
+        {
+            const MAX_BYTES: usize = 4 * 1024 * 1024;
+            let mut total: usize = self.log.iter().map(|l| l.at.len() + l.text.len()).sum();
+            if total > MAX_BYTES {
+                let target = MAX_BYTES * 4 / 5;
+                let mut drop_n = 0;
+                while drop_n < self.log.len() && total > target {
+                    total -= self.log[drop_n].at.len() + self.log[drop_n].text.len();
+                    drop_n += 1;
+                }
+                if drop_n > 0 {
+                    self.log.drain(0..drop_n);
+                    self.log_drained += drop_n;
+                }
+            }
+        }
+    }
+
+    /// Releases GPU/CPU caches and static asset/physics caches before loading a new place.
+    pub fn reset_place_resources(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_place_assets();
+        }
+        self.meshes.clear();
+        self.textures = Default::default();
+        self.clothing_meshes.clear();
+        self.wrap_meshes.clear();
+        self.wrap_warned.clear();
+        self.draw_cache = Default::default();
+        self.vf_draw_cache = Default::default();
+        self.terrain_drawn = None;
+        self.terrain_drawn_chunks.clear();
+        self.terrain_drawn_chunks.shrink_to_fit();
+        self.terrain_pending_chunks.clear();
+        self.terrain_pending_chunks.shrink_to_fit();
+        self.terrain_grass_chunks.clear();
+        self.terrain_grass_chunks.shrink_to_fit();
+        self.terrain_grass_built.clear();
+        self.terrain_grass_built.shrink_to_fit();
+        self.terrain_grass_density = -1.0;
+        self.terrain_grass_length = -1.0;
+        self.terrain_brushed = None;
+        self.effects = Default::default();
+        self.lighting = Default::default();
+        self.assets.clear_memory();
+        self.gui.clear_textures();
+        rustudio_core::assets::clear_place_generated();
+        rustudio_core::assets::clear_static_caches();
+        rustudio_engine::runtime::clear_engine_caches();
+        rustudio_engine::runtime::domains::media::clear_pcm_cache();
+        rustudio_engine::bytecode_cache::clear_memory();
+        rustudio_physics::physics_mesh::clear_shape_cache();
+        rustudio_core::heap::trim();
+    }
+
+    /// Releases non-essential caches in response to OS memory pressure (`onTrimMemory`).
+    pub fn trim_memory(&mut self, rs: Option<&egui_wgpu::RenderState>, critical: bool) {
+        self.assets.clear_memory();
+        self.textures.trim();
+        rustudio_core::assets::clear_static_caches();
+        rustudio_engine::runtime::domains::media::clear_pcm_cache();
+        rustudio_engine::bytecode_cache::clear_memory();
+        rustudio_core::core_scripts::clear_patch_cache();
+        self.doc.gc_limbo();
+        if critical {
+            self.gui.clear_textures();
+            self.doc.trim_history_emergency();
+            if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), rs) {
+                renderer.release_transient_targets(rs);
+                self.vf_draw_cache = Default::default();
+            }
+            self.asset_gen += 1;
+        }
+        rustudio_core::heap::trim();
     }
     pub fn info(&mut self, t: impl Into<String>) {
         self.push_log(Level::Info, t)
@@ -594,16 +414,14 @@ impl Game {
             // When a TextBox is focused, Escape blurs the TextBox instead of
             // toggling the Roblox in-game menu.
             let textbox_focused = self.gui.focus.is_some();
-            if esc && !core_scripts && !textbox_focused && self.show_core_gui {
+            if esc && !core_scripts && !textbox_focused {
                 self.toggle_game_menu();
             }
             // Presses this frame: a tap pressed and released within one frame
             // never shows in keys_down, yet scripts must see it. The key
             // positions are physical, like Roblox's KeyCodes (src/keys.rs).
             // (When CoreScripts run and no TextBox is focused, Escape goes to
-            // the client runtime so SettingsHub's ContextActionService handles it.
-            // Not while Core UI is hidden: SettingsHub would open unseen and its
-            // RbxSettingsHubStopCharacter binding would hold the character.)
+            // the client runtime so SettingsHub's ContextActionService handles it.)
             let taps: Vec<Key> = ctx.input(|i| {
                 i.events
                     .iter()
@@ -614,33 +432,19 @@ impl Game {
                             pressed: true,
                             repeat: false,
                             ..
-                        } if (core_scripts && !textbox_focused && self.show_core_gui) || physical_key.unwrap_or(*key) != Key::Escape => {
+                        } if (core_scripts && !textbox_focused) || physical_key.unwrap_or(*key) != Key::Escape => {
                             Some(physical_key.unwrap_or(*key))
                         }
                         _ => None,
                     })
                     .collect()
             });
-            // A key on a simulated device without a keyboard gives it one
-            // until the next touch (measured in Studio's simulator), LeftAlt
-            // too: pressing it for a pinch flips the phone to keyboard and
-            // mouse until the fingers come down (measured).
-            // (The virtual controller takes every key while it's on.)
-            let mods = ctx.input(|i| i.modifiers);
-            let pressed = |on: bool, was: bool| on && !was;
-            let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
-            self.mods_prev = mods;
-            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
-            if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
-                self.input_flip = InputFlip::Key;
-            }
             // The open menu takes the keys (R, L); the game hears none.
             if core_scripts || !self.game_menu_keys(&taps) {
                 // (A focused TextBox has them: game-processed, Enter included.)
                 let processed = self.gui.focus.is_some();
                 if let Some(s) = self.play.as_mut() {
-                    if !processed && !core_scripts && !self.controller_on {
+                    if !processed && !core_scripts {
                         s.game.hotbar_taps.extend(taps.iter().copied());
                     }
                     s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed)));
@@ -733,9 +537,7 @@ impl Game {
             self.assets.wait_pending(std::time::Duration::from_secs(60));
         }
         let done = self.assets.poll();
-        // (finished decodes, composites and mesh parses from the workers:
-        // the parts waiting on them are redone)
-        if self.textures.poll_decoded() | self.meshes.poll() {
+        if self.textures.poll_decoded() {
             self.asset_gen += 1;
         }
         if rustudio_core::load_trace::on() {
@@ -748,6 +550,8 @@ impl Game {
         if !done.is_empty() {
             self.meshes.retry(&done);
             self.textures.retry(&done);
+            self.gui.retry(&done);
+            self.lighting.retry_sky();
             self.asset_gen += 1;
         }
         // Material texture packs load on their own threads.
@@ -761,15 +565,6 @@ impl Game {
             self.wrap_gen = wrap_gen;
             self.asset_gen += 1;
         }
-        // Web Studio background packs (`studio-extra`, `studio-coreui`, CDN zips)
-        // stream files into the in-memory VFS after frame 1.
-        let vfs_gen = rustudio_core::studio_vfs::generation();
-        if vfs_gen != self.vfs_gen {
-            self.vfs_gen = vfs_gen;
-            self.meshes.retry_local();
-            self.textures.retry_local();
-            self.asset_gen += 1;
-        }
         for msg in std::mem::take(&mut self.assets.messages) {
             self.info(msg);
         }
@@ -779,9 +574,7 @@ impl Game {
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
-        #[allow(unused_mut)]
         let mut step = self.fixed_dt.unwrap_or_else(|| crate::run_harness::frame_grid(dt));
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fixed) = self.fixed_dt.filter(|_| std::env::var_os("RUSTUDIO_GAME_CLOCK").is_some()) {
             step += rustudio_engine::runtime::take_game_clock_spent(1.0 / fixed);
         }
@@ -819,80 +612,7 @@ impl Game {
         self.cam.focus = focus
             .filter(|f| (*f - xf.pos).length() > 0.5)
             .unwrap_or(xf.pos + look * 20.0);
-        if let Some(fov) = cam.and_then(|c| rustudio_core::doc::f32_of(self.doc.prop(c, "FieldOfView"))) {
-            if fov.is_finite() && (1.0..=120.0).contains(&fov) {
-                self.cam.fov_deg = fov;
-            }
-        }
         true
-    }
-
-    /// Applies a persisted camera pose (e.g. from local per-place camera state)
-    /// and mirrors it onto `Workspace.CurrentCamera` without marking the
-    /// document dirty.
-    pub fn apply_saved_camera_pose(
-        &mut self,
-        pos: Vec3,
-        yaw: f32,
-        pitch: f32,
-        focus: Vec3,
-        fov_deg: f32,
-    ) -> bool {
-        if !pos.is_finite() || !yaw.is_finite() || !pitch.is_finite() || !focus.is_finite() {
-            return false;
-        }
-        let max_pitch = 89.5_f32.to_radians();
-        self.cam = Camera {
-            mode: self.cam.mode,
-            ..Camera::default()
-        };
-        self.cam.pos = pos;
-        self.cam.yaw = yaw;
-        self.cam.pitch = pitch.clamp(-max_pitch, max_pitch);
-        let look = self.cam.forward();
-        self.cam.focus = if (focus - pos).length() > 0.5 {
-            focus
-        } else {
-            pos + look * 20.0
-        };
-        if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
-            self.cam.fov_deg = fov_deg;
-        }
-        self.sync_camera_to_doc();
-        true
-    }
-
-    /// Writes the current editor viewport camera into `Workspace.CurrentCamera`
-    /// (`CFrame`, `Focus`, `FieldOfView`) without bumping `doc.revision` or
-    /// recording undo/Team Create edits.
-    pub fn sync_camera_to_doc(&mut self) {
-        if self.play.is_some() || self.doc.kind != doc::DocKind::Place {
-            return;
-        }
-        let Some(cam_ref) = self.doc.ensure_current_camera() else {
-            return;
-        };
-        let c = &self.cam;
-        if !c.pos.is_finite() || !c.focus.is_finite() {
-            return;
-        }
-        let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
-        let cf = rustudio_core::math::Xform { pos: c.pos, rot }.to_cframe();
-        let focus = rustudio_core::math::Xform {
-            pos: c.focus,
-            rot: glam::Mat3::IDENTITY,
-        }
-        .to_cframe();
-        if let Some(inst) = self.doc.dom.get_by_ref_mut(cam_ref) {
-            inst.properties
-                .insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
-            inst.properties
-                .insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(focus));
-            if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
-                inst.properties
-                    .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
-            }
-        }
     }
 }
 
@@ -924,124 +644,6 @@ impl Game {
             (lo + hi) * 0.5,
             ((hi - lo).length() * 0.5).clamp(8.0, 2000.0),
         );
-    }
-
-    /// Drops per-place GPU and CPU caches (part textures, material texture
-    /// arrays, mesh pool slabs, terrain chunks/voxels, lighting/skybox state,
-    /// skinning slots, and geometry/collision/audio caches) when switching to
-    /// another place, then returns freed heap pages to the OS.
-    pub fn reset_place_caches(&mut self) {
-        rustudio_render::render_thread::wait();
-        if self.play.is_none() {
-            if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                renderer.reset_for_new_place(rs);
-            }
-        }
-        self.scene = Scene::default();
-        self.draw_cache = Default::default();
-        self.vf_scene = Scene::viewport_frames();
-        self.vf_draw_cache = Default::default();
-        self.vf_draws_asset_gen = 0;
-        self.draws_asset_gen = 0;
-        self.draw_stats = [0; 4];
-        self.clothing_meshes.clear();
-        self.wrap_meshes.clear();
-        self.wrap_warned.clear();
-        self.meshes = Default::default();
-        self.textures = Default::default();
-        self.highlight_index = None;
-        self.forcefield_index = None;
-        self.effects = Default::default();
-        self.terrain_tris = 0;
-        self.terrain_drawn = None;
-        self.terrain_grid_sig = None;
-        self.terrain_shared = None;
-        self.terrain_params_dirty = true;
-        self.terrain_params_gen = u64::MAX;
-        self.terrain_present = [false; 23];
-        self.terrain_grass_chunks.clear();
-        self.terrain_grass_built.clear();
-        self.terrain_grass_density = -1.0;
-        self.terrain_grass_length = -1.0;
-        self.terrain_water_look = None;
-        self.terrain_brushed = None;
-        self.terrain_lod = Default::default();
-        self.terrain_lod_meshes.clear();
-        self.env_probe = Default::default();
-        self.lighting.reset_for_new_place();
-
-        rustudio_core::assets::clear_mesh_triangles_cache();
-        rustudio_core::mesh_bvh::clear_cache();
-        rustudio_physics::physics::clear_caches();
-        rustudio_engine::gui::clear_measured_cache();
-        rustudio_engine::runtime::domains::media::clear_pcm_cache();
-
-        // Compact optional GUI/WorldGui/PostFx caches for the previous place
-        // and clear any transient OS memory-pressure step-down latch.
-        rustudio_render::gpu_health::clear_memory_pressure();
-        rustudio_render::gpu_health::bump_pressure_epoch();
-
-        // On memory-constrained platforms, drop raw in-memory asset byte
-        // copies too (they reload fast from local disk cache / studio_vfs).
-        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
-        self.assets.trim_memory();
-
-        rustudio_core::heap::trim();
-    }
-
-    /// Compact one-line subsystem memory breakdown for iOS Jetsam diagnostics.
-    pub fn memory_detail(&self) -> String {
-        let render = self
-            .renderer
-            .as_ref()
-            .map(|r| r.memory_summary())
-            .unwrap_or_else(|| "no_renderer".to_string());
-        let (tex_q, tex_total) = self.textures.counts();
-        let (mesh_q, mesh_total) = self.meshes.counts();
-        let voxels_chunks = self
-            .terrain_drawn
-            .as_ref()
-            .map_or(0, |(_, _, v)| v.chunk_count());
-        // Each 32^3 voxel chunk holds 32 KiB mat + 32 KiB occ (+ optional water).
-        let voxels_mib = (voxels_chunks * 64) >> 10;
-        let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
-        let (col_q, col_n) = rustudio_physics::collision::stats();
-        let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.automatic_quality.profile().level();
-        let cpu_ms = self.quality_cpu_ms;
-        let (lua_s, lua_c) = self
-            .play
-            .as_ref()
-            .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
-        let (c_orph, c_dest, c_slots, c_phys) = self
-            .play
-            .as_ref()
-            .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
-        format!(
-            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
-            q_lvl,
-            cpu_ms,
-            self.assets.memory_bytes() >> 20,
-            self.textures.pixels_bytes() >> 20,
-            tex_q,
-            tex_total,
-            mesh_q,
-            mesh_total,
-            tris_mib,
-            col_q,
-            col_n,
-            pcm_bytes >> 20,
-            pcm_n,
-            lua_s >> 20,
-            lua_c >> 20,
-            c_orph,
-            c_dest,
-            c_slots,
-            c_phys,
-            voxels_mib,
-            voxels_chunks,
-            self.scene.parts.len(),
-        )
     }
 }
 
@@ -1157,128 +759,4 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
             );
         }
         last
-}
-
-#[cfg(test)]
-mod native_safe_inset_tests {
-    use super::*;
-
-    #[test]
-    fn native_touch_safe_insets_adjust_viewport_device_and_roundtrip_coords() {
-        let mut g = Game::new(None);
-        g.force_native_touch = true;
-        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(393.0, 852.0));
-        g.native_safe_insets = [0.0, 59.0, 0.0, 34.0];
-
-        assert_eq!(g.script_view_size(), [393.0, 759.0]);
-        let dev = g.device_input();
-        assert_eq!(dev.screen, [393.0, 852.0]);
-        assert_eq!(dev.safe, [0.0, 59.0, 0.0, 34.0]);
-
-        let safe = g.native_safe_rect(g.viewport_rect);
-        assert_eq!(safe.min, egui::pos2(0.0, 59.0));
-        assert_eq!(safe.max, egui::pos2(393.0, 818.0));
-
-        // Window point inside the safe area round-trips through GUI coordinates
-        // (below the 58 px Roblox topbar) back to the exact same window point.
-        let win = egui::pos2(120.0, 150.0);
-        let xy = g.view_xy(win);
-        assert_eq!(xy, [120.0, 91.0]);
-        let gpos = egui::pos2(xy[0], xy[1] - mech::GUI_TOP_INSET);
-        assert_eq!(g.gui_pos_to_window(gpos), win);
-
-        // Touch frame spans the whole screen offset by (-left, -top - GUI_TOP_INSET).
-        let (_, tscreen) = g.touch_frame().expect("native touch frame");
-        assert_eq!(tscreen.min, egui::pos2(0.0, -59.0 - mech::GUI_TOP_INSET));
-        assert_eq!(tscreen.size(), egui::vec2(393.0, 852.0));
-
-        // Desktop (non-native touch) ignores native_safe_insets.
-        g.force_native_touch = false;
-        assert_eq!(g.active_native_safe_insets(g.viewport_rect), [0.0; 4]);
-        assert_eq!(g.script_view_size(), [393.0, 852.0]);
-    }
-
-    #[test]
-    fn sync_camera_to_doc_roundtrips_binary_and_xml_without_dirtying_doc() {
-        for xml in [false, true] {
-            let mut g = Game::new(None);
-            g.doc = doc::Document::new_place();
-            let rev_before = g.doc.revision;
-            assert!(!g.doc.dirty());
-
-            g.cam.pos = Vec3::new(42.5, 18.25, -91.0);
-            g.cam.yaw = 0.75;
-            g.cam.pitch = -0.35;
-            g.cam.focus = Vec3::new(10.0, 2.0, -40.0);
-            g.cam.fov_deg = 62.5;
-            let expected_forward = g.cam.forward();
-
-            g.sync_camera_to_doc();
-            assert_eq!(g.doc.revision, rev_before);
-            assert!(!g.doc.dirty());
-
-            let bytes = g.doc.encode_all(xml).expect("encode place");
-            let loaded = doc::Document::from_place_bytes(
-                &bytes,
-                if xml { "cam.rbxlx" } else { "cam.rbxl" }.into(),
-            )
-            .expect("decode place");
-
-            let mut g2 = Game::new(None);
-            g2.doc = loaded;
-            assert!(g2.use_saved_camera(), "xml={xml}: expected saved camera");
-            assert!((g2.cam.pos - Vec3::new(42.5, 18.25, -91.0)).length() < 1e-3);
-            assert!((g2.cam.forward() - expected_forward).length() < 1e-3);
-            assert!((g2.cam.focus - Vec3::new(10.0, 2.0, -40.0)).length() < 1e-3);
-            assert!((g2.cam.fov_deg - 62.5).abs() < 1e-3);
-        }
-    }
-
-    #[test]
-    fn apply_saved_camera_pose_rejects_non_finite_and_updates_current_camera() {
-        let mut g = Game::new(None);
-        g.doc = doc::Document::new_place();
-        assert!(!g.apply_saved_camera_pose(
-            Vec3::new(f32::NAN, 0.0, 0.0),
-            0.0,
-            0.0,
-            Vec3::ZERO,
-            70.0
-        ));
-
-        assert!(g.apply_saved_camera_pose(
-            Vec3::new(-12.0, 34.0, 56.0),
-            -1.1,
-            0.25,
-            Vec3::new(0.0, 10.0, 0.0),
-            55.0
-        ));
-        assert!((g.cam.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-4);
-        assert!((g.cam.fov_deg - 55.0).abs() < 1e-4);
-        assert!(!g.doc.dirty());
-
-        let ws = g.doc.workspace().unwrap();
-        let cam_ref = match g.doc.prop(ws, "CurrentCamera") {
-            Some(Variant::Ref(r)) => r,
-            other => panic!("expected CurrentCamera ref, got {other:?}"),
-        };
-        let xf = rustudio_render::scene::xform_of(&g.doc, cam_ref).expect("Camera CFrame");
-        assert!((xf.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-3);
-    }
-
-    #[test]
-    fn native_touch_mode_allows_keyboard_input_flip() {
-        let mut g = Game::new(None);
-        g.force_native_touch = true;
-        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        assert!(g.native_touch_mode());
-        let d0 = g.device_input();
-        assert!(d0.flags.touch && !d0.flags.keyboard);
-
-        g.input_flip = InputFlip::Key;
-        let d1 = g.device_input();
-        assert!(d1.flip);
-        assert!(d1.flags.keyboard && d1.flags.mouse);
-        assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
-    }
 }

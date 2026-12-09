@@ -118,12 +118,6 @@ pub static TYPES: &[TypeMeta] = &[
     TypeMeta::new("RaycastResult", true),
     TypeMeta::new("CatalogSearchParams", true),
     TypeMeta::new("PathWaypoint", true),
-    TypeMeta::new("Path2DControlPoint", true),
-    TypeMeta::new("RotationCurveKey", true),
-    TypeMeta::new("FloatCurveKey", true),
-    TypeMeta::new("ValueCurveKey", true),
-    TypeMeta::new("DockWidgetPluginGuiInfo", true),
-    TypeMeta::new("SecurityCapabilities", false),
     TypeMeta::new("Content", false),
     TypeMeta::new("RBXScriptSignal", true),
     TypeMeta {
@@ -290,7 +284,6 @@ unsafe fn upv_get(l: *mut ffi::lua_State, upv: c_int, key: c_int) -> c_int {
 }
 
 fn unknown(meta: &TypeMeta, key: &str) -> String {
-    let key = key.split('\0').next().unwrap_or(key);
     if meta.quoted {
         format!("'{key}' is not a valid member of {}", meta.name)
     } else {
@@ -577,7 +570,7 @@ unsafe extern "C-unwind" fn newindex_fn(l: *mut ffi::lua_State) -> c_int {
 
 // ----------------------------------------------------------- __namecall
 
-/// Upvalues: 1 methods, 2 `TypeMeta`, 3 errtext, 4 the type's metatable.
+/// Upvalues: 1 methods, 2 `TypeMeta`, 3 errtext.
 unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
@@ -593,31 +586,11 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
                 return r;
             }
         }
-        if meta.name == "Vector3" && DT_FAST.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(r) = v3_method_fast(l, CStr::from_ptr(name).to_bytes(), n) {
-                return r;
-            }
-        }
         ffi::luaL_checkstack(l, 2, std::ptr::null());
         ffi::lua_pushstring(l, name);
         let found = upv_get(l, 1, n + 1) != ffi::LUA_TNIL;
         if !found {
             let msg = unknown(&TypeMeta { quoted: false, ..TypeMeta::new(meta.name, false) }, str_at(l, n + 1));
-            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
-            drop(msg);
-            ffi::lua_error(l);
-        }
-        if !is_self(l, 1, 4) {
-            let t = ffi::lua_type(l, 1);
-            let msg = if t == ffi::LUA_TNONE {
-                format!("missing argument #1 ({} expected)", meta.name)
-            } else {
-                let mut got = type_name_at(l, 1);
-                if got == meta.name {
-                    got = "userdata".to_string();
-                }
-                format!("invalid argument #1 ({} expected, got {got})", meta.name)
-            };
             ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
             drop(msg);
             ffi::lua_error(l);
@@ -858,51 +831,11 @@ unsafe fn cf_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Lerp" | b"lerp", 3) => {
                 let o = other(2)?;
                 let t = num_at(l, 3)?;
-                let q = Quat::from_mat3(&a.rot).slerp(Quat::from_mat3(&o.rot), t);
-                Xform { pos: a.pos.lerp(o.pos, t), rot: glam::Mat3::from_quat(q) }
+                Xform { pos: a.pos.lerp(o.pos, t), rot: crate::ltypes::cframe_slerp(&a.rot, &o.rot, t) }
             }
             _ => return None,
         };
         push_cframe(l, cf_out).then_some(1)
-    }
-}
-
-/// `v:Method(...)` for Vector3's methods (ltypes install_vector3), with the
-/// argument types and counts that implementation takes and its arithmetic;
-/// None for anything else (errors included).
-unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
-    unsafe {
-        let a = vec_at(l, 1)?;
-        let vec_out = |v: glam::Vec3| {
-            ffi::lua_pushvector(l, v.x, v.y, v.z);
-            Some(1)
-        };
-        let num_out = |x: f32| {
-            ffi::lua_pushnumber(l, x as f64);
-            Some(1)
-        };
-        match (name, n) {
-            (b"Dot", 2) => num_out(a.dot(vec_at(l, 2)?)),
-            (b"Cross", 2) => vec_out(a.cross(vec_at(l, 2)?)),
-            (b"Lerp" | b"lerp", 3) => vec_out(a.lerp(vec_at(l, 2)?, num_at(l, 3)?)),
-            (b"Abs", 1) => vec_out(a.abs()),
-            (b"Floor", 1) => vec_out(a.floor()),
-            (b"Ceil", 1) => vec_out(a.ceil()),
-            (b"Sign", 1) => vec_out(a.map(|c| if c == 0.0 { 0.0 } else { c.signum() })),
-            (b"Min", 2) => vec_out(a.min(vec_at(l, 2)?)),
-            (b"Max", 2) => vec_out(a.max(vec_at(l, 2)?)),
-            (b"Angle", 2) => num_out(a.angle_between(vec_at(l, 2)?)),
-            (b"FuzzyEq", 2) => {
-                ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= 1e-5) as c_int);
-                Some(1)
-            }
-            (b"FuzzyEq", 3) => {
-                let eps = num_at(l, 3)?;
-                ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= eps) as c_int);
-                Some(1)
-            }
-            _ => None,
-        }
     }
 }
 
@@ -1404,10 +1337,9 @@ fn install_parts(
         mt.raw_set("__namecall", Value::Nil)?;
     } else {
         let namecall = unsafe {
-            lua.exec_raw::<Function>(
-                (parts.methods.clone(), meta_ptr, errtext.clone(), self_mt.clone()),
-                |l| ffi::lua_pushcclosurek(l, namecall_fn, std::ptr::null(), 4, None),
-            )?
+            lua.exec_raw::<Function>((parts.methods.clone(), meta_ptr, errtext.clone()), |l| {
+                ffi::lua_pushcclosurek(l, namecall_fn, std::ptr::null(), 3, None)
+            })?
         };
         mt.raw_set("__namecall", namecall)?;
     }
@@ -1811,12 +1743,6 @@ try(function() return OverlapParams.new() end)
 try(function() return RaycastParams.new() end)
 try(function() return CatalogSearchParams.new() end)
 try(function() return PathWaypoint.new(Vector3.new()) end)
-try(function() return Path2DControlPoint.new() end)
-try(function() return RotationCurveKey.new(0, CFrame.new()) end)
-try(function() return FloatCurveKey.new(0, 0) end)
-try(function() return ValueCurveKey.new(0, 0) end)
-try(function() return DockWidgetPluginGuiInfo.new() end)
-try(function() return SecurityCapabilities.new() end)
 try(function() return Content.fromUri("rbxassetid://1") end)
 return out
 "#;
@@ -1844,9 +1770,8 @@ const CONSTRUCTORS: &[&str] = &[
     "Vector3", "Vector2", "Vector3int16", "Vector2int16", "CFrame", "Color3", "BrickColor", "UDim", "UDim2",
     "Rect", "Ray", "Region3", "Region3int16", "NumberRange", "NumberSequence", "NumberSequenceKeypoint",
     "ColorSequence", "ColorSequenceKeypoint", "TweenInfo", "PhysicalProperties", "Faces", "Axes", "Font",
-    "DateTime", "Random", "OverlapParams", "RaycastParams", "CatalogSearchParams", "PathWaypoint",
-    "Path2DControlPoint", "RotationCurveKey", "FloatCurveKey", "ValueCurveKey", "DockWidgetPluginGuiInfo",
-    "SecurityCapabilities", "Content", "SharedTable",
+    "DateTime", "Random", "OverlapParams", "RaycastParams", "CatalogSearchParams", "PathWaypoint", "Content",
+    "SharedTable",
 ];
 
 /// Constructors that take anything for a number (Studio: `Vector3.new('a')`,

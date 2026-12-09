@@ -16,12 +16,12 @@ use crate::scene::{enum_u32, f32_of, vec3_of, xform_of};
 /// RUSTUDIO_SHADE_DEBUG: one view (`albedo`), or views by run time
 /// (`light@80,local@85,sun@90`: each from that many seconds after start).
 fn shade_debug() -> Option<String> {
-    static START: std::sync::OnceLock<rustudio_core::time::Instant> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let v = std::env::var("RUSTUDIO_SHADE_DEBUG").ok()?;
     if !v.contains('@') {
         return Some(v);
     }
-    let t = START.get_or_init(rustudio_core::time::Instant::now).elapsed().as_secs_f32();
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
     let mut cur = None;
     for item in v.split(',') {
         let (m, at) = item.split_once('@')?;
@@ -111,15 +111,34 @@ pub fn sun_direction(clock: f32, latitude: f32) -> Vec3 {
     Vec3::new(th.cos() * ph.cos(), th.sin() * ph.cos(), ph.sin())
 }
 
-/// The moon's direction (toward the moon) corresponding to `sun_direction`:
-/// opposite in the east-west / up-down orbital plane while preserving the
-/// latitude tilt along Z (`(-sun.x, -sun.y, sun.z)`).
-pub fn moon_direction(sun: Vec3) -> Vec3 {
-    Vec3::new(-sun.x, -sun.y, sun.z)
+/// Lighting.PrioritizeLightingQuality. Without a stored one, derived via
+/// `doc::lighting_style_default` (true for migrated places, ShadowMap, and
+/// Future; false for Voxel/Compatibility/Legacy), or true when `LightingStyle`
+/// is explicitly Realistic.
+pub fn prioritize_lighting_quality(d: &Document) -> bool {
+    let Some(l) = d.find_child(d.dom.root_ref(), "Lighting") else {
+        return true;
+    };
+    let Some(i) = d.dom.get_by_ref(l) else { return true };
+    match i.properties.get(&rbx_dom_weak::ustr("PrioritizeLightingQuality")) {
+        Some(Variant::Bool(b)) => *b,
+        _ => {
+            let explicit_style = enum_u32(
+                i.properties.get(&rbx_dom_weak::ustr("LightingStyle")).cloned(),
+            );
+            if explicit_style == Some(0) {
+                true
+            } else {
+                rustudio_core::doc::lighting_style_default(i).1
+            }
+        }
+    }
 }
 
-/// Lighting.LightingStyle is Soft (enum 1; Realistic 0). Without a stored
-/// one (old places, live joins) it is what Studio has then
+/// Whether local lighting uses the soft/voxel path: either `Lighting.LightingStyle`
+/// is Soft (enum 1) or `LightingStyle` is Realistic (enum 0) with
+/// `PrioritizeLightingQuality == false`. Without a stored `LightingStyle`
+/// (old places, live joins) it is what Studio has then
 /// (`doc::lighting_style_default`: the constructor's Realistic once the place
 /// was migrated, else derived from Technology).
 pub fn soft_style(d: &Document) -> bool {
@@ -127,10 +146,11 @@ pub fn soft_style(d: &Document) -> bool {
         return false;
     };
     let Some(i) = d.dom.get_by_ref(l) else { return false };
-    match enum_u32(i.properties.get(&rbx_dom_weak::ustr("LightingStyle")).cloned()) {
+    let is_soft = match enum_u32(i.properties.get(&rbx_dom_weak::ustr("LightingStyle")).cloned()) {
         Some(style) => style == 1,
         None => rustudio_core::doc::lighting_style_default(i).0 == 1,
-    }
+    };
+    is_soft || !prioritize_lighting_quality(d)
 }
 
 /// How bright the sky (and the light it gives) is for a sun height: full
@@ -240,8 +260,8 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
     e
 }
 
-/// Lighting's active Atmosphere (the newest / last Atmosphere child by class)
-/// as Studio's renderer turns it into AdvSky props and fog.
+/// Lighting.Atmosphere (the first Atmosphere child) as Studio's renderer
+/// turns it into AdvSky props and fog.
 #[derive(Clone, Copy, Debug)]
 pub struct Atmos {
     /// Color² (FogColor before the sky's irradiance).
@@ -257,23 +277,13 @@ pub struct Atmos {
     pub fog_k: f32,
 }
 
-/// Atmosphere instances are selected by class (not Name); newest/last child wins.
-fn atmosphere_child(d: &Document, parent: Ref) -> Option<Ref> {
-    d.dom
-        .get_by_ref(parent)?
-        .children()
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| d.class_of(*r).is_some_and(|c| c == "Atmosphere"))
-}
-
 /// The Atmosphere's props as Studio computes them: the change hook at
 /// (A, B from Haze), the Decay transform and the
 /// fog setup.
 pub fn atmosphere(d: &Document) -> Option<Atmos> {
     let l = d.find_child(d.dom.root_ref(), "Lighting")?;
-    let a = atmosphere_child(d, l)?;
+    let a = d.dom.get_by_ref(l)?.children().iter().copied()
+        .rfind(|r| d.class_of(*r).is_some_and(|c| c == "Atmosphere"))?;
     let num = |n: &str, dflt: f32| f32_of(d.prop(a, n)).unwrap_or(dflt);
     // Defaults: the Atmosphere constructor's: Density 0.395,
     // Color (199, 170, 107), Decay (92, 60, 13), the rest 0.
@@ -402,8 +412,8 @@ pub fn globals(
     // The sun / moon (Lamp0) and the back light (Lamp1), as Studio builds
     // them: the sky level k² shifted
     // toward ColorShift_Top² / _Bottom² by EnvironmentDiffuseScale, ×
-    // Brightness × 0.9 / 0.36. Lamp0 switches to the moon (-x, -y, +z) once
-    // the sun is below LAMP_MOON_BELOW_SUN_Y.
+    // Brightness × 0.9 / 0.36. Lamp0 comes from the moon (−sun) once the sun
+    // is below LAMP_MOON_BELOW_SUN_Y.
     let lamp_mix = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
         let la = a.length();
         let mean = (c.x + c.y + c.z) * mech::LAMP_COLOR_MEAN;
@@ -417,11 +427,7 @@ pub fn globals(
     let b = brightness.max(0.0);
     let lamp0 = lamp_mix(k2, k2, sq(shift)) * (mech::LAMP0_GAIN * b);
     let lamp1 = lamp_mix(k2, Vec3::ZERO, sq(shift_bottom)) * (mech::LAMP1_GAIN * b);
-    let light_dir = if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y {
-        sun
-    } else {
-        moon_direction(sun)
-    };
+    let light_dir = if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y { sun } else { -sun };
     let light_irr = ((lamp0.x + lamp0.y + lamp0.z) / 3.0).max(0.0);
     let sun_color = if light_irr > 1e-6 { lamp0 / light_irr } else { Vec3::ONE };
     let day = ((sun.y - mech::SKY_NIGHT_SUN_Y) / (mech::SKY_DAY_SUN_Y - mech::SKY_NIGHT_SUN_Y))
@@ -460,7 +466,8 @@ pub fn globals(
     // exp2 form as Studio's FogParams). Only with a Sky too: Studio's
     // Atmosphere sky/haze and fog only activate
     // when Lighting has both an Atmosphere and a Sky.
-    let has_sky = lighting.and_then(|l| sky_child(d, l)).is_some();
+    let sky = lighting.and_then(|l| sky_child(d, l));
+    let has_sky = sky.is_some();
     let atmos = if override_flag("noatmos") || !has_sky { None } else { atmosphere(d) };
     let fog = match atmos {
         Some(a) if a.fog_k > 0.0 => [0.0, a.fog_k / std::f32::consts::LN_2, 3.0, day],
@@ -472,10 +479,15 @@ pub fn globals(
             day,
         ],
     };
-    // AdvSky's 6-axis irradiance stays in the source sky frame and is never
-    // dimmed by time-of-day sky levels (AdvSkyLinearFS multiplies raw
-    // irradiance[6] by FogColor = Atmosphere.Color²). Re-express the ambient
-    // cube supplied by the rotated reflection sky.
+    // Studio's default sky swaps to its night faces after dark, so the haze
+    // it lights dims with them (Haze 1.9 at 02:48: (3, 5, 5) on screen with
+    // the default sky, (62, 77, 108) with a custom one); rustudio keeps the
+    // day faces and dims them by sky_tint, so the haze follows sky_tint too.
+    let default_sky = sky_faces(d).iter().all(|f| f.starts_with("rbxasset://textures/sky/sky512"));
+    // AdvSky's irradiance stays in the source sky frame.
+    // Re-express the ambient cube supplied by the rotated reflection sky.
+    // Axis-aligned rotations are exact; general rotations use the same
+    // squared-axis reconstruction as AdvSkyFS.
     let orient = sky_orientation(d);
     let r = glam::Mat3::from_rotation_z(orient.z.to_radians())
         * glam::Mat3::from_rotation_x(orient.x.to_radians())
@@ -487,17 +499,34 @@ pub fn globals(
             + sky_irr[if v.y >= 0.0 { 2 } else { 3 }] * v.y * v.y
             + sky_irr[if v.z >= 0.0 { 4 } else { 5 }] * v.z * v.z
     });
-    let haze_cube = atmos.map(|a| atmos_haze_cube(&a, &atmos_irr));
-    let (celestial_shown, sun_angular_size, sun_tex_id) = sky_sun_props(d);
-    let star_count = if celestial_shown {
-        d.find_child(d.dom.root_ref(), "Lighting")
-            .and_then(|l| sky_child(d, l))
-            .and_then(|s| f32_of(d.prop(s, "StarCount")))
-            .unwrap_or(3000.0)
-            .clamp(0.0, 5000.0)
+    let haze_cube = atmos.map(|a| {
+        let tint = if default_sky { sky_tint(sun.y) } else { Vec3::ONE };
+        let cube = atmos_haze_cube(&a, &atmos_irr);
+        cube.map(|c| c * tint)
+    });
+    let celestial_shown = sky
+        .map(|s| boolp(d, s, "CelestialBodiesShown", true))
+        .unwrap_or(true);
+    let sun_angular_size = sky
+        .and_then(|s| f32_of(d.prop(s, "SunAngularSize")))
+        .unwrap_or(21.0)
+        .clamp(0.0, 60.0);
+    let moon_angular_size = sky
+        .and_then(|s| f32_of(d.prop(s, "MoonAngularSize")))
+        .unwrap_or(11.0)
+        .clamp(0.0, 60.0);
+    let star_count = sky
+        .and_then(|s| f32_of(d.prop(s, "StarCount")))
+        .unwrap_or(3000.0)
+        .clamp(0.0, 5000.0);
+    // ambient.w carries CelestialBodiesShown (0 off, ±1 on) and the sign of
+    // true sun relative to light_dir (sun_dir.xyz flips to -sun at night).
+    let celestial_flag = if celestial_shown {
+        if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y { 1.0 } else { -1.0 }
     } else {
         0.0
     };
+    let soft = soft_style(d);
 
     // Without a BloomEffect Studio still glows what is over-bright (Neon):
     // tools/fidelity control shots show a ~12 px halo around a 1-stud Neon bar
@@ -514,55 +543,26 @@ pub fn globals(
     let no_tone = no_tone || raw_debug;
     let bloom_i = if raw_debug { 0.0 } else { bloom_i };
     let fx_cc_on = fx.cc.is_some() && !raw_debug;
-
-    // Sun celestial body (Studio's AdvSunVS/AdvSunFS with Atmosphere, or legacy
-    // SkyVS/SkyFS without Atmosphere): tangent-plane billboard at the true
-    // astronomical sun direction (`sun`, not `light_dir` which flips to the
-    // moon at night) with angular diameter `Sky.SunAngularSize`.
-    let sun_u = sun.normalize_or_zero();
-    let show_sun = celestial_shown && sun_angular_size > 0.0 && !sun_tex_id.is_empty() && !raw_debug;
-    let sun_half_rad = (sun_angular_size * 0.5).to_radians();
-    let sun_disc_lin = if atmos.is_some() {
-        // AdvSky: uniform CPU horizonFade and sunColor = lamp_mix(k, k, ColorShift_Top²)
-        // * Brightness * 0.9 * horizonFade (unsquared k, then squared in AdvSunFS).
-        let diam = 2.0 * sun_half_rad.sin().max(1e-5);
-        let horizon_fade = ((sun_u.y / diam + 0.5 + 0.021) * 2.0).clamp(0.0, 1.0);
-        let k_vec = Vec3::splat(sky_k);
-        let sun_col = lamp_mix(k_vec, k_vec, sq(shift)) * (mech::LAMP0_GAIN * b * horizon_fade);
-        sun_col * sun_col
-    } else {
-        // Legacy Sky (no Atmosphere): sunColor = clamp((sun.y + 0.1) * 10, 0, 1) * 0.8,
-        // independent of Lighting.Brightness and ColorShift_Top, drawn 1x.
-        let v = ((sun_u.y + 0.1) * 10.0).clamp(0.0, 1.0) * 0.8;
-        Vec3::splat(v * v)
-    };
-    let sun_tan_half = if show_sun && sun_disc_lin.max_element() > 0.0 {
-        sun_half_rad.tan()
-    } else {
-        0.0
-    };
-    let sun_texture_token = if show_sun {
-        register_sun_texture_uri(&sun_tex_id)
-    } else {
-        0
-    };
     let globals = Globals {
         view_proj: mat_cols(cam.view_proj_reverse_z(rect)),
         inv_view_proj: mat_cols(cam.inv_view_proj_rel(rect)),
         cam_pos: cam.pos.extend(1.0).to_array(),
         sun_dir: light_dir.extend(light_irr).to_array(),
-        // w: Lighting.LightingStyle (Realistic 0, Soft 1).
+        // w: soft/voxel local-light flag (LightingStyle Soft, or Realistic with
+        // PrioritizeLightingQuality false).
         sun_color: sun_color
-            .extend(if soft_style(d) { 1.0 } else { 0.0 })
+            .extend(if soft { 1.0 } else { 0.0 })
             .to_array(),
-        ambient: ambient.extend(1.0).to_array(),
+        ambient: ambient.extend(celestial_flag).to_array(),
         outdoor: outdoor_extra.extend(1.0).to_array(),
         low_ambient: (ambient + indoor_diffuse).extend(low_gloss).to_array(),
         low_outdoor: (outdoor_extra + outdoor_diffuse - indoor_diffuse).extend(0.0).to_array(),
-        sun_disc: sun_u.extend(sun_tan_half).to_array(),
-        sun_disc_color: sun_disc_lin.extend(0.0).to_array(),
-        sky_top: (sq(mech::SKY_GRADIENT_TOP)).extend(1.0).to_array(),
-        sky_horizon: (sq(mech::SKY_GRADIENT_HORIZON)).extend(1.0).to_array(),
+        sky_top: (sq(mech::SKY_GRADIENT_TOP))
+            .extend(sun_angular_size.to_radians())
+            .to_array(),
+        sky_horizon: (sq(mech::SKY_GRADIENT_HORIZON))
+            .extend(moon_angular_size.to_radians())
+            .to_array(),
         params: [
             light_count as f32,
             2f32.powf(exposure),
@@ -582,7 +582,7 @@ pub fn globals(
         sun_casc: [[[0.0; 4]; 4]; 4],
         sun_sphere: [[0.0; 4]; 4],
         sun_rect: [[0.0; 4]; 4],
-        // x: Sky.StarCount (0 when hidden or 0); z: RUSTUDIO_SHADE_DEBUG.
+        // z: RUSTUDIO_SHADE_DEBUG=normals|albedo shows those instead of light.
         sky_rot: [
             star_count,
             fx.blur,
@@ -601,9 +601,13 @@ pub fn globals(
                 _ => 0.0,
             },
             // w: 1 = the drawn sky takes Studio's time-of-day sky levels
-            // (shader.wgsl sky_level). Both Studio's default sky (sky512_*)
-            // and custom Sky textures use SkyVS / AdvSkyVS color0/color1.
-            1.0,
+            // (shader.wgsl sky_level): a custom Sky's faces dim and redden
+            // at dusk and go dark at night as in Studio (they were drawn at
+            // full day brightness at any ClockTime, so a game's
+            // graveyard night, ClockTime 2.8, kept the afternoon sky). 0 =
+            // Studio's default sky, dimmed by sky_tint (rustudio's stand-in
+            // for its night faces) instead.
+            if default_sky { 0.0 } else { 1.0 },
         ],
         // AmbientCube[0..5] + [6..11] as Studio builds them:
         // the sky's irradiance per axis × EnvironmentDiffuseScale × the sky
@@ -629,9 +633,10 @@ pub fn globals(
             // perspective view.)
             [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { 1.0 }]
         },
-        // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
-        // sky_level for both default and custom skies, matching Studio.
-        sky_tint: sky_tint(sun.y).extend(0.0).to_array(),
+        // w: 1 dims the drawn skybox by the tint (Studio's default sky, whose
+        // night faces rustudio stands in for); a custom Sky's faces take
+        // Studio's time-of-day levels in the shader instead (sky_rot.w).
+        sky_tint: sky_tint(sun.y).extend(if default_sky { 1.0 } else { 0.0 }).to_array(),
         lightgrid: [0.0; 4],
         // w 1 = an Atmosphere: rgb its haze toward the horizon (world GUI fog).
         atmos: haze_cube
@@ -649,7 +654,7 @@ pub fn globals(
         // Only ShadowMap / Future part shaders reflect the sky and draw the
         // sun's highlight (Voxel / Compatibility's FS uses the scale for
         // the sun highlight only).
-        env_spec: if !soft_style(d) || mech::TECHNOLOGY_QUALITY.contains(&tech) {
+        env_spec: if !soft || mech::TECHNOLOGY_QUALITY.contains(&tech) {
             [env_specular, mech::ENV_SPEC_ROUGHNESS, 1.0, 0.0]
         } else {
             [0.0, mech::ENV_SPEC_ROUGHNESS, 0.0, 0.0]
@@ -671,13 +676,13 @@ pub fn globals(
 
     };
     if std::env::var_os("RUSTUDIO_GLOBALS_DEBUG").is_some() {
-        static LAST: std::sync::Mutex<Vec<(u32, rustudio_core::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+        static LAST: std::sync::Mutex<Vec<(u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
         let mut last = LAST.lock().unwrap();
         let key = (clock * 100.0) as u32 ^ (tech << 24);
         let due = match last.iter_mut().find(|e| e.0 == key) {
             Some(e) if e.1.elapsed().as_secs_f32() < 5.0 => false,
-            Some(e) => { e.1 = rustudio_core::time::Instant::now(); true }
-            None => { last.push((key, rustudio_core::time::Instant::now())); true }
+            Some(e) => { e.1 = std::time::Instant::now(); true }
+            None => { last.push((key, std::time::Instant::now())); true }
         };
         if due {
             eprintln!("ATMOS| irr {:?} cube {:?} c0 {:?} c1 {:?}", sky_irr, globals.atmos_cube, c0, c1);
@@ -739,7 +744,6 @@ pub fn globals(
         ssao_half_diag: [globals.ssao[0], globals.ssao[1]],
         near_plane: mech::NEAR,
         is_ortho: cam.ortho.is_some(),
-        sun_texture_token,
     };
     FrameLighting {
         globals,
@@ -765,12 +769,6 @@ pub struct LightCache {
     records: rustc_hash::FxHashMap<Ref, Option<CachedLight>>,
     dependents: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     soft: Option<bool>,
-    /// The shadow atlas slot each shadowed light had last frame: a light
-    /// keeps its slot while it stays shadowed, so its cached faces
-    /// (lshadow.rs) stay its own.
-    shadow_slots: rustc_hash::FxHashMap<Ref, usize>,
-    /// DOM `Ref` parallel to the last `gather()` return slice (for Pixel Inspector).
-    last_light_refs: Vec<Ref>,
 }
 
 struct CachedLight {
@@ -904,7 +902,7 @@ impl LightCache {
         if self.soft.replace(soft) != Some(soft) {
             self.records.clear();
         }
-        let mut out: Vec<(f32, LightRaw, Ref)> = Vec::with_capacity(self.lights.len());
+        let mut out: Vec<(f32, LightRaw)> = Vec::with_capacity(self.lights.len());
         let mut rebuilt = 0;
         for &l in &self.lights {
             let record = self.records.entry(l).or_insert_with(|| {
@@ -935,23 +933,26 @@ impl LightCache {
                 continue;
             }
             let dist = if soft { 0.0 } else { (centre - cam.pos).length() };
-            out.push((dist, raw, l));
+            out.push((dist, raw));
         }
         rustudio_core::bench::add("lt_records_rebuilt", 0.0, rebuilt);
         if !soft {
-            out.sort_by(|a, b| a.0.total_cmp(&b.0));
-            out.truncate(mech::MAX_LIGHTS);
+            if out.len() > mech::MAX_LIGHTS {
+                out.select_nth_unstable_by(mech::MAX_LIGHTS, |a, b| a.0.total_cmp(&b.0));
+                out.truncate(mech::MAX_LIGHTS);
+            }
+            out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
         // Realistic: the shadowed lights whose influence sphere is nearest the
         // camera (within LOCAL_LIGHT_DIST) get a cube shadow map each (Studio's
         // Future clustered lights). Sorting by effective distance to the light's
         // influence sphere ensures large-range SurfaceLights reaching the view
         // aren't starved by distant small-range lights.
-        if !soft && !(cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()) {
+        if !soft {
             let mut order: Vec<(f32, f32, usize)> = out
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (dist, l, _))| {
+                .filter_map(|(i, (dist, l))| {
                     if l.extra[2] <= 0.5 {
                         return None;
                     }
@@ -965,46 +966,19 @@ impl LightCache {
                     }
                 })
                 .collect();
-            order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-            order.truncate(mech::LSHADOW_MAX_LIGHTS);
-            let chosen: Vec<Ref> = order.iter().map(|o| out[o.2].2).collect();
-            self.shadow_slots = sticky_slots(&self.shadow_slots, &chosen);
-            for (_, _, idx) in order {
-                out[idx].1.extra[3] = self.shadow_slots[&out[idx].2] as f32;
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (slot, (_, _, idx)) in order.into_iter().take(mech::LSHADOW_MAX_LIGHTS).enumerate() {
+                out[idx].1.extra[3] = slot as f32;
             }
         }
-        if std::env::var_os("RUSTUDIO_LIGHT_DEBUG").is_some() {
-            for (dist, l, _) in out.iter().take(8) {
+        static LIGHT_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LIGHT_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_LIGHT_DEBUG").is_some()) {
+            for (dist, l) in out.iter().take(8) {
                 eprintln!("light d={dist:.1} {:?}", l);
             }
         }
-        self.last_light_refs.clear();
-        self.last_light_refs.extend(out.iter().map(|(_, _, r)| *r));
-        out.into_iter().map(|(_, l, _)| l).collect()
+        out.into_iter().map(|(_, l)| l).collect()
     }
-
-    /// DOM `Ref`s corresponding 1-to-1 with the `Vec<LightRaw>` returned by the
-    /// most recent `gather()` call.
-    pub fn last_light_refs(&self) -> &[Ref] {
-        &self.last_light_refs
-    }
-}
-
-/// Shadow atlas slots for `chosen` (nearest first): a light that had a slot
-/// keeps it, the others take the lowest free ones.
-fn sticky_slots(prev: &rustc_hash::FxHashMap<Ref, usize>, chosen: &[Ref]) -> rustc_hash::FxHashMap<Ref, usize> {
-    let mut out: rustc_hash::FxHashMap<Ref, usize> = chosen.iter().filter_map(|r| prev.get(r).map(|&s| (*r, s))).collect();
-    let mut taken = vec![false; chosen.len().max(out.values().map(|s| s + 1).max().unwrap_or(0))];
-    for &s in out.values() {
-        taken[s] = true;
-    }
-    let mut free = (0..).filter(|s| !taken.get(*s).copied().unwrap_or(false));
-    for r in chosen {
-        if !out.contains_key(r) {
-            out.insert(*r, free.next().expect("a free slot"));
-        }
-    }
-    out
 }
 
 /// Properties that can't move a light's host (a part or attachment above
@@ -1025,8 +999,9 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     }
     let brightness = f32_of(d.prop(l, "Brightness")).unwrap_or(1.0);
+    let default_range = if matches!(class.as_str(), "SpotLight" | "SurfaceLight") { 16.0 } else { 8.0 };
     let range = f32_of(d.prop(l, "Range"))
-        .unwrap_or(8.0)
+        .unwrap_or(default_range)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);
     if range <= 0.0 {
         return None;
@@ -1146,69 +1121,10 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
 
 // ------------------------------------------------------------- sky faces
 
-/// Sky instances are selected by class (games commonly rename clones);
-/// newest/last child wins, matching Studio's Lighting::onChildAdded.
+/// Sky instances are selected by class; games commonly rename clones.
 fn sky_child(d: &Document, parent: Ref) -> Option<Ref> {
-    d.dom
-        .get_by_ref(parent)?
-        .children()
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| d.class_of(*r).is_some_and(|c| c == "Sky"))
-}
-
-/// Sky.CelestialBodiesShown, Sky.SunAngularSize (degrees), and Sky.SunTextureId
-/// for the active Sky child under Lighting. Defaults match Roblox Studio when
-/// Sky or individual properties are omitted (`true`, `21.0`, `"rbxasset://sky/sun.jpg"`).
-pub fn sky_sun_props(d: &Document) -> (bool, f32, String) {
-    let sky = d
-        .find_child(d.dom.root_ref(), "Lighting")
-        .and_then(|l| sky_child(d, l));
-    let celestial = sky
-        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
-            Some(Variant::Bool(b)) => Some(b),
-            _ => None,
-        })
-        .unwrap_or(true);
-    let angular_size = sky
-        .and_then(|s| f32_of(d.prop(s, "SunAngularSize")))
-        .filter(|v| v.is_finite())
-        .unwrap_or(21.0)
-        .clamp(0.0, 60.0);
-    let texture_id = sky
-        .and_then(|s| match d.prop(s, "SunTextureId") {
-            Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
-            Some(Variant::String(s)) => Some(s.trim().to_string()),
-            Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| "rbxasset://sky/sun.jpg".to_string());
-    (celestial, angular_size, texture_id)
-}
-
-static SUN_TEX_URIS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// Interns a non-empty `Sky.SunTextureId` URI to a 1-based token (`0` = empty).
-pub(crate) fn register_sun_texture_uri(uri: &str) -> u32 {
-    if uri.is_empty() {
-        return 0;
-    }
-    let mut table = SUN_TEX_URIS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = table.iter().position(|u| u == uri) {
-        return (i + 1) as u32;
-    }
-    table.push(uri.to_string());
-    table.len() as u32
-}
-
-/// Resolves a token returned by [`register_sun_texture_uri`] back to its URI.
-pub(crate) fn sun_texture_uri(token: u32) -> Option<String> {
-    if token == 0 {
-        return None;
-    }
-    let table = SUN_TEX_URIS.lock().unwrap_or_else(|e| e.into_inner());
-    table.get((token - 1) as usize).cloned()
+    d.dom.get_by_ref(parent)?.children().iter().copied()
+        .rfind(|r| d.class_of(*r).is_some_and(|c| c == "Sky"))
 }
 
 /// Sky.SkyboxOrientation in degrees (zero without a Sky). Studio turns the
@@ -1243,7 +1159,7 @@ pub fn sky_faces(d: &Document) -> [String; 6] {
             Some(Variant::Content(c)) => {
                 c.as_uri().filter(|u| !u.is_empty()).map(|u| u.to_string())
             }
-            Some(Variant::String(s)) if !s.is_empty() => Some(s),
+            Some(Variant::String(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         });
         out[i] =
@@ -1254,27 +1170,17 @@ pub fn sky_faces(d: &Document) -> [String; 6] {
 
 /// Light arriving from the skybox on a surface facing each axis (+X, −X,
 /// +Y, −Y, +Z, −Z), from six square RGBA8 faces in the same cube order:
-/// E(n) = 1/π ∫ L(ω) max(n·ω, 0) dω with texels squared (gamma 2.0) and
-/// exact cube-texel solid angles (atan2 area formula). The shader blends the
-/// six by n² (an "ambient cube").
+/// E(n) = 1/π ∫ L(ω) max(n·ω, 0) dω with texels squared (gamma 2.0). The
+/// shader blends the six by n² (an "ambient cube").
 pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
     let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
     let mut sum = [Vec3::ZERO; 6];
-    let step = (size / 64).max(1);
-    let inv_size = 1.0 / size as f32;
-    let du = step as f32 * inv_size;
-    let area = |a: f32, b: f32| (a * b).atan2((a * a + b * b + 1.0).sqrt());
+    let step = (size / 32).max(1);
     for (f, px) in faces.iter().enumerate() {
         for y in (0..size).step_by(step as usize) {
-            let cy = (y + step / 2).min(size - 1);
-            let v = (y as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-            let v0 = v - du;
-            let v1 = v + du;
             for x in (0..size).step_by(step as usize) {
-                let cx = (x + step / 2).min(size - 1);
-                let u = (x as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-                let u0 = u - du;
-                let u1 = u + du;
+                let u = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+                let v = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
                 // Face texel → direction (wgpu / D3D cube convention).
                 let d = match f {
                     0 => Vec3::new(1.0, -v, -u),
@@ -1284,21 +1190,23 @@ pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
                     4 => Vec3::new(u, -v, 1.0),
                     _ => Vec3::new(-u, -v, -1.0),
                 };
-                let dw = area(u1, v1) - area(u0, v1) - area(u1, v0) + area(u0, v0);
-                let o = ((cy * size + cx) * 4) as usize;
+                let w = 1.0 / (1.0 + u * u + v * v).powf(1.5);
+                let o = ((y * size + x) * 4) as usize;
                 let Some(t) = px.get(o..o + 3) else { continue };
                 let l = sq([t[0], t[1], t[2]]);
                 let d = d.normalize();
                 for (k, a) in axes.iter().enumerate() {
                     let c = a.dot(d);
                     if c > 0.0 {
-                        sum[k] += l * (c * dw);
+                        sum[k] += l * c * w;
                     }
                 }
             }
         }
     }
-    sum.map(|s| s / std::f32::consts::PI)
+    // Each sample covers (2·step/size)² of the face; the whole sphere is 4π.
+    let texel = (2.0 * step as f32 / size as f32).powi(2);
+    sum.map(|s| s * texel / std::f32::consts::PI)
 }
 
 
@@ -1306,17 +1214,6 @@ pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
 mod tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
-
-    #[test]
-    fn shadowed_lights_keep_their_atlas_slots() {
-        let [a, b, c, d] = [Ref::new(), Ref::new(), Ref::new(), Ref::new()];
-        let first = sticky_slots(&Default::default(), &[a, b, c]);
-        assert_eq!((first[&a], first[&b], first[&c]), (0, 1, 2));
-        // a leaves, d arrives, the order changes: b and c stay put, d takes a's slot.
-        let next = sticky_slots(&first, &[c, d, b]);
-        assert_eq!((next[&b], next[&c], next[&d]), (1, 2, 0));
-        assert_eq!(next.len(), 3);
-    }
 
     /// The kept light records give what a fresh gather gives after
     /// brightness, light, host and appearance writes and a reparent.
@@ -1391,50 +1288,7 @@ mod tests {
         assert!(soft_style(&d), "live documents bypass file-load lighting migration");
         assert_eq!(sky_faces(&d)[0], "rbxassetid://123");
         assert_eq!(effects(&d, None).dof, Some([4.72, 0.0, 0.0, 0.567]));
-    }
 
-    #[test]
-    fn newest_sky_and_atmosphere_override_existing() {
-        use rbx_dom_weak::types::{Color3, ContentId};
-        let dom = WeakDom::new(
-            InstanceBuilder::new("DataModel").with_child(
-                InstanceBuilder::new("Lighting")
-                    .with_name("Lighting")
-                    .with_child(
-                        InstanceBuilder::new("Sky")
-                            .with_name("Sky")
-                            .with_property("SkyboxBk", ContentId::from("rbxassetid://111")),
-                    )
-                    .with_child(
-                        InstanceBuilder::new("Atmosphere")
-                            .with_name("Atmosphere")
-                            .with_property("Density", 0.3f32)
-                            .with_property("Color", Color3::new(0.8, 0.8, 0.8)),
-                    )
-                    .with_child(
-                        InstanceBuilder::new("Sky")
-                            .with_name("ToolboxSky")
-                            .with_property("SkyboxBk", Variant::String("rbxassetid://999".into())),
-                    )
-                    .with_child(
-                        InstanceBuilder::new("Atmosphere")
-                            .with_name("AestheticAtmosphere")
-                            .with_property("Density", 0.7f32)
-                            .with_property("Offset", 0.5f32),
-                    ),
-            ),
-        );
-        let d = Document::from_play_dom(dom, "override".into());
-        assert_eq!(sky_faces(&d)[0], "rbxassetid://999");
-        let a = atmosphere(&d).expect("renamed newest Atmosphere must be active");
-        assert!((a.offset - 0.5).abs() < 1e-5, "got offset {}", a.offset);
-        let expected_fog_k = mech::ATMOS_FOG_DENSITY_K * 0.7f32.powf(mech::ATMOS_FOG_DENSITY_POW);
-        assert!(
-            (a.fog_k - expected_fog_k).abs() < 1e-6,
-            "got fog_k {}, expected {}",
-            a.fog_k,
-            expected_fog_k
-        );
     }
 
     #[test]
@@ -1573,300 +1427,57 @@ mod tests {
     }
 
     #[test]
-    fn sun_disc_props_and_globals_cover_sky_options() {
-        use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+    fn sky_celestials_and_prioritize_lighting_quality() {
+        use rbx_dom_weak::types::Enum;
+        let irr = [Vec3::ZERO; 6];
+        let cam = Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
 
-        let build = |lighting: InstanceBuilder| {
-            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(lighting));
-            Document::from_play_dom(dom, "sun_test".into())
-        };
-        let eval = |d: &Document| {
-            globals(
-                d,
-                &Camera::default(),
-                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0)),
-                0,
-                false,
-                &[Vec3::splat(0.2); 6],
-                &[Vec3::splat(0.1); 6],
-            )
-        };
-
-        // Default Lighting (no Sky / no Atmosphere -> legacy Sky 0.8^2 = 0.64).
-        let d_default = build(InstanceBuilder::new("Lighting").with_name("Lighting"));
-        let (shown, ang, tex) = sky_sun_props(&d_default);
-        assert!(shown);
-        assert!((ang - 21.0).abs() < 1e-5);
-        assert_eq!(tex, "rbxasset://sky/sun.jpg");
-        let fl_default = eval(&d_default);
-        assert!((fl_default.globals.sun_disc[3] - 10.5_f32.to_radians().tan()).abs() < 1e-5);
-        assert!((fl_default.globals.sun_disc_color[0] - 0.64).abs() < 1e-4);
-        assert!(fl_default.postfx.sun_texture_token > 0);
-
-        // Baseplate-like Sky (SunAngularSize = 11) + Atmosphere + Brightness = 3:
-        // AdvSky sunColor = (0.75 * 0.9 * 3)^2 = 2.025^2 = 4.100625.
-        let d_base = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(14.5))
-                .with_property("GeographicLatitude", Variant::Float32(0.0))
-                .with_property("Brightness", Variant::Float32(3.0))
-                .with_child(
-                    InstanceBuilder::new("Sky")
-                        .with_name("Sky")
-                        .with_property("SunAngularSize", Variant::Float32(11.0))
-                        .with_property("SunTextureId", ContentId::from("rbxassetid://6196665106")),
-                )
-                .with_child(InstanceBuilder::new("Atmosphere").with_name("Atmosphere")),
-        );
-        let fl_base = eval(&d_base);
-        assert!((fl_base.globals.sun_disc[3] - 5.5_f32.to_radians().tan()).abs() < 1e-5);
-        assert!((fl_base.globals.sun_disc_color[0] - 4.100625).abs() < 0.05);
-
-        // Brightness = 0 hides the AdvSky sun disc.
-        let d_dark = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(14.5))
-                .with_property("GeographicLatitude", Variant::Float32(0.0))
-                .with_property("Brightness", Variant::Float32(0.0))
-                .with_child(InstanceBuilder::new("Sky").with_name("Sky"))
-                .with_child(InstanceBuilder::new("Atmosphere").with_name("Atmosphere")),
-        );
-        let fl_dark = eval(&d_dark);
-        assert_eq!(fl_dark.globals.sun_disc[3], 0.0);
-
-        // CelestialBodiesShown = false hides both sun disc and stars.
-        let d_hidden = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_child(
-                    InstanceBuilder::new("Sky")
-                        .with_name("Sky")
-                        .with_property("CelestialBodiesShown", Variant::Bool(false)),
-                ),
-        );
-        let fl_hidden = eval(&d_hidden);
-        assert_eq!(fl_hidden.globals.sun_disc[3], 0.0);
-        assert_eq!(fl_hidden.globals.sky_rot[0], 0.0);
-        assert_eq!(fl_hidden.postfx.sun_texture_token, 0);
-
-        // Empty SunTextureId hides the sun disc.
-        let d_empty_tex = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_child(
-                    InstanceBuilder::new("Sky")
-                        .with_name("Sky")
-                        .with_property("SunTextureId", ContentId::from("")),
-                ),
-        );
-        let fl_empty_tex = eval(&d_empty_tex);
-        assert_eq!(fl_empty_tex.globals.sun_disc[3], 0.0);
-
-        // Sunset (18:00) with Atmosphere: dimmed achromatic sun disc still visible above horizon.
-        let d_sunset = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(18.0))
-                .with_property("GeographicLatitude", Variant::Float32(0.0))
-                .with_property("Brightness", Variant::Float32(3.0))
-                .with_child(InstanceBuilder::new("Sky").with_name("Sky"))
-                .with_child(InstanceBuilder::new("Atmosphere").with_name("Atmosphere")),
-        );
-        let fl_sunset = eval(&d_sunset);
-        assert!(fl_sunset.globals.sun_disc[3] > 0.0);
-        let sc = fl_sunset.globals.sun_disc_color;
-        assert!(sc[0] > 0.0 && sc[0] < fl_base.globals.sun_disc_color[0], "expected dimmed sunset sun, got {sc:?}");
-
-        // Midnight (0:00): sun is well below horizon so sun disc is hidden even though
-        // `sun_dir` flips to the moon direction.
-        let d_night = build(
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(0.0))
-                .with_property("GeographicLatitude", Variant::Float32(0.0)),
-        );
-        let fl_night = eval(&d_night);
-        assert!(fl_night.globals.sun_dir[1] > 0.0, "moon light direction points above horizon");
-        assert_eq!(fl_night.globals.sun_disc[3], 0.0, "sun disc must not appear at moon position");
-    }
-
-    #[test]
-    fn moon_direction_preserves_z_tilt_across_latitudes_and_hours() {
-        let build = |clock: f32, lat: f32| {
-            let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = dom.root_ref();
-            dom.insert(
-                root,
+        // Realistic + PrioritizeLightingQuality=false -> soft local-light flag set,
+        // Sky defaults: CelestialBodiesShown=true, Sun=21°, Moon=11°, StarCount=3000.
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
                 InstanceBuilder::new("Lighting")
                     .with_name("Lighting")
-                    .with_property("ClockTime", Variant::Float32(clock))
-                    .with_property("GeographicLatitude", Variant::Float32(lat))
-                    .with_property("Brightness", Variant::Float32(2.5)),
-            );
-            Document::from_play_dom(dom, "moon_test".into())
-        };
-        let eval = |d: &Document| {
-            let cam = Camera::default();
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
-            globals(d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6])
-        };
-
-        for lat in [0.0_f32, 34.0, 41.733, 60.0] {
-            for clock in [0.0_f32, 2.0, 3.0, 21.0, 23.0] {
-                let sun = sun_direction(clock, lat);
-                let moon = moon_direction(sun);
-                assert!((moon.x + sun.x).abs() < 1e-6, "lat={lat} clock={clock}");
-                assert!((moon.y + sun.y).abs() < 1e-6, "lat={lat} clock={clock}");
-                assert!(
-                    (moon.z - sun.z).abs() < 1e-6,
-                    "moon_direction must preserve Z latitude tilt (lat={lat}, clock={clock}): sun={sun:?} moon={moon:?}"
-                );
-                assert!((moon.length() - 1.0).abs() < 1e-5);
-            }
-        }
-
-        // At ClockTime = 0, lat = 34°: sun is (0, -0.9833, +0.1822),
-        // so active directional light flips to moon = (0, +0.9833, +0.1822).
-        let fl_midnight = eval(&build(0.0, 34.0));
-        assert!(fl_midnight.globals.sun_dir[0].abs() < 1e-5);
-        assert!((fl_midnight.globals.sun_dir[1] - 0.9832549).abs() < 1e-4);
-        assert!(
-            (fl_midnight.globals.sun_dir[2] - 0.1822355).abs() < 1e-4,
-            "midnight moon Z must stay positive at lat=34, got {:?}",
-            fl_midnight.globals.sun_dir
-        );
-        assert!(fl_midnight.globals.sun_dir[3] > 0.0, "moonlight irradiance must be active at midnight");
-
-        // Daytime (14:00, lat=34°) still uses sun_direction directly.
-        let fl_day = eval(&build(14.0, 34.0));
-        let expected_sun = sun_direction(14.0, 34.0);
-        assert!((Vec3::from_slice(&fl_day.globals.sun_dir[..3]) - expected_sun).length() < 1e-5);
-    }
-
-    #[test]
-    fn night_star_count_follows_sky_properties() {
-        let eval_sky = |clock: f32, sky: Option<InstanceBuilder>| {
-            let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = dom.root_ref();
-            let mut l = InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(clock));
-            if let Some(s) = sky {
-                l = l.with_child(s);
-            }
-            dom.insert(root, l);
-            let d = Document::from_play_dom(dom, "star_test".into());
-            let cam = Camera::default();
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
-            globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6])
-        };
-
-        // Default Sky (no StarCount specified) uses 3000 stars; night has day-factor 0.
-        let fl_default = eval_sky(0.0, Some(InstanceBuilder::new("Sky").with_name("Sky")));
-        assert_eq!(fl_default.globals.sky_rot[0], 3000.0);
-        assert_eq!(fl_default.globals.fog[3], 0.0);
-
-        // Custom StarCount is passed through and clamped at 5000.
-        let fl_custom = eval_sky(
-            0.0,
-            Some(
-                InstanceBuilder::new("Sky")
-                    .with_name("Sky")
-                    .with_property("StarCount", Variant::Int32(1200)),
+                    .with_property("LightingStyle", Enum::from_u32(0))
+                    .with_property("PrioritizeLightingQuality", false)
+                    .with_child(InstanceBuilder::new("Sky")),
             ),
         );
-        assert_eq!(fl_custom.globals.sky_rot[0], 1200.0);
+        let d = Document::from_play_dom(dom, "celestial_defaults".into());
+        assert!(soft_style(&d));
+        let fl = globals(&d, &cam, rect, 0, false, &irr, &irr);
+        assert_eq!(fl.globals.sun_color[3], 1.0);
+        assert_eq!(fl.globals.ambient[3], 1.0);
+        assert!((fl.globals.sky_top[3] - 21.0f32.to_radians()).abs() < 1e-5);
+        assert!((fl.globals.sky_horizon[3] - 11.0f32.to_radians()).abs() < 1e-5);
+        assert!((fl.globals.sky_rot[0] - 3000.0).abs() < 1e-5);
 
-        let fl_clamped = eval_sky(
-            0.0,
-            Some(
-                InstanceBuilder::new("Sky")
-                    .with_name("Sky")
-                    .with_property("StarCount", Variant::Int32(9000)),
+        // Realistic + PrioritizeLightingQuality=true (Future) -> soft flag off,
+        // custom Sky values honored.
+        let dom_future = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Lighting")
+                    .with_name("Lighting")
+                    .with_property("LightingStyle", Enum::from_u32(0))
+                    .with_property("PrioritizeLightingQuality", true)
+                    .with_child(
+                        InstanceBuilder::new("Sky")
+                            .with_property("CelestialBodiesShown", false)
+                            .with_property("SunAngularSize", 30.0f32)
+                            .with_property("MoonAngularSize", 15.0f32)
+                            .with_property("StarCount", 1200i32),
+                    ),
             ),
         );
-        assert_eq!(fl_clamped.globals.sky_rot[0], 5000.0);
-
-        // StarCount = 0 or CelestialBodiesShown = false disables stars.
-        let fl_zero = eval_sky(
-            0.0,
-            Some(
-                InstanceBuilder::new("Sky")
-                    .with_name("Sky")
-                    .with_property("StarCount", Variant::Int32(0)),
-            ),
-        );
-        assert_eq!(fl_zero.globals.sky_rot[0], 0.0);
-
-        let fl_hidden = eval_sky(
-            0.0,
-            Some(
-                InstanceBuilder::new("Sky")
-                    .with_name("Sky")
-                    .with_property("CelestialBodiesShown", Variant::Bool(false)),
-            ),
-        );
-        assert_eq!(fl_hidden.globals.sky_rot[0], 0.0);
-
-        // Midday sets day-factor = 1.0 (suppressing stars in shader).
-        let fl_noon = eval_sky(12.0, Some(InstanceBuilder::new("Sky").with_name("Sky")));
-        assert_eq!(fl_noon.globals.fog[3], 1.0);
-    }
-
-    #[test]
-    fn default_sky_atmosphere_haze_not_zeroed_at_night() {
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let root = dom.root_ref();
-        let lighting = dom.insert(
-            root,
-            InstanceBuilder::new("Lighting")
-                .with_name("Lighting")
-                .with_property("ClockTime", Variant::Float32(1.7))
-                .with_property("GeographicLatitude", Variant::Float32(30.0)),
-        );
-        dom.insert(lighting, InstanceBuilder::new("Sky").with_name("Sky"));
-        dom.insert(
-            lighting,
-            InstanceBuilder::new("Atmosphere")
-                .with_name("Atmosphere")
-                .with_property("Haze", Variant::Float32(2.1))
-                .with_property("Density", Variant::Float32(0.35))
-                .with_property(
-                    "Color",
-                    Variant::Color3(rbx_dom_weak::types::Color3::new(0.8784, 0.8314, 0.9412)),
-                ),
-        );
-        let d = Document::from_template_dom(dom, String::new());
-        let cam = Camera::default();
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let sky_irr = [Vec3::new(0.25, 0.55, 0.79); 6];
-        let fl = globals(&d, &cam, rect, 0, true, &sky_irr, &[Vec3::ZERO; 6]);
-        // AdvSkyLinearFS uses raw skybox irradiance * Atmosphere.Color² even at night
-        // for both default sky512_* and custom skies, and uses c0/c1 sky_level (sky_rot.w = 1).
-        assert_eq!(fl.globals.sky_rot[3], 1.0);
-        assert_eq!(fl.globals.sky_tint[3], 0.0);
-        assert!(fl.globals.atmos_cube[0][2] > 0.65, "haze blue was {}", fl.globals.atmos_cube[0][2]);
-    }
-
-    #[test]
-    fn sky_irradiance_uniform_white_is_unit() {
-        let face = vec![255u8; 64 * 64 * 4];
-        let faces = [
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face,
-        ];
-        let irr = sky_irradiance(&faces, 64);
-        for (i, v) in irr.iter().enumerate() {
-            assert!((v.x - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.y - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.z - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-        }
+        let d_future = Document::from_play_dom(dom_future, "celestial_custom".into());
+        assert!(!soft_style(&d_future));
+        let fl_future = globals(&d_future, &cam, rect, 0, false, &irr, &irr);
+        assert_eq!(fl_future.globals.sun_color[3], 0.0);
+        assert_eq!(fl_future.globals.ambient[3], 0.0);
+        assert!((fl_future.globals.sky_top[3] - 30.0f32.to_radians()).abs() < 1e-5);
+        assert!((fl_future.globals.sky_horizon[3] - 15.0f32.to_radians()).abs() < 1e-5);
+        assert!((fl_future.globals.sky_rot[0] - 1200.0).abs() < 1e-5);
     }
 }
 

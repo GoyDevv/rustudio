@@ -1,17 +1,21 @@
 //! Open / Export file dialogs, awaited on a worker thread so the window
-//! keeps drawing (and recording) while one is open.
+//! keeps drawing (and recording) while one is open. Android has no rfd
+//! backend: Export writes into the app's data folder
+//! (`Android/data/<app>/files/profiles/`, `adb pull`), named in the log,
+//! and Open is not offered (the window reads the captures it records).
 
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-
-#[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+#[cfg(target_os = "android")]
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 pub enum Done {
     Open(PathBuf),
     Save { path: PathBuf, selection: bool },
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 enum Want {
     Open,
     Save { selection: bool },
@@ -23,6 +27,7 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
+    #[cfg(not(target_os = "android"))]
     pub fn open(&mut self) {
         let d = rfd::AsyncFileDialog::new()
             .set_title("Open a profiler capture")
@@ -31,18 +36,41 @@ impl Dialogs {
         self.start(Want::Open, Box::pin(d.pick_file()));
     }
 
+    /// Android: no file dialog (the app's own picker is the studio's,
+    /// src/android/storage.rs, which this crate doesn't see).
+    #[cfg(target_os = "android")]
+    pub fn open(&mut self) {
+        log::warn!("profiler: Open needs a file dialog; push a capture with adb and open it from the command line instead");
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn save(&mut self, chrome: bool, selection: bool) {
-        let stamp = chrono_like_stamp();
-        let (name, filter, ext) = if chrome {
-            (format!("rustudio-profile-{stamp}.json"), "Chrome trace", "json")
-        } else {
-            (format!("rustudio-profile-{stamp}.rsprof"), "rustudio capture", "rsprof")
-        };
+        let (name, filter, ext) = export_name(chrome);
         let d = rfd::AsyncFileDialog::new().set_title("Export the capture").set_file_name(name).add_filter(filter, &[ext]);
         self.start(Want::Save { selection }, Box::pin(d.save_file()));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Android: straight into `<data>/profiles/<name>` (the external files
+    /// folder: `adb pull`, or a PC over USB), as if the dialog had answered.
+    #[cfg(target_os = "android")]
+    pub fn save(&mut self, chrome: bool, selection: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (name, _, _) = export_name(chrome);
+        let dir = rustudio_core::paths::data().join("profiles");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::warn!("profiler: {}: {e}", dir.display());
+            return;
+        }
+        let path = dir.join(name);
+        log::info!("profiler: exporting to {}", path.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Some(path));
+        self.pending = Some((Want::Save { selection }, rx));
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn start(&mut self, want: Want, fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>) {
         if self.pending.is_some() {
             return;
@@ -58,9 +86,6 @@ impl Dialogs {
             self.pending = Some((want, rx));
         }
     }
-
-    #[cfg(target_arch = "wasm32")]
-    fn start(&mut self, _want: Want, _fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>>>>) {}
 
     pub fn poll(&mut self) -> Option<Done> {
         let (_, rx) = self.pending.as_ref()?;
@@ -78,9 +103,19 @@ impl Dialogs {
     }
 }
 
+/// The export's file name, filter label and extension.
+fn export_name(chrome: bool) -> (String, &'static str, &'static str) {
+    let stamp = chrono_like_stamp();
+    if chrome {
+        (format!("rustudio-profile-{stamp}.json"), "Chrome trace", "json")
+    } else {
+        (format!("rustudio-profile-{stamp}.rsprof"), "rustudio capture", "rsprof")
+    }
+}
+
 /// "20261119-2315" from the system clock (UTC; just to make names unique).
 fn chrono_like_stamp() -> String {
-    let secs = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = secs / 86_400;
     let (y, m, d) = civil(days as i64);
     let hm = secs % 86_400;

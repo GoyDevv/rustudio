@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{
-    Axis, ButtonState, InputEvent, KeyAction, Keycode, MetaState, MotionAction, Source, ToolType,
-};
+use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction, Source, ToolType};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -19,8 +17,8 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
-use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::ModifiersState;
+use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
 use crate::window::{
@@ -134,74 +132,6 @@ impl RedrawRequester {
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyEventExtra {}
 
-// rustudio: Android mouse button bitmask helpers + MetaState -> ModifiersState.
-const BTN_LEFT: u8 = 1 << 0;
-const BTN_RIGHT: u8 = 1 << 1;
-const BTN_MIDDLE: u8 = 1 << 2;
-const BTN_BACK: u8 = 1 << 3;
-const BTN_FORWARD: u8 = 1 << 4;
-
-const MOUSE_BUTTON_MAP: &[(u8, event::MouseButton)] = &[
-    (BTN_LEFT, event::MouseButton::Left),
-    (BTN_RIGHT, event::MouseButton::Right),
-    (BTN_MIDDLE, event::MouseButton::Middle),
-    (BTN_BACK, event::MouseButton::Back),
-    (BTN_FORWARD, event::MouseButton::Forward),
-];
-
-fn mouse_button_mask(state: ButtonState) -> u8 {
-    let mut mask = 0u8;
-    if state.primary() {
-        mask |= BTN_LEFT;
-    }
-    if state.secondary() {
-        mask |= BTN_RIGHT;
-    }
-    if state.teriary() {
-        mask |= BTN_MIDDLE;
-    }
-    if state.back() {
-        mask |= BTN_BACK;
-    }
-    if state.forward() {
-        mask |= BTN_FORWARD;
-    }
-    mask
-}
-
-fn modifiers_from_meta(meta: MetaState) -> ModifiersState {
-    let mut mods = ModifiersState::empty();
-    if meta.shift_on() {
-        mods |= ModifiersState::SHIFT;
-    }
-    if meta.ctrl_on() {
-        mods |= ModifiersState::CONTROL;
-    }
-    if meta.alt_on() {
-        mods |= ModifiersState::ALT;
-    }
-    if meta.meta_on() {
-        mods |= ModifiersState::SUPER;
-    }
-    mods
-}
-
-fn modifiers_for_key(meta: MetaState, keycode: Keycode, pressed: bool) -> ModifiersState {
-    let mut mods = modifiers_from_meta(meta);
-    match keycode {
-        Keycode::ShiftLeft => mods.set(ModifiersState::SHIFT, pressed || meta.shift_right_on()),
-        Keycode::ShiftRight => mods.set(ModifiersState::SHIFT, pressed || meta.shift_left_on()),
-        Keycode::CtrlLeft => mods.set(ModifiersState::CONTROL, pressed || meta.ctrl_right_on()),
-        Keycode::CtrlRight => mods.set(ModifiersState::CONTROL, pressed || meta.ctrl_left_on()),
-        Keycode::AltLeft => mods.set(ModifiersState::ALT, pressed || meta.alt_right_on()),
-        Keycode::AltRight => mods.set(ModifiersState::ALT, pressed || meta.alt_left_on()),
-        Keycode::MetaLeft => mods.set(ModifiersState::SUPER, pressed || meta.meta_right_on()),
-        Keycode::MetaRight => mods.set(ModifiersState::SUPER, pressed || meta.meta_left_on()),
-        _ => {},
-    }
-    mods
-}
-
 pub struct EventLoop<T: 'static> {
     pub(crate) android_app: AndroidApp,
     window_target: event_loop::ActiveEventLoop,
@@ -211,12 +141,11 @@ pub struct EventLoop<T: 'static> {
     loop_running: bool,                        // Dispatched `NewEvents<Init>`
     running: bool,
     pending_redraw: bool,
+    pending_resize: bool,
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
-    modifiers: ModifiersState,
-    mouse_buttons: u8,
-    mouse_synthetic_primary: bool,
+    last_modifiers: ModifiersState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,57 +192,12 @@ impl<T: 'static> EventLoop<T> {
             loop_running: false,
             running: false,
             pending_redraw: false,
+            pending_resize: false,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
-            modifiers: ModifiersState::empty(),
-            mouse_buttons: 0,
-            mouse_synthetic_primary: false,
+            last_modifiers: ModifiersState::empty(),
         })
-    }
-
-    fn sync_modifiers<F>(&mut self, next: ModifiersState, callback: &mut F)
-    where
-        F: FnMut(event::Event<T>, &RootAEL),
-    {
-        if next != self.modifiers {
-            self.modifiers = next;
-            callback(
-                event::Event::WindowEvent {
-                    window_id: window::WindowId(WindowId),
-                    event: event::WindowEvent::ModifiersChanged(next.into()),
-                },
-                self.window_target(),
-            );
-        }
-    }
-
-    fn sync_mouse_buttons<F>(&mut self, device_id: event::DeviceId, next: u8, callback: &mut F)
-    where
-        F: FnMut(event::Event<T>, &RootAEL),
-    {
-        let changed = self.mouse_buttons ^ next;
-        if changed == 0 {
-            return;
-        }
-        self.mouse_buttons = next;
-        let window_id = window::WindowId(WindowId);
-        for &(bit, button) in MOUSE_BUTTON_MAP {
-            if changed & bit != 0 {
-                let state = if next & bit != 0 {
-                    event::ElementState::Pressed
-                } else {
-                    event::ElementState::Released
-                };
-                callback(
-                    event::Event::WindowEvent {
-                        window_id,
-                        event: event::WindowEvent::MouseInput { device_id, state, button },
-                    },
-                    self.window_target(),
-                );
-            }
-        }
     }
 
     fn single_iteration<F>(&mut self, main_event: Option<MainEvent<'_>>, callback: &mut F)
@@ -324,7 +208,6 @@ impl<T: 'static> EventLoop<T> {
 
         let cause = self.cause;
         let mut pending_redraw = self.pending_redraw;
-        let mut resized = false;
 
         callback(event::Event::NewEvents(cause), self.window_target());
 
@@ -336,16 +219,11 @@ impl<T: 'static> EventLoop<T> {
                     callback(event::Event::Resumed, self.window_target());
                 },
                 MainEvent::TerminateWindow { .. } => {
-                    self.sync_modifiers(ModifiersState::empty(), callback);
-                    self.mouse_synthetic_primary = false;
-                    self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
                     callback(event::Event::Suspended, self.window_target());
                 },
-                MainEvent::WindowResized { .. } => resized = true,
+                MainEvent::WindowResized { .. } => self.pending_resize = true,
                 MainEvent::RedrawNeeded { .. } => pending_redraw = true,
-                MainEvent::ContentRectChanged { .. } => {
-                    warn!("TODO: find a way to notify application of content rect change");
-                },
+                MainEvent::ContentRectChanged { .. } => {},
                 MainEvent::GainedFocus => {
                     HAS_FOCUS.store(true, Ordering::Relaxed);
                     callback(
@@ -358,9 +236,18 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::LostFocus => {
                     HAS_FOCUS.store(false, Ordering::Relaxed);
-                    self.sync_modifiers(ModifiersState::empty(), callback);
-                    self.mouse_synthetic_primary = false;
-                    self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
+                    if !self.last_modifiers.is_empty() {
+                        self.last_modifiers = ModifiersState::empty();
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::ModifiersChanged(
+                                    ModifiersState::empty().into(),
+                                ),
+                            },
+                            self.window_target(),
+                        );
+                    }
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -408,6 +295,18 @@ impl<T: 'static> EventLoop<T> {
                 MainEvent::Pause => {
                     debug!("App Paused - stopped running");
                     self.running = false;
+                    if !self.last_modifiers.is_empty() {
+                        self.last_modifiers = ModifiersState::empty();
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::ModifiersChanged(
+                                    ModifiersState::empty().into(),
+                                ),
+                            },
+                            self.window_target(),
+                        );
+                    }
                 },
                 MainEvent::Stop => {
                     // XXX: how to forward this state to applications?
@@ -418,10 +317,7 @@ impl<T: 'static> EventLoop<T> {
                     // killed by the OS?
                     warn!("TODO: forward onDestroy notification to application");
                 },
-                MainEvent::InsetsChanged { .. } => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: handle Android InsetsChanged notification");
-                },
+                MainEvent::InsetsChanged { .. } => {},
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
                 },
@@ -457,7 +353,8 @@ impl<T: 'static> EventLoop<T> {
         }
 
         if self.running {
-            if resized {
+            if self.pending_resize {
+                self.pending_resize = false;
                 let size = if let Some(native_window) = self.android_app.native_window().as_ref() {
                     let width = native_window.width() as _;
                     let height = native_window.height() as _;
@@ -501,195 +398,65 @@ impl<T: 'static> EventLoop<T> {
         let mut input_status = InputStatus::Handled;
         match event {
             InputEvent::MotionEvent(motion_event) => {
+                let is_hw_pointer = matches!(
+                    motion_event.source(),
+                    Source::Mouse | Source::MouseRelative | Source::Touchpad | Source::Trackball
+                ) || motion_event.pointers().any(|p| p.tool_type() == ToolType::Mouse);
+                if is_hw_pointer {
+                    // Forward hardware mouse/touchpad events to ViewPostImeInputStage
+                    // (RustudioActivity.dispatchGenericMotionEvent / dispatchTouchEvent / OnCapturedPointerListener)
+                    // instead of converting them into synthetic WindowEvent::Touch.
+                    return InputStatus::Unhandled;
+                }
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
-                let action = motion_event.action();
 
-                // rustudio: keep modifier state in sync on pointer/wheel events
-                // (e.g. Shift+Click, Alt+Drag, Ctrl+Scroll).
-                self.sync_modifiers(modifiers_from_meta(motion_event.meta_state()), callback);
-
-                let is_mouse_device = motion_event.source() == Source::Mouse
-                    || (motion_event.pointer_count() > 0
-                        && motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse);
-
-                match action {
-                    MotionAction::Scroll => {
-                        if motion_event.pointer_count() > 0 {
-                            let pointer = motion_event.pointer_at_index(0);
-                            let position =
-                                PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorMoved { device_id, position },
-                                },
-                                self.window_target(),
-                            );
-                            let hscroll = pointer.axis_value(Axis::Hscroll);
-                            let mut vscroll = pointer.axis_value(Axis::Vscroll);
-                            if hscroll == 0.0 && vscroll == 0.0 {
-                                vscroll = pointer.axis_value(Axis::Scroll);
-                            }
-                            if hscroll != 0.0 || vscroll != 0.0 {
-                                callback(
-                                    event::Event::WindowEvent {
-                                        window_id,
-                                        event: event::WindowEvent::MouseWheel {
-                                            device_id,
-                                            // Android AXIS_HSCROLL > 0 is scroll-right; winit
-                                            // LineDelta.x is inverted (matching Windows WM_MOUSEHWHEEL).
-                                            delta: event::MouseScrollDelta::LineDelta(
-                                                -hscroll, vscroll,
-                                            ),
-                                            phase: event::TouchPhase::Moved,
-                                        },
-                                    },
-                                    self.window_target(),
-                                );
-                            }
-                        }
+                let phase = match motion_event.action() {
+                    MotionAction::Down | MotionAction::PointerDown => {
+                        Some(event::TouchPhase::Started)
                     },
-                    MotionAction::HoverEnter | MotionAction::HoverMove => {
-                        if matches!(action, MotionAction::HoverEnter) {
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorEntered { device_id },
-                                },
-                                self.window_target(),
-                            );
-                        }
-                        if motion_event.pointer_count() > 0 {
-                            let pointer = motion_event.pointer_at_index(0);
-                            let position =
-                                PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorMoved { device_id, position },
-                                },
-                                self.window_target(),
-                            );
-                        }
-                    },
-                    MotionAction::HoverExit => {
-                        callback(
-                            event::Event::WindowEvent {
-                                window_id,
-                                event: event::WindowEvent::CursorLeft { device_id },
-                            },
-                            self.window_target(),
-                        );
-                    },
-                    MotionAction::ButtonPress | MotionAction::ButtonRelease => {
-                        if motion_event.pointer_count() > 0 {
-                            let pointer = motion_event.pointer_at_index(0);
-                            let position =
-                                PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorMoved { device_id, position },
-                                },
-                                self.window_target(),
-                            );
-                        }
-                        self.mouse_synthetic_primary = false;
-                        let mask = mouse_button_mask(motion_event.button_state());
-                        self.sync_mouse_buttons(device_id, mask, callback);
-                    },
-                    _ if is_mouse_device => {
-                        if motion_event.pointer_count() > 0 {
-                            let pointer = motion_event.pointer_at_index(0);
-                            let position =
-                                PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorMoved { device_id, position },
-                                },
-                                self.window_target(),
-                            );
-                        }
-                        let raw_mask = mouse_button_mask(motion_event.button_state());
-                        let next_mask = match action {
-                            MotionAction::Cancel => {
-                                self.mouse_synthetic_primary = false;
-                                0
-                            },
-                            MotionAction::Up => {
-                                self.mouse_synthetic_primary = false;
-                                raw_mask
-                            },
-                            MotionAction::Down => {
-                                if raw_mask == 0 && self.mouse_buttons == 0 {
-                                    self.mouse_synthetic_primary = true;
-                                    BTN_LEFT
-                                } else {
-                                    self.mouse_synthetic_primary = false;
-                                    raw_mask
-                                }
-                            },
-                            MotionAction::Move => {
-                                if self.mouse_synthetic_primary && raw_mask == 0 {
-                                    BTN_LEFT
-                                } else {
-                                    self.mouse_synthetic_primary = false;
-                                    raw_mask
-                                }
-                            },
-                            _ => raw_mask,
-                        };
-                        self.sync_mouse_buttons(device_id, next_mask, callback);
-                    },
+                    MotionAction::Up | MotionAction::PointerUp => Some(event::TouchPhase::Ended),
+                    MotionAction::Move => Some(event::TouchPhase::Moved),
+                    MotionAction::Cancel => Some(event::TouchPhase::Cancelled),
                     _ => {
-                        let phase = match action {
-                            MotionAction::Down | MotionAction::PointerDown => {
-                                Some(event::TouchPhase::Started)
-                            },
-                            MotionAction::Up | MotionAction::PointerUp => {
-                                Some(event::TouchPhase::Ended)
-                            },
-                            MotionAction::Move => Some(event::TouchPhase::Moved),
-                            MotionAction::Cancel => Some(event::TouchPhase::Cancelled),
-                            _ => None,
-                        };
-                        if let Some(phase) = phase {
-                            let pointers: Box<
-                                dyn Iterator<Item = android_activity::input::Pointer<'_>>,
-                            > = match phase {
-                                event::TouchPhase::Started | event::TouchPhase::Ended => {
-                                    Box::new(std::iter::once(
-                                        motion_event.pointer_at_index(motion_event.pointer_index()),
-                                    ))
-                                },
-                                event::TouchPhase::Moved | event::TouchPhase::Cancelled => {
-                                    Box::new(motion_event.pointers())
-                                },
-                            };
-
-                            for pointer in pointers {
-                                let location =
-                                    PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
-                                trace!(
-                                    "Input event {device_id:?}, {phase:?}, loc={location:?}, \
-                                     pointer={pointer:?}"
-                                );
-                                let event = event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::Touch(event::Touch {
-                                        device_id,
-                                        phase,
-                                        location,
-                                        id: pointer.pointer_id() as u64,
-                                        force: Some(Force::Normalized(pointer.pressure() as f64)),
-                                    }),
-                                };
-                                callback(event, self.window_target());
-                            }
-                        }
+                        None // Hover, scroll, button press/release
                     },
+                };
+                if phase.is_none() {
+                    return InputStatus::Unhandled;
+                }
+                if let Some(phase) = phase {
+                    let pointers: Box<dyn Iterator<Item = android_activity::input::Pointer<'_>>> =
+                        match phase {
+                            event::TouchPhase::Started | event::TouchPhase::Ended => {
+                                Box::new(std::iter::once(
+                                    motion_event.pointer_at_index(motion_event.pointer_index()),
+                                ))
+                            },
+                            event::TouchPhase::Moved | event::TouchPhase::Cancelled => {
+                                Box::new(motion_event.pointers())
+                            },
+                        };
+
+                    for pointer in pointers {
+                        let location =
+                            PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
+                        trace!(
+                            "Input event {device_id:?}, {phase:?}, loc={location:?}, \
+                             pointer={pointer:?}"
+                        );
+                        let event = event::Event::WindowEvent {
+                            window_id,
+                            event: event::WindowEvent::Touch(event::Touch {
+                                device_id,
+                                phase,
+                                location,
+                                id: pointer.pointer_id() as u64,
+                                force: Some(Force::Normalized(pointer.pressure() as f64)),
+                            }),
+                        };
+                        callback(event, self.window_target());
+                    }
                 }
             },
             InputEvent::KeyEvent(key) => {
@@ -710,26 +477,60 @@ impl<T: 'static> EventLoop<T> {
                             _ => event::ElementState::Released,
                         };
 
-                        // rustudio: emit ModifiersChanged before KeyboardInput so
-                        // hardware-keyboard shortcuts (Ctrl+D/Z/C/V, Shift+..., Alt+...)
-                        // carry live modifier state into egui-winit.
-                        let next_mods = modifiers_for_key(
-                            key.meta_state(),
-                            keycode,
-                            state == event::ElementState::Pressed,
-                        );
-                        self.sync_modifiers(next_mods, callback);
+                        let meta = key.meta_state();
+                        let mut modifiers = ModifiersState::empty();
+                        modifiers.set(ModifiersState::SHIFT, meta.shift_on());
+                        modifiers.set(ModifiersState::CONTROL, meta.ctrl_on());
+                        modifiers.set(ModifiersState::ALT, meta.alt_on());
+                        modifiers.set(ModifiersState::SUPER, meta.meta_on());
 
-                        let key_char = keycodes::character_map_and_combine_key(
-                            android_app,
-                            key,
-                            &mut self.combining_accent,
-                        );
+                        let modifier_edge = match keycode {
+                            Keycode::ShiftLeft | Keycode::ShiftRight => Some(ModifiersState::SHIFT),
+                            Keycode::CtrlLeft | Keycode::CtrlRight => Some(ModifiersState::CONTROL),
+                            Keycode::AltLeft | Keycode::AltRight => Some(ModifiersState::ALT),
+                            Keycode::MetaLeft | Keycode::MetaRight => Some(ModifiersState::SUPER),
+                            _ => None,
+                        };
+                        if let Some(flag) = modifier_edge {
+                            match key.action() {
+                                KeyAction::Down => modifiers.insert(flag),
+                                KeyAction::Up => modifiers.remove(flag),
+                                _ => {},
+                            }
+                        }
+
+                        if modifiers != self.last_modifiers {
+                            self.last_modifiers = modifiers;
+                            callback(
+                                event::Event::WindowEvent {
+                                    window_id: window::WindowId(WindowId),
+                                    event: event::WindowEvent::ModifiersChanged(modifiers.into()),
+                                },
+                                self.window_target(),
+                            );
+                        }
+
+                        // Skip KeyCharacterMap lookup when Ctrl/Alt/Super is held so Android
+                        // never turns Ctrl+C/S/Z/V into ASCII control characters instead of
+                        // logical Key::Character("c")/("s")/("z")/("v").
+                        let key_char = if modifiers.control_key()
+                            || modifiers.alt_key()
+                            || modifiers.super_key()
+                        {
+                            None
+                        } else {
+                            keycodes::character_map_and_combine_key(
+                                android_app,
+                                key,
+                                &mut self.combining_accent,
+                            )
+                        };
 
                         let logical_key = keycodes::to_logical(key_char, keycode);
                         let text = if state == event::ElementState::Pressed
-                            && !self.modifiers.control_key()
-                            && !self.modifiers.super_key()
+                            && !(modifiers.control_key()
+                                || modifiers.alt_key()
+                                || modifiers.super_key())
                         {
                             logical_key.to_text().map(smol_str::SmolStr::new)
                         } else {

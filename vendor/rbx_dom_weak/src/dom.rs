@@ -1,59 +1,10 @@
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::VecDeque;
 
 use ahash::{AHashMap, AHashSet};
 use rbx_types::{Ref, UniqueId, Variant};
 use ustr::ustr;
 
 use crate::instance::{Instance, InstanceBuilder};
-
-/// Fast non-cryptographic hasher tuned for 128-bit `rbx_types::Ref` keys.
-/// On `wasm32` (no hardware AES-NI), `ahash` falls back to slower multi-round
-/// software mixing; `Ref` values are already unique 128-bit IDs, so folding
-/// high/low halves with a single 64-bit golden-ratio multiply gives strong
-/// hash distribution at a fraction of the cost.
-#[derive(Default)]
-struct RefHasher(u64);
-
-impl Hasher for RefHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
-        }
-        for &b in chunks.remainder() {
-            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        let lo = i as u64;
-        let hi = (i >> 64) as u64;
-        self.0 = (self.0 ^ lo ^ hi.rotate_left(32)).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-type RefMap<V> = HashMap<Ref, V, BuildHasherDefault<RefHasher>>;
 
 /// Represents a DOM containing one or more Roblox instances.
 ///
@@ -64,7 +15,7 @@ type RefMap<V> = HashMap<Ref, V, BuildHasherDefault<RefHasher>>;
 /// objects and insert them into the tree.
 #[derive(Debug, Clone)]
 pub struct WeakDom {
-    instances: RefMap<Instance>,
+    instances: AHashMap<Ref, Instance>,
     root_ref: Ref,
     unique_ids: AHashSet<UniqueId>,
 }
@@ -126,7 +77,7 @@ impl WeakDom {
     /// Construct a new `WeakDom` described by the given [`InstanceBuilder`].
     pub fn new(builder: InstanceBuilder) -> WeakDom {
         let mut dom = WeakDom {
-            instances: RefMap::default(),
+            instances: AHashMap::new(),
             root_ref: builder.referent,
             unique_ids: AHashSet::new(),
         };
@@ -197,8 +148,6 @@ impl WeakDom {
             }
         }
 
-        let instances: RefMap<Instance> = instances.into_iter().collect();
-
         WeakDom {
             instances,
             root_ref,
@@ -212,22 +161,11 @@ impl WeakDom {
         self.instances.reserve(additional);
     }
 
-    /// Returns the total number of instances currently stored in the `WeakDom`
-    /// (including the root instance).
-    pub fn len(&self) -> usize {
-        self.instances.len()
-    }
-
-    /// Returns `true` if the `WeakDom` contains no instances.
-    pub fn is_empty(&self) -> bool {
-        self.instances.is_empty()
-    }
-
     /// Consumes the WeakDom, returning its underlying root ref and backing
     /// storage. This method is useful when tree-preserving operations are too
     /// slow.
     pub fn into_raw(self) -> (Ref, AHashMap<Ref, Instance>) {
-        (self.root_ref, self.instances.into_iter().collect())
+        (self.root_ref, self.instances)
     }
 
     /// Returns the referent of the root instance of the `WeakDom`.
@@ -247,14 +185,12 @@ impl WeakDom {
 
     /// Returns a reference to an instance by referent, or `None` if it is not
     /// found.
-    #[inline]
     pub fn get_by_ref(&self, referent: Ref) -> Option<&Instance> {
         self.instances.get(&referent)
     }
 
     /// Returns a _mutable_ reference to an instance by referent, or `None` if
     /// it is not found.
-    #[inline]
     pub fn get_by_ref_mut(&mut self, referent: Ref) -> Option<&mut Instance> {
         self.instances.get_mut(&referent)
     }
@@ -288,7 +224,10 @@ impl WeakDom {
     #[inline]
     pub fn descendants_of(&self, referent: Ref) -> WeakDomDescendants<'_> {
         if !self.instances.contains_key(&referent) {
-            panic!("the referent provided to `descendants_of` must be a part of the DOM")
+            return WeakDomDescendants {
+                dom: self,
+                queue: VecDeque::new(),
+            };
         }
         WeakDomDescendants {
             dom: self,
@@ -673,20 +612,9 @@ impl WeakDom {
                 // We found a collision! We need to replace the UniqueId property with
                 // a new value.
 
-                #[cfg(not(target_arch = "wasm32"))]
+                // Unwrap is probably ok. Likely not worth making this method fallible
+                // just because the system clock might be out whack, so panicking is fine
                 let new_unique_id = UniqueId::now().unwrap();
-                #[cfg(target_arch = "wasm32")]
-                let new_unique_id = {
-                    use std::sync::atomic::{AtomicU32, Ordering};
-                    static COUNTER: AtomicU32 = AtomicU32::new(1);
-                    loop {
-                        let idx = COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let cand = UniqueId::new(idx, 1, 0x5253_5455_4449_4f00i64 ^ (idx as i64));
-                        if !self.unique_ids.contains(&cand) {
-                            break cand;
-                        }
-                    }
-                };
 
                 self.unique_ids.insert(new_unique_id);
                 instance
@@ -738,7 +666,7 @@ impl<'a> Iterator for WeakDomDescendants<'a> {
 impl Default for WeakDom {
     fn default() -> WeakDom {
         WeakDom {
-            instances: RefMap::default(),
+            instances: AHashMap::new(),
             root_ref: Ref::none(),
             unique_ids: AHashSet::new(),
         }

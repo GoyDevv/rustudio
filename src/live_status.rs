@@ -11,34 +11,13 @@
 //!
 //! A child of cloud_ui so it reads the private `LiveView` without widening it.
 
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
-use super::{LiveView, MAX_AUTO_RECONNECT_ATTEMPTS, UNCONFIRMED_WINDOW};
-
-const RECONNECTED_BANNER_HOLD_S: f32 = 3.5;
-const RECONNECTED_BANNER_FADE_S: f32 = 0.5;
-const RECONNECTED_BANNER_TOTAL_S: f32 = RECONNECTED_BANNER_HOLD_S + RECONNECTED_BANNER_FADE_S;
-
-/// Opacity of the green "Team Create reconnected" banner after `elapsed_s`
-/// seconds, or `None` once it has finished fading out.
-pub(crate) fn reconnected_banner_opacity(elapsed_s: f32) -> Option<f32> {
-    if elapsed_s < 0.0 {
-        return Some(1.0);
-    }
-    if elapsed_s < RECONNECTED_BANNER_HOLD_S {
-        Some(1.0)
-    } else if elapsed_s < RECONNECTED_BANNER_TOTAL_S {
-        Some(1.0 - (elapsed_s - RECONNECTED_BANNER_HOLD_S) / RECONNECTED_BANNER_FADE_S)
-    } else {
-        None
-    }
-}
+use super::{LiveView, UNCONFIRMED_WINDOW};
 
 /// A live session that ended while its document stays open.
 pub struct EndedLive {
     pub document_id: u64,
-    pub universe: u64,
-    pub place: u64,
     pub reason: String,
     /// Edits that never reached the server, or were sent just before the end.
     pub lost: Vec<String>,
@@ -58,8 +37,6 @@ pub enum Leave {
 #[derive(Debug, PartialEq)]
 pub enum Indicator {
     Joining,
-    /// Automatic reconnect in progress after a transient disconnect.
-    Reconnecting { attempt: u8, max_attempts: u8, in_flight: bool },
     /// `pending`: edits not on the server yet (drafts, commits in flight,
     /// edits that could not be sent).
     Connected { pending: usize },
@@ -72,10 +49,27 @@ pub enum Indicator {
 /// drafts and commits in flight (a handful), not the place's instances: the
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
-fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
-    let mut out: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
+pub(super) fn lacking_count(doc: &rustudio_core::doc::Document, live: &LiveView) -> usize {
+    let mut count = live.unsynced.len();
+    for id in live.drafts.ids() {
+        let Some(r) = live.model.reference(id) else { continue };
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+            continue;
+        }
+        if live.script_commits.values().any(|(script, _, _)| *script == id)
+            || live.drafts.get(id).is_some_and(|d| d.rejected || !d.submitted)
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+pub(super) fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+    let mut out: Vec<String> = live.unsynced.clone();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
-    ids.extend(live.script_commits.values().map(|(script, _, _, _)| *script));
+    ids.extend(live.script_commits.values().map(|(script, _, _)| *script));
     ids.sort_unstable();
     ids.dedup();
     let mut found: Vec<(String, String)> = Vec::new();
@@ -85,7 +79,7 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
         if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
             continue;
         }
-        let note = if live.script_commits.values().any(|(script, _, _, is_live_auto)| *script == id && !*is_live_auto) {
+        let note = if live.script_commits.values().any(|(script, _, _)| *script == id) {
             "script commit not confirmed by the server yet"
         } else if let Some(d) = live.drafts.get(id) {
             if d.rejected {
@@ -144,9 +138,17 @@ impl crate::app::Editor {
         (id == self.game.doc.id || self.game.play_saved_doc().is_some_and(|d| d.id == id)).then_some(live)
     }
 
+    /// True when the Start Page is visible over its placeholder document.
+    pub fn on_start_page(&self) -> bool {
+        self.start.visible && self.game.doc.id == self.start.doc_id
+    }
+
     /// What leaving the open document (closing, quitting, opening another)
     /// needs. See the module comment.
     pub(crate) fn leave_check(&self) -> Leave {
+        if self.on_start_page() {
+            return Leave::Free;
+        }
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let live = self.live_of_this_document().map(|l| lacking(doc, l));
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
@@ -154,29 +156,17 @@ impl crate::app::Editor {
     }
 
     pub(crate) fn live_indicator(&self) -> Option<Indicator> {
-        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        if let Some(rec) = self
-            .cloud
-            .live_reconnect
-            .as_ref()
-            .filter(|r| r.doc_id == doc.id)
-        {
-            return Some(Indicator::Reconnecting {
-                attempt: rec.attempt,
-                max_attempts: MAX_AUTO_RECONNECT_ATTEMPTS,
-                in_flight: rec.in_flight,
-            });
-        }
         if let Some(live) = self.cloud.live.as_ref() {
             let Some(id) = live.document_id else { return Some(Indicator::Joining) };
             if id == self.game.doc.id {
-                return Some(Indicator::Connected { pending: lacking(&self.game.doc, live).len() });
+                return Some(Indicator::Connected { pending: lacking_count(&self.game.doc, live) });
             }
             if let Some(doc) = self.game.play_saved_doc().filter(|d| d.id == id) {
-                return Some(Indicator::Paused { pending: lacking(doc, live).len() });
+                return Some(Indicator::Paused { pending: lacking_count(doc, live) });
             }
             return None;
         }
+        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         self.cloud
             .ended_live
             .as_ref()
@@ -184,400 +174,62 @@ impl crate::app::Editor {
             .map(|e| Indicator::Ended { reason: e.reason.clone() })
     }
 
-    /// True while the floating Team Create connection banner (reconnecting,
-    /// disconnected, or reconnected) is visible for the active document.
-    pub(crate) fn live_banner_visible(&self) -> bool {
-        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        if self.cloud.live_reconnect.as_ref().is_some_and(|r| r.doc_id == doc.id) {
-            return true;
-        }
-        if self.cloud.live.is_none()
-            && !self.cloud.live_banner_dismissed
-            && self.cloud.ended_live.as_ref().is_some_and(|e| e.document_id == doc.id)
-        {
-            return true;
-        }
-        if let Some((id, at)) = self.cloud.live_reconnected_at {
-            if id == doc.id
-                && self.cloud.live.as_ref().is_some_and(|l| l.document_id == Some(doc.id))
-                && reconnected_banner_opacity(at.elapsed().as_secs_f32()).is_some()
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Prominent floating banner shown on both mobile and desktop whenever a
-    /// live Team Create session disconnects, is auto-reconnecting, or finishes
-    /// reconnecting (auto-dismissed after 4 s).
-    pub(crate) fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
-        enum Banner {
-            Reconnecting {
-                attempt: u8,
-                max_attempts: u8,
-                in_flight: bool,
-                reason: Option<String>,
-            },
-            Disconnected {
-                universe: u64,
-                place: u64,
-                reason: String,
-                lost_count: usize,
-            },
-            Reconnected {
-                opacity: f32,
-                fading: bool,
-                remaining_s: f32,
-            },
-        }
-
-        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        let doc_id = doc.id;
-        let banner = if let Some(rec) = self
-            .cloud
-            .live_reconnect
-            .as_ref()
-            .filter(|r| r.doc_id == doc_id)
-        {
-            let reason = self
-                .cloud
-                .ended_live
-                .as_ref()
-                .filter(|e| e.document_id == doc_id)
-                .map(|e| e.reason.clone());
-            Some(Banner::Reconnecting {
-                attempt: rec.attempt,
-                max_attempts: MAX_AUTO_RECONNECT_ATTEMPTS,
-                in_flight: rec.in_flight,
-                reason,
-            })
-        } else if self.cloud.live.is_none() && !self.cloud.live_banner_dismissed {
-            self.cloud
-                .ended_live
-                .as_ref()
-                .filter(|e| e.document_id == doc_id)
-                .map(|e| Banner::Disconnected {
-                    universe: e.universe,
-                    place: e.place,
-                    reason: e.reason.clone(),
-                    lost_count: e.lost.len(),
-                })
-        } else if let Some((id, at)) = self.cloud.live_reconnected_at {
-            if id == doc_id
-                && self.cloud.live.as_ref().is_some_and(|l| l.document_id == Some(doc_id))
-            {
-                let elapsed = at.elapsed().as_secs_f32();
-                match reconnected_banner_opacity(elapsed) {
-                    Some(opacity) => Some(Banner::Reconnected {
-                        opacity,
-                        fading: elapsed >= RECONNECTED_BANNER_HOLD_S,
-                        remaining_s: (RECONNECTED_BANNER_HOLD_S - elapsed).max(0.05),
-                    }),
-                    None => {
-                        self.cloud.live_reconnected_at = None;
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let Some(banner) = banner else {
-            return;
-        };
-
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        let screen = ctx.content_rect();
-        let compact = mobile && screen.height() > screen.width();
-
-        let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
-            .order(egui::Order::Foreground);
-        let area = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
-            let base_y = if compact { 90.0 } else { 52.0 };
-            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
-        } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
-            let vp = self.game.viewport_rect;
-            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
-                .pivot(egui::Align2::CENTER_TOP)
-        } else {
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
-        };
-
-        let max_w = if mobile {
-            (screen.width() - 24.0).clamp(220.0, 460.0)
-        } else {
-            540.0
-        };
-
-        let mut retry_now = false;
-        let mut cancel_reconnect = false;
-        let mut manual_reconnect: Option<(u64, u64)> = None;
-        let mut dismiss_banner = false;
-
-        match banner {
-            Banner::Reconnecting { attempt, max_attempts, in_flight, reason } => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                let label = if attempt > 0 {
-                    format!("Team Create reconnecting ({attempt}/{max_attempts})…")
-                } else {
-                    "Team Create disconnected — reconnecting…".to_string()
-                };
-                area.show(ctx, |ui| {
-                    ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
-                        .stroke(egui::Stroke::new(1.0, theme::warn()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
-                                let resp = ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 232, 194))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                                if let Some(r) = reason {
-                                    resp.on_hover_text(r);
-                                }
-                                if !in_flight {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Retry now")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        retry_now = true;
-                                    }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Cancel")
-                                                .size(11.5)
-                                                .color(egui::Color32::from_rgb(235, 215, 185)),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    cancel_reconnect = true;
-                                }
-                            });
-                        });
-                });
-            }
-            Banner::Disconnected { universe, place, reason, lost_count } => {
-                let label = if compact {
-                    "Team Create disconnected · local only".to_string()
-                } else if lost_count > 0 {
-                    format!("Team Create disconnected — edits are local only ({lost_count} may not have synced)")
-                } else {
-                    "Team Create disconnected — edits are local only".to_string()
-                };
-                area.show(ctx, |ui| {
-                    ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
-                        .stroke(egui::Stroke::new(1.0, theme::error()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 218, 220))
-                                        .size(12.5)
-                                        .strong(),
-                                )
-                                .on_hover_text(format!(
-                                    "{reason}. Save a local copy if you have unsynced changes, then reconnect."
-                                ));
-                                if universe > 0 && place > 0 {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Reconnect")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .on_hover_text("Rejoin the live Team Create session")
-                                        .clicked()
-                                    {
-                                        manual_reconnect = Some((universe, place));
-                                    }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("×")
-                                                .size(14.0)
-                                                .color(egui::Color32::from_rgb(230, 185, 188)),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Dismiss")
-                                    .clicked()
-                                {
-                                    dismiss_banner = true;
-                                }
-                            });
-                        });
-                });
-            }
-            Banner::Reconnected { opacity, fading, remaining_s } => {
-                if fading {
-                    ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f32(remaining_s));
-                }
-                let label = if compact {
-                    "Team Create reconnected"
-                } else {
-                    "Team Create reconnected — edits are syncing live"
-                };
-                area.interactable(false).show(ctx, |ui| {
-                    ui.multiply_opacity(opacity);
-                    ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    egui::RichText::new("●")
-                                        .color(egui::Color32::from_rgb(90, 215, 128))
-                                        .size(11.0),
-                                );
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(214, 248, 224))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                            });
-                        });
-                });
-            }
-        }
-
-        if retry_now {
-            if let Some(rec) = self.cloud.live_reconnect.as_mut() {
-                rec.next_at = std::time::Instant::now();
-            }
-            ctx.request_repaint();
-        }
-        if cancel_reconnect {
-            self.cloud.live = None;
-            self.cloud.live_reconnect = None;
-            self.cloud.live_banner_dismissed = false;
-            self.info("Cancelled Team Create auto-reconnect");
-        }
-        if let Some((u, p)) = manual_reconnect {
-            self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
-        }
-        if dismiss_banner {
-            self.cloud.live_banner_dismissed = true;
-        }
-    }
-
     /// The status bar's Team Create item (nothing for a document that was
     /// never live).
     pub(crate) fn live_status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(state) = self.live_indicator() else { return };
+        let pal = theme::current();
         let pending = |n: usize| if n == 0 { String::new() } else { format!(" · {n} not on the server") };
-        let rtt = self.live_rtt_ms();
-        let mode_label = if self.live_collab_editing_enabled() {
-            "Drafts"
-        } else {
-            "Live Scripting"
-        };
         let (text, color, tip) = match &state {
-            Indicator::Joining => ("● Team Create: joining…".to_string(), theme::warn(), "Downloading the live place".to_string()),
-            Indicator::Reconnecting { attempt, max_attempts, in_flight } => {
-                let text = if *attempt > 0 {
-                    format!("● Team Create: reconnecting ({attempt}/{max_attempts})…")
-                } else {
-                    "● Team Create: reconnecting…".to_string()
-                };
-                let tip = if *in_flight {
-                    "Rejoining the live Team Create session"
-                } else {
-                    "Waiting briefly before retrying Team Create"
-                };
-                (text, theme::warn(), tip.to_string())
-            }
-            Indicator::Connected { pending: n } => {
-                let rtt_suffix = rtt.map(|ms| format!(" · {ms} ms")).unwrap_or_default();
-                (
-                    format!("● Team Create: connected{rtt_suffix}{}", pending(*n)),
-                    if *n == 0 { egui::Color32::from_rgb(90, 200, 120) } else { theme::warn() },
-                    if *n == 0 {
-                        format!("Mode: {mode_label}. Every edit is on the server; closing needs no save")
+            Indicator::Joining => {
+                let detail = self.cloud.join.as_ref().map(|j| {
+                    let secs = j.elapsed().as_secs();
+                    if j.instances > 0 || j.packets > 0 {
+                        format!(" ({} inst · {}s)", j.instances, secs)
+                    } else if secs > 0 {
+                        format!(" ({secs}s)")
                     } else {
-                        format!("Mode: {mode_label}. Some edits are not on the server (script drafts to commit, or edits that could not be sent); see Drafts or Output")
-                    },
+                        String::new()
+                    }
+                }).unwrap_or_default();
+                (
+                    format!("● Team Create: downloading…{detail}"),
+                    pal.warning,
+                    "Downloading the live place (use Cancel or Retry in the dialog if stalled)".to_string(),
                 )
             }
+            Indicator::Connected { pending: n } => (
+                format!("● Team Create: connected{}", pending(*n)),
+                if *n == 0 { pal.success } else { pal.warning },
+                if *n == 0 {
+                    "Every edit is on the server; closing needs no save".to_string()
+                } else {
+                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); click to view sync details".to_string()
+                },
+            ),
             Indicator::Paused { pending: n } => (
                 format!("● Team Create: connected (paused for Play){}", pending(*n)),
-                theme::warn(),
+                pal.warning,
                 "Server changes are applied when Play stops".to_string(),
             ),
             Indicator::Ended { reason } => (
                 "● Team Create: disconnected".to_string(),
-                theme::error(),
-                format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reconnect"),
+                pal.danger,
+                format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reopen the live place"),
             ),
         };
-        ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
-        if matches!(state, Indicator::Ended { .. }) {
-            let reconnect_target = self
-                .cloud
-                .ended_live
-                .as_ref()
-                .filter(|e| e.universe > 0 && e.place > 0)
-                .map(|e| (e.universe, e.place));
-            if let Some((u, p)) = reconnect_target {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("Reconnect")
-                                .size(11.0)
-                                .color(theme::text_on(theme::accent())),
-                        )
-                        .fill(theme::accent())
-                        .corner_radius(3.0),
-                    )
-                    .on_hover_text("Rejoin the live Team Create session")
-                    .clicked()
-                {
-                    self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
-                }
+        let clickable = matches!(state, Indicator::Connected { pending } if pending > 0)
+            || self.live_of_this_document().is_some_and(|l| !l.sync_issues.is_empty());
+        if clickable {
+            let response = ui
+                .add(egui::Button::new(egui::RichText::new(text).color(color)).frame(false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if response.clicked() {
+                self.open_sync_warning_dialog();
             }
+        } else {
+            ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
         }
         ui.separator();
     }
@@ -586,15 +238,9 @@ impl crate::app::Editor {
     /// for leaving the document (what the server may lack).
     pub(super) fn note_live_ended(&mut self, live: &LiveView, reason: &str) {
         let Some(document_id) = live.document_id else { return };
-        let mut lost: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
+        let mut lost = live.unsynced.clone();
         lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
-        self.cloud.ended_live = Some(EndedLive {
-            document_id,
-            universe: live.universe,
-            place: live.place,
-            reason: reason.to_string(),
-            lost,
-        });
+        self.cloud.ended_live = Some(EndedLive { document_id, reason: reason.to_string(), lost });
     }
 }
 
@@ -618,7 +264,7 @@ mod tests {
 
     #[test]
     fn an_ended_session_asks_and_says_so() {
-        let ended = EndedLive { document_id: 1, universe: 0, place: 0, reason: "stream reset".into(), lost: vec![] };
+        let ended = EndedLive { document_id: 1, reason: "stream reset".into(), lost: vec![] };
         let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended)) else { panic!("must ask") };
         assert!(lacking.is_empty());
         assert!(note.contains("disconnected (stream reset)"), "{note}");
@@ -632,11 +278,24 @@ mod tests {
     }
 
     #[test]
-    fn reconnected_banner_holds_then_fades_out() {
-        assert_eq!(reconnected_banner_opacity(0.0), Some(1.0));
-        assert_eq!(reconnected_banner_opacity(2.0), Some(1.0));
-        let mid = reconnected_banner_opacity(3.75).expect("mid-fade");
-        assert!((mid - 0.5).abs() < 1e-4, "expected 0.5, got {mid}");
-        assert_eq!(reconnected_banner_opacity(4.0), None);
+    fn start_page_leaves_freely_even_when_dirty() {
+        let mut harness = crate::app::Harness::interactive();
+        harness.run.no_ui = true;
+        harness.no_plugins = true;
+        let mut app = crate::app::RustudioApp::new_in(
+            &egui::Context::default(),
+            None,
+            None,
+            None,
+            harness,
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = true;
+        ed.start.doc_id = ed.game.doc.id;
+        ed.game.doc.mark_all();
+        assert!(ed.game.doc.dirty());
+        assert!(ed.on_start_page());
+        assert_eq!(ed.leave_check(), Leave::Free);
     }
 }

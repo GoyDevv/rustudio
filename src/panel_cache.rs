@@ -23,7 +23,6 @@ struct Panel {
     geometry: Geometry,
     fonts: Fonts,
     style: Arc<Style>,
-    visual_rev: (u64, u64, u64, u64),
     content: Rect,
     paint: UiSnapshot,
     rows: usize,
@@ -52,7 +51,6 @@ enum State {
         lines: usize,
         generation: u64,
         row_height: f32,
-        wrap_text: bool,
     },
 }
 
@@ -70,37 +68,20 @@ struct Fonts {
     scale: f32,
     size: [usize; 2],
     fill: f32,
-    atlas_gen: u64,
-    defs: (usize, usize, usize),
 }
 
 impl Fonts {
     fn current(ctx: &Context) -> Self {
-        let (size, fill, atlas_gen, defs) = ctx.fonts(|f| {
-            let d = f.definitions();
-            let entries: usize = d.families.values().map(Vec::len).sum();
-            (
-                f.font_image_size(),
-                f.font_atlas_fill_ratio(),
-                f.font_atlas_generation(),
-                (d.font_data.len(), d.families.len(), entries),
-            )
-        });
+        let (size, fill) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
         Self {
             scale: ctx.pixels_per_point(),
             size,
             fill,
-            atlas_gen,
-            defs,
         }
     }
 
     fn reusable(&self, now: &Self) -> bool {
-        self.scale == now.scale
-            && self.size == now.size
-            && self.fill <= now.fill
-            && self.atlas_gen == now.atlas_gen
-            && self.defs == now.defs
+        self.scale == now.scale && self.size == now.size && self.fill <= now.fill
     }
 }
 
@@ -125,15 +106,8 @@ impl Editor {
             focus.is_some_and(|id| egui::text_edit::TextEditState::load(&ctx, id).is_some());
         if !editing_text && self.panel_inactive(&ctx, area, tab) {
             let fonts = Fonts::current(&ctx);
-            let visual_rev = (
-                rustudio_engine::theme::rev(),
-                crate::icons::rev(),
-                rustudio_engine::ti::font_pack_rev(),
-                crate::addons::explorer_decor_rev(),
-            );
             if let Some(panel) = saved.as_mut() {
                 if panel.geometry == geometry
-                    && panel.visual_rev == visual_rev
                     && panel.fonts.reusable(&fonts)
                     && (Arc::ptr_eq(&panel.style, ui.style()) || panel.style == *ui.style())
                     && self.panel_unchanged(&mut panel.state)
@@ -155,7 +129,6 @@ impl Editor {
                     geometry,
                     fonts: Fonts::current(&ctx),
                     style,
-                    visual_rev,
                     content: ui.min_rect(),
                     paint,
                     rows: *self.panel_rows(tab),
@@ -174,34 +147,29 @@ impl Editor {
             && !crate::explorer::explorer_drag_active(ctx)
             && ctx.input(|i| {
                 let area = area.expand(4.0);
-                !i.pointer.latest_pos().is_some_and(|p| area.contains(p))
+                let pointer_inside = if cfg!(target_os = "android") {
+                    i.pointer.any_down() && i.pointer.latest_pos().is_some_and(|p| area.contains(p))
+                } else {
+                    i.pointer.latest_pos().is_some_and(|p| area.contains(p))
+                };
+                !pointer_inside
                     && !(i.pointer.any_down()
                         && i.pointer.press_origin().is_some_and(|p| area.contains(p)))
-                    && i.events.iter().all(|event| {
-                        matches!(
-                            event,
-                            Event::PointerMoved(_)
-                                | Event::MouseMoved(_)
-                                | Event::PointerGone
-                                | Event::MouseWheel { .. }
-                                | Event::Screenshot { .. }
-                        )
+                    && i.events.iter().all(|event| match event {
+                        Event::PointerMoved(_)
+                        | Event::MouseMoved(_)
+                        | Event::PointerGone
+                        | Event::MouseWheel { .. }
+                        | Event::Screenshot { .. } => true,
+                        Event::Touch { pos, .. } => !area.contains(*pos),
+                        _ => false,
                     })
             })
             && match tab {
                 Tab::Explorer => {
                     self.explorer.renaming.is_none() && self.explorer.scroll_to.is_none()
                 }
-                Tab::Properties => {
-                    let has_addon_section = self
-                        .game
-                        .doc
-                        .selection
-                        .first()
-                        .and_then(|&r| self.game.doc.class_of(r))
-                        .is_some_and(|cls| self.ui.addon_host.has_properties_sections_for(&cls));
-                    !self.properties_interacting() && !has_addon_section
-                }
+                Tab::Properties => !self.properties_interacting(),
                 Tab::Output => true,
                 _ => false,
             }
@@ -246,13 +214,6 @@ impl Editor {
                 {
                     return false;
                 }
-                // A GUI object shows values the GUI layout computes
-                // (AbsolutePosition, AbsoluteSize, TextBounds…) from its
-                // ancestors and the view, which no journal mark on the
-                // selection covers: draw it fresh.
-                if doc.class_of(first).is_some_and(|class| rustudio_core::doc::is_a(&class, "GuiBase2d")) {
-                    return false;
-                }
                 let now = doc.journal_end();
                 if *journal == now {
                     return true;
@@ -277,12 +238,10 @@ impl Editor {
                 lines,
                 generation,
                 row_height,
-                wrap_text,
             } => {
                 *lines == self.game.log.len()
                     && *generation == self.output_view.log_generation
                     && *row_height == crate::output_panel::line_h()
-                    && *wrap_text == self.output_view.wrap_text
             }
         }
     }
@@ -311,7 +270,6 @@ impl Editor {
                 lines: self.game.log.len(),
                 generation: self.output_view.log_generation,
                 row_height: crate::output_panel::line_h(),
-                wrap_text: self.output_view.wrap_text,
             },
             _ => unreachable!("only Explorer, Properties and Output are retained"),
         }
@@ -395,38 +353,5 @@ mod tests {
         .textures_delta
         .clear();
         assert!(clicked);
-    }
-
-    #[test]
-    fn adding_font_invalidates_cached_panel_fonts() {
-        let ctx = Context::default();
-        let mut before = None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            before = Some(Fonts::current(ui.ctx()));
-        })
-        .textures_delta
-        .clear();
-        let before = before.expect("captured before fonts");
-
-        let base = ctx.fonts(|f| f.definitions().font_data.values().next().unwrap().clone());
-        ctx.add_font(egui::epaint::text::FontInsert::new(
-            "test:extra",
-            (*base).clone(),
-            vec![egui::epaint::text::InsertFontFamily {
-                family: egui::FontFamily::Name("test:extra".into()),
-                priority: egui::epaint::text::FontPriority::Highest,
-            }],
-        ));
-        let mut after = None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            after = Some(Fonts::current(ui.ctx()));
-        })
-        .textures_delta
-        .clear();
-        let after = after.expect("captured after fonts");
-        assert!(
-            !before.reusable(&after),
-            "rebuilding the font atlas via ctx.add_font must invalidate cached panel snapshots"
-        );
     }
 }

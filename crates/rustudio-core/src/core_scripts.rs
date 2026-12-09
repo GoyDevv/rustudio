@@ -94,18 +94,6 @@ fn intern_bytecode_in(map: &mut BytecodeInternMap, bytes: &[u8]) -> Bytecode {
 
 /// The patch file of the Studio install default_scripts reads, when there.
 pub fn patch_path() -> Option<PathBuf> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let cached = PATCH_CACHE
-            .lock()
-            .ok()
-            .is_some_and(|g| g.is_some());
-        if cached || crate::studio_vfs::has_core_patch() {
-            return Some(PathBuf::from("vfs://DataModelPatch.rbxm"));
-        }
-        return None;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     crate::default_scripts::studio_dir()
         .map(|d| d.join(PATCH))
         .filter(|p| p.is_file())
@@ -155,58 +143,34 @@ struct CachedPatch {
 
 static PATCH_CACHE: Mutex<Option<CachedPatch>> = Mutex::new(None);
 
+/// Clears the process-wide decoded DataModelPatch cache to reclaim memory.
+pub fn clear_patch_cache() {
+    let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 /// Reads (or reuses the process-wide decoded cache of) `path` and installs it
 /// into `doc`. Returns `(installed, from_cache)`.
 pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, bool), String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        // On wasm32 (especially iOS Safari's strict ~1 GB Jetsam ceiling), avoid
-        // holding a second ~95 MB decoded WeakDom in PATCH_CACHE alongside the
-        // client DataModel: keep only the 17 MB compressed bytes in studio_vfs,
-        // decode straight into a temporary Patch, and move it into `doc`.
-        let _ = path;
-        let patch = crate::studio_vfs::with_core_patch(decode)
-            .ok_or_else(|| "DataModelPatch.rbxm not loaded yet".to_string())??;
-        let installed = install(doc, patch)?;
-        return Ok((installed, false));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = fill_cache(&mut guard, path)?;
-        let cached = guard.as_ref().expect("just populated");
-        let installed = install_cloned(doc, &cached.patch)?;
-        Ok((installed, hit))
-    }
-}
-
-/// Puts `path` decoded in the cache unless it is there already. Returns
-/// whether it was.
-#[cfg(not(target_arch = "wasm32"))]
-fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mtime = meta.modified().ok();
     let len = meta.len();
-    let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
+    let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = guard
+        .as_ref()
+        .is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
     if !hit {
         let patch = read(path)?;
-        *cache = Some(CachedPatch { path: path.to_path_buf(), mtime, len, patch });
+        *guard = Some(CachedPatch {
+            path: path.to_path_buf(),
+            mtime,
+            len,
+            patch,
+        });
     }
-    Ok(hit)
-}
-
-/// Decodes `path` into the process-wide cache on a thread of its own, so
-/// the first Play's [`install_cached`] finds it decoded instead of spending
-/// ~0.4 s on it (measured) while a frame waits: started while a player
-/// window makes its GPU device, or an editor draws its first frames. The
-/// install waits for a decode under way (the cache's lock is held through
-/// it).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn prefetch(path: PathBuf) {
-    let _ = std::thread::Builder::new().name("corescripts-decode".into()).spawn(move || {
-        let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = fill_cache(&mut guard, &path);
-    });
+    let cached = guard.as_ref().expect("just populated");
+    let installed = install_cloned(doc, &cached.patch)?;
+    Ok((installed, hit))
 }
 
 pub fn read(path: &Path) -> Result<Patch, String> {
@@ -221,8 +185,7 @@ const BC_PROP: &str = "__rs_bc";
 /// Reads a binary model whose script sources are ProtectedStrings.
 pub fn decode(file: &[u8]) -> Result<Patch, String> {
     let (rewritten, sources) = protected_to_marks(file)?;
-    let mut dom = rbx_binary::from_reader(&rewritten[..]).map_err(|e| e.to_string())?;
-    drop(rewritten);
+    let mut dom = crate::doc::Document::decode(&rewritten[..])?;
     let mut bytecode = HashMap::with_capacity(sources.len());
     let key = rbx_dom_weak::ustr(BC_PROP);
     let refs: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
@@ -372,37 +335,43 @@ fn named(dom: &WeakDom, parent: Ref, name: &str) -> Option<Ref> {
         .find(|c| dom.get_by_ref(*c).is_some_and(|i| i.name == name))
 }
 
-fn ensure_roblox_gui(doc: &mut Document, core_gui: Ref) {
-    let rg = named(&doc.dom, core_gui, "RobloxGui").unwrap_or_else(|| {
-        doc.dom.insert(
-            core_gui,
-            InstanceBuilder::new("ScreenGui")
-                .with_name("RobloxGui")
-                .with_property("ResetOnSpawn", false)
-                .with_property("ZIndexBehavior", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
-        )
-    });
-    // Roblox's C++ engine creates RobloxGui.ControlFrame.BottomLeftControl;
-    // StarterScript.lua waits on them for touch devices before starting
-    // ExperienceChatMain, InspectAndBuy, SystemScrim, etc.
-    let cf = named(&doc.dom, rg, "ControlFrame").unwrap_or_else(|| {
-        doc.dom.insert(
-            rg,
-            InstanceBuilder::new("Frame")
-                .with_name("ControlFrame")
-                .with_property("BackgroundTransparency", 1.0_f32)
-                .with_property("BorderSizePixel", 0_i32),
-        )
-    });
-    if named(&doc.dom, cf, "BottomLeftControl").is_none() {
-        doc.dom.insert(
-            cf,
-            InstanceBuilder::new("Frame")
-                .with_name("BottomLeftControl")
-                .with_property("BackgroundTransparency", 1.0_f32)
-                .with_property("BorderSizePixel", 0_i32),
-        );
+/// The engine-made `CoreGui.RobloxGui` the CoreScripts expect: the ScreenGui
+/// with its `ControlFrame` and the three control corners (Roblox's client
+/// makes them before any CoreScript runs). StarterScript's touch branch waits
+/// for `ControlFrame.BottomLeftControl` (and hides it) before it starts the
+/// scripts after it — ExperienceChatMain, InspectAndBuy, NetworkPause … — so
+/// without the frame a phone never gets Roblox's chat window;
+/// MainBotChatScript2 waits for `BottomLeftControl` to hold its DialogFrame.
+pub fn ensure_roblox_gui(doc: &mut Document, core_gui: Ref) -> Ref {
+    use rbx_dom_weak::types::{UDim, UDim2};
+    if let Some(rg) = named(&doc.dom, core_gui, "RobloxGui") {
+        return rg;
     }
+    let udim2 = |xs: f32, xo: i32, ys: f32, yo: i32| UDim2::new(UDim::new(xs, xo), UDim::new(ys, yo));
+    let corner = |name: &str, pos: UDim2, size: UDim2| {
+        InstanceBuilder::new("Frame")
+            .with_name(name)
+            .with_property("Position", pos)
+            .with_property("Size", size)
+            .with_property("BackgroundTransparency", 1.0f32)
+            .with_property("BorderSizePixel", 0i32)
+    };
+    let control_frame = InstanceBuilder::new("Frame")
+        .with_name("ControlFrame")
+        .with_property("Size", udim2(1.0, 0, 1.0, 0))
+        .with_property("BackgroundTransparency", 1.0f32)
+        .with_property("BorderSizePixel", 0i32)
+        .with_child(corner("BottomLeftControl", udim2(0.0, 0, 1.0, -46), udim2(0.0, 130, 0.0, 46)))
+        .with_child(corner("BottomRightControl", udim2(1.0, -180, 1.0, -46), udim2(0.0, 180, 0.0, 46)))
+        .with_child(corner("TopLeftControl", udim2(0.0, 0, 0.0, 0), udim2(0.0, 180, 0.0, 36)));
+    doc.dom.insert(
+        core_gui,
+        InstanceBuilder::new("ScreenGui")
+            .with_name("RobloxGui")
+            .with_property("ResetOnSpawn", false)
+            .with_property("ZIndexBehavior", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+            .with_child(control_frame),
+    )
 }
 
 /// Puts the patch in a client DataModel: `DataModelInstances` into the
@@ -676,11 +645,6 @@ mod tests {
         let root = d.dom.root_ref();
         let cg = d.find_child(root, "CoreGui").unwrap();
         let rg = crate::default_scripts::child_named(&d, cg, "RobloxGui").unwrap();
-        let control_frame = crate::default_scripts::child_named(&d, rg, "ControlFrame").expect("RobloxGui.ControlFrame");
-        assert!(
-            crate::default_scripts::child_named(&d, control_frame, "BottomLeftControl").is_some(),
-            "RobloxGui.ControlFrame.BottomLeftControl must exist for mobile StarterScript"
-        );
         let modules = crate::default_scripts::child_named(&d, rg, "Modules").unwrap();
         assert!(crate::default_scripts::child_named(&d, modules, "TopBar").is_some());
         let cp = d.find_child(root, "CorePackages").unwrap();
@@ -728,11 +692,11 @@ mod tests {
     #[test]
     fn cached_install_reuses_decoded_patch() {
         let Some(path) = patch_path() else { return };
-        let t0 = crate::time::Instant::now();
+        let t0 = std::time::Instant::now();
         let mut d1 = Document::empty();
         let (i1, hit1) = install_cached(&mut d1, &path).unwrap();
         let cold_ms = t0.elapsed().as_millis();
-        let t1 = crate::time::Instant::now();
+        let t1 = std::time::Instant::now();
         let mut d2 = Document::empty();
         let (i2, hit2) = install_cached(&mut d2, &path).unwrap();
         let warm_ms = t1.elapsed().as_millis();

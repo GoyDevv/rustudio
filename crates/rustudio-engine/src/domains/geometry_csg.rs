@@ -306,9 +306,6 @@ pub enum Shape {
     /// Triangles in the unit box (-0.5..0.5 per axis), stretched to Size,
     /// then shifted by the offset × Size (an off-centre union).
     Mesh(std::sync::Arc<Vec<[Vec3; 3]>>, Vec3),
-    /// Same as `Mesh`, with optional per-triangle sRGB colour so nested unions
-    /// with `UsePartColor = false` retain each source face's colour.
-    ColoredMesh(Vec<([Vec3; 3], Option<[f32; 3]>)>, Vec3),
 }
 
 fn faces_from_hull(pts: &[DVec3], faces: &[&[usize]], color: [f32; 3]) -> Vec<Poly> {
@@ -429,13 +426,6 @@ pub fn part_polys(shape: &Shape, xf: &Xform, size: Vec3, color: [f32; 3]) -> Vec
             .filter_map(|t| {
                 let v = t.iter().map(|p| w((*p + *off).as_dvec3() * size.as_dvec3())).collect();
                 Poly::new(v, color)
-            })
-            .collect(),
-        Shape::ColoredMesh(tris, off) => tris
-            .iter()
-            .filter_map(|(t, c)| {
-                let v = t.iter().map(|p| w((*p + *off).as_dvec3() * size.as_dvec3())).collect();
-                Poly::new(v, c.unwrap_or(color))
             })
             .collect(),
     }
@@ -592,8 +582,6 @@ fn csgmdl_key() -> [u8; 31] {
     k
 }
 
-/// CSGMDL v5 projection plane tag (1..=6, matching Studio / shader.wgsl:
-/// 1 = +X, 2 = +Y, 3 = +Z, 4 = -X, 5 = -Y, 6 = -Z; 0 means preserve UVs).
 fn projection_plane(a: Vec3, b: Vec3, c: Vec3) -> u8 {
     let cross = (b - a).cross(c - a);
     let n = cross / (cross.length() + f32::MIN_POSITIVE);
@@ -605,7 +593,7 @@ fn projection_plane(a: Vec3, b: Vec3, c: Vec3) -> u8 {
     } else {
         2
     };
-    (axis + if n[axis] < 0.0 { 3 } else { 0 } + 1) as u8
+    (axis + if n[axis] < 0.0 { 3 } else { 0 }) as u8
 }
 
 fn pack_unit(out: &mut Vec<u8>, v: Vec3) {
@@ -636,14 +624,9 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
     let mut col: Vec<[u8; 4]> = Vec::new();
     let mut tag: Vec<u8> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
-    let mut map: std::collections::HashMap<([u32; 3], [i32; 3], [u8; 4], u8), u32> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<([u32; 3], [u8; 4], u8), u32> = std::collections::HashMap::new();
     for (t, c) in tris {
         let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
-        let nq = [
-            (n.x * 1000.0).round() as i32,
-            (n.y * 1000.0).round() as i32,
-            (n.z * 1000.0).round() as i32,
-        ];
         let plane = projection_plane(t[0], t[1], t[2]);
         let c8 = [
             (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -652,7 +635,7 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
             255,
         ];
         for p in t {
-            let k = (p.to_array().map(f32::to_bits), nq, c8, plane);
+            let k = (p.to_array().map(f32::to_bits), c8, plane);
             let i = *map.entry(k).or_insert_with(|| {
                 pos.push(*p);
                 nrm.push(n);
@@ -692,16 +675,13 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
     }
     out.extend_from_slice(&n.to_le_bytes());
     out.extend_from_slice(&tag);
-    // UVs: Studio's signed planar projection matching shader.wgsl's tags 1..=6.
+    // UVs: the planar projection the renderer derives from the tags.
     out.extend_from_slice(&n.to_le_bytes());
-    for (p, &t) in pos.iter().zip(&tag) {
-        let uv = match t {
-            1 => [-p.z, -p.y],
-            2 => [-p.x, -p.z],
-            3 => [p.x, -p.y],
-            4 => [p.z, -p.y],
-            5 => [p.x, -p.z],
-            _ => [-p.x, -p.y],
+    for (p, t) in pos.iter().zip(&tag) {
+        let uv = match t % 3 {
+            0 => [p.z, p.y],
+            1 => [p.x, p.z],
+            _ => [p.x, p.y],
         };
         for c in uv {
             out.extend_from_slice(&c.to_le_bytes());
@@ -776,21 +756,5 @@ mod tests {
         assert_eq!(m.min, Vec3::splat(-2.0));
         assert_eq!(m.max, Vec3::splat(2.0));
         assert_eq!(m.colors[0].x, 1.0);
-        // Studio CSGMDL projection tags are 1..=6 (never 0).
-        assert!(m.projection_tags.iter().all(|&t| (1..=6).contains(&t)), "tags: {:?}", m.projection_tags);
-
-        // Wedge sloped face must keep its distinct normal (not share flat face's normal).
-        let w = part_polys(&Shape::Wedge, &Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }, Vec3::splat(4.0), [0.5, 0.5, 0.5]);
-        let wtris: Vec<([Vec3; 3], [f32; 3])> = triangles(&w)
-            .into_iter()
-            .map(|(t, c)| (t.map(|p| p.as_vec3()), c))
-            .collect();
-        let wblob = csgmdl(&wtris).unwrap();
-        let wm = rustudio_core::mesh::parse(&wblob).unwrap();
-        assert!(
-            wm.normals.iter().any(|n| n.y > 0.5 && n.z < -0.5),
-            "sloped wedge normal lost: {:?}",
-            wm.normals
-        );
     }
 }

@@ -164,10 +164,16 @@ impl Document {
         if self.history.disabled {
             return;
         }
-        match &mut self.history.recording {
-            Some(rec) => rec.changes.push(c),
-            None => self.history.pending.push(c),
+        let list = match &mut self.history.recording {
+            Some(rec) => &mut rec.changes,
+            None => &mut self.history.pending,
+        };
+        let cap = crate::mech::UNDO_PENDING_CAP;
+        if list.len() >= cap {
+            let drop_n = (cap / 10).max(1);
+            list.drain(0..drop_n);
         }
+        list.push(c);
     }
 
     /// The instance a script just moved out (its last Parent change) was
@@ -177,8 +183,17 @@ impl Document {
             Some(rec) => &mut rec.changes,
             None => &mut self.history.pending,
         };
-        if let Some(c) = list.iter_mut().rev().find(|c| matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } if *x == r)) {
-            *c = Change::Destroy { r };
+        let last_idx = list
+            .iter()
+            .rposition(|c| matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } if *x == r));
+        if let Some(idx) = last_idx {
+            list[idx] = Change::Destroy { r };
+            let mut i = 0usize;
+            list.retain(|c| {
+                let keep = i == idx || !matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } | Change::Create { r: x, .. } if *x == r);
+                i += 1;
+                keep
+            });
         }
     }
 
@@ -406,25 +421,27 @@ impl Document {
 
     /// Pushes an already-applied step (no journal marks: the changes were
     /// marked when made). Returns whether a non-empty step was pushed.
-    fn push_step(&mut self, label: String, display: Option<String>, mut changes: Vec<Change>) -> bool {
+    fn push_step(&mut self, label: String, display: Option<String>, mut changes: Vec<Change>, force_gc: bool) -> bool {
         coalesce(&mut changes);
         if changes.is_empty() {
+            if force_gc {
+                self.gc_limbo();
+            }
             return false;
         }
+        let had_redo = !self.redo.is_empty();
         self.redo.clear();
         let sel_before = self.selection.clone();
         self.undo.push(Command {
             label,
             changes,
             merge_key: None,
-            at: crate::time::Instant::now(),
+            at: std::time::Instant::now(),
             sel_before,
             sel_after: Vec::new(),
             display,
         });
-        if self.undo.len() > crate::mech::UNDO_LIMIT {
-            self.undo.remove(0);
-        }
+        self.enforce_history_budget(had_redo || force_gc);
         true
     }
 
@@ -436,7 +453,7 @@ impl Document {
             return false;
         }
         let changes = std::mem::take(&mut self.history.pending);
-        self.push_step(label.to_string(), None, changes)
+        self.push_step(label.to_string(), None, changes, false)
     }
 
     // ------------------------------------------- ChangeHistoryService calls
@@ -445,9 +462,10 @@ impl Document {
         if self.history.recording.is_some() {
             return;
         }
+        let had_redo = !self.redo.is_empty();
         self.redo.clear();
         let changes = std::mem::take(&mut self.history.pending);
-        self.push_step(name.to_string(), None, changes);
+        self.push_step(name.to_string(), None, changes, had_redo);
     }
 
     /// GetCanUndo: the last step's name.
@@ -466,6 +484,7 @@ impl Document {
         if let Some(rec) = &mut self.history.recording {
             rec.changes.clear();
         }
+        self.gc_limbo();
     }
 
     pub fn chs_set_enabled(&mut self, on: bool) {
@@ -486,8 +505,8 @@ impl Document {
         }
         // "recording_" + a decimal u64, as Studio's (random-looking).
         self.history.seq = self.history.seq.wrapping_add(1);
-        let t = crate::time::SystemTime::now()
-            .duration_since(crate::time::UNIX_EPOCH)
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let mut x = t ^ (self.id << 32) ^ self.history.seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -530,14 +549,16 @@ impl Document {
         let mut reverted = Vec::new();
         match op {
             FinishOp::Commit => {
+                let had_redo = !self.redo.is_empty();
                 self.redo.clear();
-                self.push_step(rec.name.clone(), rec.display.clone(), rec.changes);
+                self.push_step(rec.name.clone(), rec.display.clone(), rec.changes, had_redo);
             }
             FinishOp::Cancel => {
                 for c in rec.changes.iter().rev() {
                     self.apply(c, false);
                     reverted.push(c.clone());
                 }
+                self.gc_limbo();
                 self.revision += 1;
             }
             FinishOp::Append => match self.undo.last_mut() {
@@ -545,11 +566,14 @@ impl Document {
                     let mut ch = rec.changes;
                     last.changes.append(&mut ch);
                     coalesce(&mut last.changes);
+                    let had_redo = !self.redo.is_empty();
                     self.redo.clear();
+                    self.enforce_history_budget(had_redo);
                 }
                 None => {
+                    let had_redo = !self.redo.is_empty();
                     self.redo.clear();
-                    self.push_step(rec.name.clone(), rec.display.clone(), rec.changes);
+                    self.push_step(rec.name.clone(), rec.display.clone(), rec.changes, had_redo);
                 }
             },
         }

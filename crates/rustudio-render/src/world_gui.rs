@@ -108,19 +108,19 @@ pub struct FxGlass {
     pub pos: [f32; 4],
 }
 
-/// Which pipeline draws an `FxDraw` (strips, standard ParticleEmitter,
-/// legacy Sparkles, additive curve particles such as ForceField & Fire sparks,
-/// premultiplied curve particles such as Fire flames & ForceField glow, or
-/// lit modulated curve particles such as Smoke).
+/// Which pipeline draws an `FxDraw` (strips, standard ParticleEmitter, or
+/// legacy Sparkles using ParticleCurveCrazySparklesFS).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FxKind {
     Strip,
     Particles,
     Sparkles,
-    CurveAdd,
-    CurveCrazy,
-    CurveModulate,
 }
+
+/// Built-in procedural fallback texture IDs used when Studio's built-in
+/// `fire_main.dds`, `smoke_main.dds`, or `sparkles_main.dds` are unavailable.
+pub const FX_FALLBACK_PUFF: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
+pub const FX_FALLBACK_SPARKLES: egui::TextureId = egui::TextureId::User(u64::MAX - 2);
 
 /// One draw of effects, far to near: a texture and a range of `FxFrame`'s
 /// strip indices or particles.
@@ -151,10 +151,6 @@ pub struct FxFrame {
     pub strips: Vec<FxVertex>,
     pub indices: Vec<u32>,
     pub particles: Vec<FxParticle>,
-    /// Source effect `Ref` for each entry in `particles` (1:1 when populated by `Effects::frame`).
-    pub particle_sources: Vec<rbx_dom_weak::types::Ref>,
-    /// Source effect `Ref` and `(start_index, end_index)` into `indices` for each drawn strip.
-    pub strip_sources: Vec<(rbx_dom_weak::types::Ref, u32, u32)>,
     /// The see-through parts in view, and per effect the ones in front of
     /// it (FxVertex / FxParticle::glass).
     pub glass: Vec<FxGlass>,
@@ -169,8 +165,6 @@ impl FxFrame {
         self.strips.clear();
         self.indices.clear();
         self.particles.clear();
-        self.particle_sources.clear();
-        self.strip_sources.clear();
     }
 
     /// Appends a strip's triangles, joining the last draw when it has the
@@ -197,30 +191,6 @@ impl FxFrame {
         self.join(FxDraw { texture, wrap: false, kind: FxKind::Sparkles, start, end: self.particles.len() as u32 });
     }
 
-    /// Appends legacy additive curve particles (ParticleCurveAddFS:
-    /// (tex.rgb + colorCurve.rgb) * ModulateColor.rgb, BlendMode 1 or 5).
-    pub fn push_curve_add(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
-        let start = self.particles.len() as u32;
-        self.particles.extend_from_slice(particles);
-        self.join(FxDraw { texture, wrap: false, kind: FxKind::CurveAdd, start, end: self.particles.len() as u32 });
-    }
-
-    /// Appends legacy premultiplied curve particles (ParticleCurveCrazyFS:
-    /// tex.rgb * ModulateColor.rgb, BlendMode 4; Fire flames & ForceField glow).
-    pub fn push_curve_crazy(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
-        let start = self.particles.len() as u32;
-        self.particles.extend_from_slice(particles);
-        self.join(FxDraw { texture, wrap: false, kind: FxKind::CurveCrazy, start, end: self.particles.len() as u32 });
-    }
-
-    /// Appends legacy lit modulated curve particles (ParticleCurveModulateFS:
-    /// straight RGBA tex * colorCurve * ModulateColor, lit by scene light; Smoke).
-    pub fn push_curve_modulate(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
-        let start = self.particles.len() as u32;
-        self.particles.extend_from_slice(particles);
-        self.join(FxDraw { texture, wrap: false, kind: FxKind::CurveModulate, start, end: self.particles.len() as u32 });
-    }
-
     fn join(&mut self, d: FxDraw) {
         if d.start == d.end {
             return;
@@ -243,190 +213,6 @@ pub struct GuiBatch {
     pub wrap: bool,
     pub vertices: Vec<GuiVertex>,
     pub indices: Vec<u32>,
-    /// A SurfaceGui's kept canvas meshes instead (`vertices` and `indices`
-    /// empty): the GPU puts them where `SurfaceRun::place` says.
-    pub surface: Option<SurfaceRun>,
-}
-
-impl GuiBatch {
-    /// Whether it draws no triangle.
-    pub fn is_empty(&self) -> bool {
-        self.indices.is_empty() && self.surface.as_ref().is_none_or(|s| s.meshes.iter().all(|m| m.indices.is_empty()))
-    }
-}
-
-/// One SurfaceGui's items with one texture, in drawing order: their egui
-/// meshes in canvas units, as the GUI walk keeps them. The GPU projects
-/// each vertex (`vs_surface`), as it does a part's: a kept mesh is uploaded
-/// once and drawn from then on with the frame's `SurfacePlace`, with no
-/// work per vertex on the CPU. Where the CPU split triangles until
-/// screen-space interpolation came within `GUI_SURFACE_AFFINE_ERR_PX` of
-/// perspective-correct, the GPU interpolates perspective-correctly; where
-/// it cut them at the near plane, the GPU clips them at the same plane
-/// (reverse-Z clip z ≤ w is view depth ≥ `NEAR`).
-#[derive(Clone)]
-pub struct SurfaceRun {
-    /// The SurfaceGui: one placement per GUI per frame.
-    pub root: rbx_dom_weak::types::Ref,
-    pub place: SurfacePlace,
-    pub meshes: Vec<std::sync::Arc<egui::epaint::Mesh>>,
-}
-
-/// Where a SurfaceGui's canvas is this frame: canvas (x, y) to reverse-Z
-/// clip space, x · clip[0] + y · clip[1] + clip[2], and to its world point
-/// less the camera's (fog distance), x · rel[0] + y · rel[1] + rel[2]
-/// (xyz); rel[2].w is the GUI's light factor.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SurfacePlace {
-    pub clip: [[f32; 4]; 3],
-    pub rel: [[f32; 4]; 3],
-}
-
-/// A kept SurfaceGui vertex: canvas position, egui's UV and colour, and
-/// the slot of its GUI's `SurfacePlace` in the frame's list.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-struct SurfaceVertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-    color: [u8; 4],
-    slot: u32,
-}
-
-/// Appends one of a SurfaceGui's kept meshes, starting a new batch when the
-/// texture or the GUI changes (so later items stay over earlier ones).
-pub fn push_surface(batches: &mut Vec<GuiBatch>, root: rbx_dom_weak::types::Ref, place: SurfacePlace, mesh: std::sync::Arc<egui::epaint::Mesh>) {
-    let texture = mesh.texture_id;
-    if let Some(run) = batches.last_mut().filter(|b| b.texture == Some(texture) && !b.wrap).and_then(|b| b.surface.as_mut()) {
-        if run.root == root {
-            run.meshes.push(mesh);
-            return;
-        }
-    }
-    batches.push(GuiBatch { texture: Some(texture), surface: Some(SurfaceRun { root, place, meshes: vec![mesh] }), ..Default::default() });
-}
-
-/// The SurfaceGui meshes kept on the GPU (`SurfaceRun`): their vertices in
-/// one buffer, each mesh uploaded the first frame its GUI draws it and
-/// drawn from there while it is kept. A full buffer starts over with the
-/// frame's meshes alone, in one twice their size.
-#[derive(Default)]
-struct SurfaceStore {
-    buf: Option<wgpu::Buffer>,
-    /// Vertices `buf` holds, and how many are taken.
-    cap: usize,
-    used: usize,
-    /// (mesh, slot) → the mesh (kept: its address is the key) and its first
-    /// vertex in `buf`.
-    entries: rustc_hash::FxHashMap<(usize, u32), (std::sync::Arc<egui::epaint::Mesh>, u32)>,
-    /// Each SurfaceGui's slot (`SurfaceVertex::slot`), until the next start over.
-    slots: rustc_hash::FxHashMap<rbx_dom_weak::types::Ref, u32>,
-    /// This frame's placements, by slot.
-    places: Vec<SurfacePlace>,
-    /// Vertices of `buf` from `write_at` on (to `used`) not written yet:
-    /// written before the frame's draws (`flushed`), or by a later frame's
-    /// if this one draws nothing.
-    pending: Vec<SurfaceVertex>,
-    write_at: usize,
-    /// The most slots the placements' binding holds (a uniform array
-    /// without storage buffers), or none.
-    slot_cap: Option<usize>,
-}
-
-impl SurfaceStore {
-    /// Makes room for and stages the frame's new meshes, and lays out its
-    /// placements. `alloc(buf, vertices)` puts a buffer holding at least
-    /// that many in `buf` and returns how many it holds (0: none). False:
-    /// nothing to draw.
-    fn prepare(&mut self, batches: &[GuiBatch], mut alloc: impl FnMut(&mut Option<wgpu::Buffer>, usize) -> usize) -> bool {
-        let runs = || batches.iter().filter_map(|b| b.surface.as_ref());
-        if runs().next().is_none() {
-            return false;
-        }
-        // (slots of GUIs long gone pile up: start over past a bound)
-        let roots = runs().map(|r| r.root).collect::<rustc_hash::FxHashSet<_>>().len();
-        let bound = (roots * 4 + 256).min(self.slot_cap.unwrap_or(usize::MAX));
-        if roots > bound {
-            return false;
-        }
-        if self.slots.len() > bound {
-            self.start_over();
-        }
-        let mut fresh = Vec::new();
-        for attempt in 0..2 {
-            let (mut new, mut all) = (0usize, 0usize);
-            fresh.clear();
-            for run in runs() {
-                let next = self.slots.len() as u32;
-                let slot = *self.slots.entry(run.root).or_insert(next);
-                for m in &run.meshes {
-                    all += m.vertices.len();
-                    let key = (std::sync::Arc::as_ptr(m) as usize, slot);
-                    if let std::collections::hash_map::Entry::Vacant(e) = self.entries.entry(key) {
-                        e.insert((m.clone(), (self.used + new) as u32));
-                        new += m.vertices.len();
-                        fresh.push(key);
-                    }
-                }
-            }
-            if self.used + new <= self.cap {
-                if self.pending.is_empty() {
-                    self.write_at = self.used;
-                }
-                self.used += new;
-                break;
-            }
-            // Full: only the frame's meshes, from the start.
-            self.start_over();
-            if attempt == 1 {
-                return false;
-            }
-            self.cap = alloc(&mut self.buf, (all * 2).next_power_of_two().max(1 << 16));
-        }
-        for key in &fresh {
-            let (m, _) = &self.entries[key];
-            self.pending.extend(m.vertices.iter().map(|v| SurfaceVertex {
-                pos: [v.pos.x, v.pos.y],
-                uv: [v.uv.x, v.uv.y],
-                color: v.color.to_array(),
-                slot: key.1,
-            }));
-        }
-        if self.slot_cap.is_some_and(|cap| self.slots.len() > cap) {
-            // (older GUIs' slots fill the binding: the next frame starts over)
-            self.start_over();
-            return false;
-        }
-        self.places.clear();
-        self.places.resize(self.slots.len(), SurfacePlace::default());
-        for run in runs() {
-            self.places[self.slots[&run.root] as usize] = run.place;
-        }
-        true
-    }
-
-    /// The staged vertices are in `buf`.
-    fn flushed(&mut self) {
-        self.pending.clear();
-    }
-
-    fn start_over(&mut self) {
-        self.entries.clear();
-        self.slots.clear();
-        self.pending.clear();
-        (self.used, self.write_at) = (0, 0);
-    }
-
-    /// A run's triangles as indices into `buf` (after `prepare`).
-    fn indices(&self, run: &SurfaceRun, out: &mut Vec<u32>) {
-        let Some(&slot) = self.slots.get(&run.root) else { return };
-        for m in &run.meshes {
-            if let Some((_, base)) = self.entries.get(&(std::sync::Arc::as_ptr(m) as usize, slot)) {
-                out.extend(m.indices.iter().map(|i| base + i));
-            }
-        }
-    }
 }
 
 /// Appends a mesh's triangles, starting a new batch when the texture changes
@@ -461,85 +247,9 @@ pub fn push(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, vertices: imp
     push_wrap(batches, texture, false, vertices, indices);
 }
 
-/// Returns a finished non-surface `GuiBatch` to `pool` so subsequent frames
-/// reuse its `vertices` / `indices` heap buffers instead of reallocating them.
-pub fn recycle_batch(pool: &mut Vec<GuiBatch>, mut batch: GuiBatch) {
-    const MAX_POOL: usize = 256;
-    const MAX_VERTS_CAP: usize = 65_536;
-    const MAX_INDICES_CAP: usize = 131_072;
-    batch.texture = None;
-    batch.wrap = false;
-    batch.surface = None;
-    batch.vertices.clear();
-    batch.indices.clear();
-    if batch.vertices.capacity() == 0 && batch.indices.capacity() == 0 {
-        return;
-    }
-    if batch.vertices.capacity() > MAX_VERTS_CAP {
-        batch.vertices.shrink_to(MAX_VERTS_CAP);
-    }
-    if batch.indices.capacity() > MAX_INDICES_CAP {
-        batch.indices.shrink_to(MAX_INDICES_CAP);
-    }
-    if pool.len() < MAX_POOL {
-        pool.push(batch);
-    }
-}
-
-/// Like `push`, reusing a pooled `GuiBatch` allocation when starting a new batch.
-pub fn push_pooled(
-    batches: &mut Vec<GuiBatch>,
-    pool: &mut Vec<GuiBatch>,
-    texture: egui::TextureId,
-    vertices: impl IntoIterator<Item = GuiVertex>,
-    indices: &[u32],
-) {
-    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap || b.surface.is_some()) {
-        let mut b = pool.pop().unwrap_or_default();
-        b.texture = Some(texture);
-        b.wrap = false;
-        b.surface = None;
-        b.vertices.clear();
-        b.indices.clear();
-        batches.push(b);
-    }
-    let b = batches.last_mut().expect("batch");
-    let base = b.vertices.len() as u32;
-    b.vertices.extend(vertices);
-    b.indices.extend(indices.iter().map(|i| base + i));
-}
-
-/// Appends an already-built `GuiBatch` into `batches`, moving its buffers
-/// directly when a new batch is needed or merging and recycling into `pool`.
-pub fn push_batch(batches: &mut Vec<GuiBatch>, pool: &mut Vec<GuiBatch>, batch: GuiBatch) {
-    let Some(texture) = batch.texture else {
-        recycle_batch(pool, batch);
-        return;
-    };
-    if batch.surface.is_some() || batch.indices.is_empty() {
-        if !batch.is_empty() {
-            batches.push(batch);
-        } else {
-            recycle_batch(pool, batch);
-        }
-        return;
-    }
-    if let Some(last) = batches
-        .last_mut()
-        .filter(|b| b.texture == Some(texture) && b.wrap == batch.wrap && b.surface.is_none())
-    {
-        let base = last.vertices.len() as u32;
-        last.vertices.extend_from_slice(&batch.vertices);
-        last.indices.extend(batch.indices.iter().map(|i| base + i));
-        recycle_batch(pool, batch);
-    } else {
-        batches.push(batch);
-    }
-}
-
 /// `push`, with the texture sampled repeating (`wrap`) or clamped.
 pub fn push_wrap(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, wrap: bool, vertices: impl IntoIterator<Item = GuiVertex>, indices: &[u32]) {
-    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap != wrap || b.surface.is_some()) {
+    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap != wrap) {
         batches.push(GuiBatch { texture: Some(texture), wrap, ..Default::default() });
     }
     let b = batches.last_mut().expect("batch");
@@ -572,8 +282,7 @@ struct VOut {
     @location(7) uv2: vec2<f32>,
     @location(8) @interpolate(flat) blend: f32,
     @location(9) @interpolate(flat) soft: vec2<f32>,
-    // The clip w (view depth) at the pixel, for soft particles; also > 0
-    // for SurfaceGuis (`vs_surface`), whose depth is the pixel's own.
+    // The clip w (view depth) at the pixel, for soft particles.
     @location(10) vw: f32,
     @location(11) beam_sun: vec3<f32>,
     @location(12) world: vec3<f32>,
@@ -606,9 +315,6 @@ struct Glass { x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, pos: vec4<f32> };
 @group(0) @binding(7) var<storage, read> glass_idx: array<u32>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
-// SurfaceGuis' placements this frame (SurfacePlace), by slot.
-struct Place { clip: array<vec4<f32>, 3>, rel: array<vec4<f32>, 3> };
-@group(0) @binding(8) var<storage, read> places: array<Place>;
 
 @vertex
 fn vs(v: VIn) -> VOut {
@@ -628,30 +334,6 @@ fn vs(v: VIn) -> VOut {
     o.beam_grid = 0.0;
     o.world = vec3<f32>(0.0);
     o.dist = v.dist;
-    return o;
-}
-
-// A SurfaceGui's kept canvas vertex (SurfaceVertex), projected by its
-// GUI's placement: clipped at the near plane and interpolated
-// perspective-correctly by the GPU.
-struct SurfaceIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) slot: u32,
-};
-@vertex
-fn vs_surface(v: SurfaceIn) -> VOut {
-    var o: VOut;
-    let s = places[v.slot];
-    o.pos = s.clip[0] * v.pos.x + s.clip[1] * v.pos.y + s.clip[2];
-    o.vw = o.pos.w;
-    o.alpha_mul = 1.0;
-    o.uv = v.uv;
-    o.uv2 = v.uv;
-    o.color = v.color;
-    o.light = vec3<f32>(s.rel[2].w);
-    o.dist = length(s.rel[0].xyz * v.pos.x + s.rel[1].xyz * v.pos.y + s.rel[2].xyz);
     return o;
 }
 
@@ -687,7 +369,7 @@ fn fx_local(l: Light, p: vec3<f32>) -> vec3<f32> {
     if (l.color.w > 0.5) {
         let c = dot(-dir, l.dir.xyz);
         let cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
-        k *= select(cone, cone * cone, tone.sun.x >= 0.5);
+        k *= cone * cone;
         if (l.color.w > 1.5 && c < 0.0) { k = 0.0; }
     }
     return l.color.rgb / FX_LIGHT_INTENSITY * k;
@@ -868,7 +550,8 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
         // ParticleCustomVS: offset along CB0[10] (camera +Z = -view.forward).
         let q = p + tone.cam_back.xyz * v.zoffset;
         let cz = tone.vp * vec4<f32>(q, 1.0);
-        if (abs(cz.w) > 1e-6) { z = cz.z * c.w / cz.w; }
+        let z_ndc = select(select(0.0, 1.0, v.zoffset > 0.0), clamp(cz.z / max(cz.w, 1e-6), 0.0, 1.0), cz.w > 1e-6);
+        z = z_ndc * c.w;
     }
     o.pos = vec4<f32>(c.xy, z, c.w);
     o.depth = z;
@@ -883,9 +566,7 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     let t = fx_transmit(v.centre, v.glass);
     // Unpremultiplied vertex colour; glass dims alpha only (ParticleCustomFS).
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    // Precompute fog keep factor (1 - fog) per vertex so particle fragment
-    // shaders avoid running exp2() on every pixel of huge close-up quads.
-    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
+    o.dist = length(p - tone.cam.xyz);
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
@@ -914,7 +595,8 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     if (v.zoffset != 0.0) {
         let q = p + tone.cam_back.xyz * v.zoffset;
         let cz = tone.vp * vec4<f32>(q, 1.0);
-        if (abs(cz.w) > 1e-6) { z = cz.z * c.w / cz.w; }
+        let z_ndc = select(select(0.0, 1.0, v.zoffset > 0.0), clamp(cz.z / max(cz.w, 1e-6), 0.0, 1.0), cz.w > 1e-6);
+        z = z_ndc * c.w;
     }
     o.pos = vec4<f32>(c.xy, z, c.w);
     o.depth = z;
@@ -925,21 +607,15 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     o.uv = v.uv0 + corner;
     o.uv2 = o.uv;
     o.blend = 0.0;
-    o.soft = vec2<f32>(v.soft, select(0.0, v.zoffset, v.soft > 0.0));
+    o.soft = vec2<f32>(0.0);
     let t = fx_transmit(v.centre, v.glass);
-    o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
+    o.color = vec4<f32>(1.0, 1.0, 1.0, v.color.a * t);
+    o.dist = length(p - tone.cam.xyz);
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
     o.light = v.look.xyz;
     return o;
-}
-
-// A world GUI pixel's reverse-Z depth: its vertices' (billboards: the
-// anchor's), or for a SurfaceGui (`vs_surface`) the pixel's own.
-fn gui_depth(in: VOut) -> f32 {
-    return select(in.depth, in.pos.z, in.vw > 0.0);
 }
 
 // shader.wgsl fog_amount: Lighting's FogStart / FogEnd fog (exp2, not linear),
@@ -1004,7 +680,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         }
     }
     // (effects: their own clip z / w)
-    let depth = select(gui_depth(in), in.pos.z, in.fx > 0.5);
+    let depth = select(in.depth, in.pos.z, in.fx > 0.5);
     // Reverse-Z: nearer is larger. A sliver of slack: a SurfaceGui lies on
     // its part's face.
     if (depth < s * (1.0 - 0.0015)) {
@@ -1046,7 +722,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
             let m = textureSampleLevel(sun_atlas, sun_sampler, r.xy + p.xy * r.zw, 0.0);
             let z = 2.0 * p.z - 1.0;
             let ep = exp(EVSM_POS_EXP * z);
-            let en = -exp(-EVSM_NEG_EXP * z);
+            let en = -1.0 / ep;
             let mv = vec2<f32>(EVSM_POS_EXP, EVSM_NEG_EXP) * EVSM_SHADOW_BIAS * vec2<f32>(ep, en);
             let vp = max(m.y - m.x * m.x, mv.x * mv.x);
             let dp = ep - m.x;
@@ -1060,7 +736,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
     var voxel = 1.0;
     let q = (in.world * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
     if (tone.grid.w > 0.0 && all(abs(q - vec3<f32>(0.5)) < vec3<f32>(0.4921875))) {
-        voxel = textureSampleLevel(sun_grid, samp, q, 0.0).g;
+        voxel = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).g;
     }
     var visibility = voxel;
     if (visible >= 0.0) {
@@ -1080,7 +756,7 @@ fn fs_fx_gui(in: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, in.uv);
     let g = in.color * t;
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
+    if (g.a <= 0.0 || in.depth < s * (1.0 - 0.0015)) {
         discard;
     }
     // UILitFogFS: premultiplied egui texture -> linear light -> fog -> scene encoding.
@@ -1112,30 +788,22 @@ fn fs_fx_strip(in: VOut) -> @location(0) vec4<f32> {
 // R10G10B10A2 scene encoding.
 @fragment
 fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
-    let dx = dpdx(in.uv);
-    let dy = dpdy(in.uv);
-    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
-    var f1 = f0;
-    if (in.blend > 0.0) {
-        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
-    }
-    let tex_a = mix(f0.a, f1.a, in.blend);
-    var v_a = in.color.a * in.dist;
-    if (v_a * tex_a <= 1e-4) {
-        discard;
-    }
+    let f0 = textureSample(tex, samp, in.uv);
+    let f1 = textureSample(tex, samp, in.uv2);
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
+    let tex_a = mix(f0.a, f1.a, in.blend);
+    if (in.color.a * tex_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let lin = c * c * in.light;
+    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var v_a = in.color.a * (1.0 - fog_amount(in.dist));
     if (in.soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * v_a, v_a * tex_a * in.alpha_mul);
 }
 
@@ -1146,12 +814,9 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
-    let f2 = f0.a;
-    if (in.color.a * f2 <= 1e-4) {
-        discard;
-    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
+    let f2 = f0.a;
+    if (in.color.a * f2 <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     let f1 = in.light;
@@ -1159,240 +824,37 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f7 = select(mix(f1, f0.rgb, vec3<f32>(f3 - 1.0)), f1 * f3, f2 < 0.5);
     let f11 = f7 * in.color.a;
     let f15 = sqrt(clamp((f11 * f11) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let f19 = in.dist;
+    let f19 = 1.0 - fog_amount(in.dist);
     return vec4<f32>(f15 * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
+"#;
 
-// Studio's ParticleCurveAddFS / ParticleCurveAddFS_Soft (Fire sparks &
-// ForceField vortex/sparkles): col = (tex.rgb + colorCurve.rgb) * ModulateColor.rgb.
-// `in.color.rgb` carries `colorCurve(t)`, `in.light` carries `ModulateColor.rgb`,
-// and `in.alpha_mul` selects BlendMode 1 (ONE, ONE -> enc * a, Fire sparks)
-// vs BlendMode 5 (SRC_ALPHA, ONE -> enc * a * a, ForceField).
-@fragment
-fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let col = (f0.rgb + in.color.rgb) * in.light;
-    let enc = sqrt(clamp((col * col) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let scale = select(a, a * a, in.alpha_mul > 0.5);
-    return vec4<f32>(enc * scale, 0.0);
+/// The effects' buffer: encodes linear HDR into Studio's R10G10B10A2 scene
+/// encoding e = sqrt(clamp(L * 0.25 * exposure, 0, 1)) and decodes back via
+/// L = e^2 / (0.25 * exposure) once effects are blended.
+const FX_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+struct FxTone { data: array<vec4<f32>, 4> };
+@group(0) @binding(1) var<uniform> tone: FxTone;
+struct VOut { @builtin(position) pos: vec4<f32> };
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> VOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: VOut;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);
+    return o;
 }
-
-// Studio's ParticleCurveCrazyFS / ParticleCurveCrazyFS_Soft (Fire flames &
-// ForceField glow): col = tex.rgb * ModulateColor.rgb (full f32 in `in.light`
-// so Fire's 4x boost saturates hot cores without u8 clamping), squared &
-// clamped to scene encoding before multiplying by alpha; output alpha scaled
-// by Params.y = 1 - LightEmission (0.4 for Fire flames, 0.15 for ForceField glow).
 @fragment
-fn fs_fx_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let col = f0.rgb * in.light;
-    let enc = sqrt(clamp((col * col) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(enc * a, a * in.alpha_mul);
+fn fs_in(in: VOut) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(in.pos.xy), 0);
+    let k = tone.data[3].w;
+    return vec4<f32>(sqrt(clamp(max(c.rgb, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
-
-// Studio's ParticleCurveModulateFS / ParticleCurveModulateFS_Soft (Smoke):
-// straight RGBA texture multiplied by colorCurve * Smoke.Color, squared and
-// lit in linear space (LightInfluence = 1.0 via vs_particle), clamped to
-// scene encoding BEFORE premultiplying by alpha = tex.a * fade * Opacity * fog * soft.
 @fragment
-fn fs_fx_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let c = f0.rgb * in.color.rgb;
-    let lin = c * c * in.light;
-    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(enc * a, a * in.alpha_mul);
-}
-
-// Direct-to-HDR fallback entry points used when VRAM is too tight to allocate
-// the intermediate R10G10B10A2 sqrt-blend target: keeps all particles, beams,
-// trails, sparkles, and world GUIs rendering with zero extra target VRAM.
-@fragment
-fn fs_hdr_gui(in: VOut) -> @location(0) vec4<f32> {
-    let t = textureSample(tex, samp, in.uv);
-    let g = in.color * t;
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    var lin = (g.rgb / g.a) * (g.rgb / g.a) * in.light;
-    lin = mix(lin, tone.fog_rgb.rgb, fog_amount(in.dist));
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
-    return vec4<f32>(out_c * g.a, g.a);
-}
-
-@fragment
-fn fs_hdr_strip(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    let base_a = in.color.a * f0.a;
-    if (base_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    let c = f0.rgb * in.color.rgb;
-    let lin = c * c * beam_light(in);
-    let a = base_a * (1.0 - fog_amount(in.dist));
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
-    return vec4<f32>(out_c * a, a * in.alpha_mul);
-}
-
-@fragment
-fn fs_hdr_particle(in: VOut) -> @location(0) vec4<f32> {
-    let dx = dpdx(in.uv);
-    let dy = dpdy(in.uv);
-    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
-    var f1 = f0;
-    if (in.blend > 0.0) {
-        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
-    }
-    let tex_a = mix(f0.a, f1.a, in.blend);
-    var v_a = in.color.a * in.dist;
-    if (v_a * tex_a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
-    return vec4<f32>(out_c * v_a, v_a * tex_a * in.alpha_mul);
-}
-
-@fragment
-fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let f2 = f0.a;
-    if (in.color.a * f2 <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    let f1 = in.light;
-    let f3 = f2 * 2.0;
-    let f7 = select(mix(f1, f0.rgb, vec3<f32>(f3 - 1.0)), f1 * f3, f2 < 0.5);
-    let f11 = f7 * in.color.a;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(f11 * f11, vec3<f32>(0.0), vec3<f32>(cap));
-    let f19 = in.dist;
-    return vec4<f32>(out_c * f19, (in.alpha_mul * f2) * (in.color.a * f19));
-}
-
-@fragment
-fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let col = (f0.rgb + in.color.rgb) * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(col * col, vec3<f32>(0.0), vec3<f32>(cap));
-    let scale = select(a, a * a, in.alpha_mul > 0.5);
-    return vec4<f32>(out_c * scale, 0.0);
-}
-
-@fragment
-fn fs_hdr_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let col = f0.rgb * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(col * col, vec3<f32>(0.0), vec3<f32>(cap));
-    return vec4<f32>(out_c * a, a * in.alpha_mul);
-}
-
-@fragment
-fn fs_hdr_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    var a = f0.a * in.color.a * in.dist;
-    if (a <= 1e-4) {
-        discard;
-    }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015)) {
-        discard;
-    }
-    if (in.soft.x > 0.0) {
-        let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
-    }
-    let c = f0.rgb * in.color.rgb;
-    let lin = c * c * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(max(lin, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(cap));
-    return vec4<f32>(out_c * a, a * in.alpha_mul);
+fn fs_out(in: VOut) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(in.pos.xy), 0);
+    let k = max(tone.data[3].w, 1e-6);
+    return vec4<f32>((c.rgb * c.rgb) / k, 1.0);
 }
 "#;
 
@@ -1415,7 +877,6 @@ pub struct SunCascades {
 
 pub struct WorldGuiPass {
     tone_buf: wgpu::Buffer,
-    staging: wgpu::util::StagingBelt,
     /// The sun's shadow cascades (sun_shadow.rs): the EVSM atlas.
     pub sun_atlas: wgpu::TextureView,
     sun_sampler: wgpu::Sampler,
@@ -1424,6 +885,8 @@ pub struct WorldGuiPass {
     pub sun_params: [f32; 4],
     pub sun_cascades: SunCascades,
     pipeline: wgpu::RenderPipeline,
+    has_vertex_ssbo: bool,
+    can_mip_gpu: bool,
     depth_bgl: wgpu::BindGroupLayout,
     depth_binding: Option<DepthBinding>,
     tex_bgl: wgpu::BindGroupLayout,
@@ -1436,8 +899,16 @@ pub struct WorldGuiPass {
     /// on first use. Keyed by egui's texture; the copy, its view, and the
     /// frame each was last used (and, for the font atlas, refilled).
     mips: std::collections::HashMap<wgpu::Texture, (wgpu::Texture, wgpu::TextureView, u64, TextureRevision)>,
-    /// Static textures' mip copies being made on another thread.
-    mips_making: std::collections::HashMap<wgpu::Texture, std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>>,
+    /// Static textures' mip copies being made on another thread (None: the
+    /// device refused the copy's memory).
+    mips_making: std::collections::HashMap<wgpu::Texture, std::sync::mpsc::Receiver<Option<(wgpu::Texture, wgpu::TextureView)>>>,
+    /// Textures whose mip copy the device refused (out of memory, or over
+    /// [`mip_budget`]) and the frame it did: drawn from egui's own texture,
+    /// unmipped, until [`MIP_RETRY_FRAMES`] later — not asked again every
+    /// frame (a refused copy left in `mips` fails every view and bind group
+    /// made from it, and a phone's driver gives up the device after enough
+    /// of those: 2026-11-23 crash reports).
+    mips_refused: std::collections::HashMap<wgpu::Texture, u64>,
     /// Let-go mip copies waiting to be freed a few at a time (and whether
     /// they may be destroyed).
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
@@ -1450,26 +921,13 @@ pub struct WorldGuiPass {
     /// Effects (`effects`): their pipeline into the square-root buffer,
     /// the fill / square-back passes, and the buffer sized to the view.
     fx_pipeline: wgpu::RenderPipeline,
-    /// Effects (FxFrame): beams / trails, particles, legacy sparkles, and
-    /// legacy curve particles (additive, premultiplied crazy, lit modulate).
+    /// Effects (FxFrame): beams / trails, particles, and legacy sparkles.
     strip_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     sparkles_pipeline: wgpu::RenderPipeline,
-    curve_add_pipeline: wgpu::RenderPipeline,
-    curve_crazy_pipeline: wgpu::RenderPipeline,
-    curve_modulate_pipeline: wgpu::RenderPipeline,
-    /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
-    /// shown view (`draw`) and the R10G10B10A2 scene buffer (`effects`); the
-    /// kept meshes; and the frame's placements (a storage binding: never
-    /// empty).
-    surface_pipelines: [wgpu::RenderPipeline; 2],
-    surface: SurfaceStore,
-    places: wgpu::Buffer,
     /// The frame's local lights (render.rs lights_buf) and how many.
     pub lights: wgpu::Buffer,
     pub n_lights: u32,
-    /// Whether bindings 5/6/7 use storage buffers (`false` on OpenGL 4.0 / Intel HD 4000).
-    storage_buffers: bool,
     /// Vertex / index buffers kept from frame to frame, grown as needed
     /// (Studio's particle buffer is one 4 MB dynamic vertex buffer).
     bufs: [Option<wgpu::Buffer>; 5],
@@ -1482,57 +940,32 @@ pub struct WorldGuiPass {
     pub(crate) font_texture_update: Option<(u64, Option<[u32; 4]>)>,
     /// Untextured effects: one white texel.
     white: wgpu::BindGroup,
-    /// Last `gpu_health::oom_epoch()` reacted to by purging optional mips.
-    last_oom_epoch: u64,
-    /// Reused per-frame staging vectors for `upload` / `record`.
-    scratch_vertices: Vec<GuiVertex>,
-    scratch_indices: Vec<u32>,
-    scratch_draws: Vec<(Kind, wgpu::BindGroup, u32, u32)>,
+    /// Built-in procedural RGBA8 fallback textures for Fire/Smoke and Sparkles.
+    fallback_puff: wgpu::BindGroup,
+    fallback_sparkles: wgpu::BindGroup,
+    fx_bgl: wgpu::BindGroupLayout,
+    fx_in: wgpu::RenderPipeline,
+    fx_out: wgpu::RenderPipeline,
+    fx_tex: Option<([u32; 2], wgpu::TextureView)>,
+    fx_bgs: Option<([u32; 2], [u32; 2], wgpu::TextureView, wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
-/// Studio's R10G10B10A2 sqrt-encoded scene target
-/// (`e = sqrt(clamp(L * 0.25 * exposure, 0, 1))`, render.rs `SCENE_FORMAT`).
+/// The scene's HDR format (render.rs HDR_FORMAT) and Studio's R10G10B10A2
+/// effects blend target (`e = sqrt(clamp(L * 0.25 * exposure, 0, 1))`).
 const FX_BUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
-
-/// Uniform-array capacities when the adapter has no storage buffers (OpenGL 4.0):
-/// 64 Glass entries (4096 B) and 64 vec4<u32> = 256 u32 glass indices (1024 B).
-const UNIFORM_MAX_GLASS: usize = 64;
-/// SurfaceGui placements without storage buffers: a uniform array of
-/// `SurfacePlace` (96 bytes each) within the 16 KiB a uniform binding is
-/// guaranteed.
-const UNIFORM_MAX_PLACES: usize = 128;
-const UNIFORM_MAX_GLASS_IDX: usize = 64 * 4;
-
-fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, size: usize) -> usize {
-    if let Some(existing) = slot.as_ref() {
-        return existing.size() as usize;
-    }
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("world gui / effects uniform"),
-        size: size as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
-        crate::gpu_health::mark_oom("world gui / effects uniform", &err.to_string());
-        0
-    } else {
-        let cap = buf.size() as usize;
-        *slot = Some(buf);
-        cap
-    }
-}
 
 struct DepthBinding {
     views: [wgpu::TextureView; 3],
-    buffers: [wgpu::Buffer; 4],
+    buffers: [wgpu::Buffer; 3],
     group: wgpu::BindGroup,
 }
 
 /// `WorldGuiPass::upload`'s result.
 struct Upload {
     depth_bg: wgpu::BindGroup,
+    /// GUI vertices / indices, strip vertices / indices, particles / sparkles
+    /// (`WorldGuiPass::bufs`).
+    draws: Vec<(Kind, wgpu::BindGroup, u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1541,28 +974,15 @@ enum Kind {
     Strip,
     Particles,
     Sparkles,
-    CurveAdd,
-    CurveCrazy,
-    CurveModulate,
-    Surface,
 }
 
 fn stage(
-    staging: &mut wgpu::util::StagingBelt,
     queue: &wgpu::Queue,
-    direct_queue: bool,
     target: &wgpu::Buffer,
-    encoder: &mut wgpu::CommandEncoder,
     data: &[u8],
 ) {
-    if direct_queue {
-        if !data.is_empty() {
-            queue.write_buffer(target, 0, data);
-        }
-        return;
-    }
-    if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
-        staging.write_buffer(encoder, target, 0, size).copy_from_slice(data);
+    if !data.is_empty() {
+        queue.write_buffer(target, 0, data);
     }
 }
 
@@ -1583,102 +1003,29 @@ fn fx_constants() -> String {
     )
 }
 
-fn mip_tex_bytes(tex: &wgpu::Texture) -> usize {
-    let s = tex.size();
-    (s.width as usize).saturating_mul(s.height as usize).saturating_mul(16) / 3
-}
-
-/// Ensures `slot` holds a buffer of at least `len` bytes (growing to the next
-/// power of two), catching `OutOfMemory` so an invalid buffer never poisons
-/// the command encoder. On OOM, drops the old buffer first and retries exact /
-/// reduced capacities so partial effects still draw instead of vanishing.
-fn ensure_buf(
+/// Writes `data` into the kept buffer `slot`, growing it (to the next power
+/// of two) when it doesn't fit.
+fn fill(
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     slot: &mut Option<wgpu::Buffer>,
     usage: wgpu::BufferUsages,
-    len: usize,
-) -> usize {
-    if len == 0 {
-        return slot.as_ref().map_or(0, |b| b.size() as usize);
-    }
-    if let Some(existing) = slot.as_ref() {
-        if existing.size() >= len as u64 {
-            return existing.size() as usize;
-        }
-    }
-    let try_alloc = |size: u64| -> Option<wgpu::Buffer> {
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("world gui / effects"),
-            size,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
-            crate::gpu_health::mark_oom("world gui / effects", &err.to_string());
-            None
-        } else {
-            Some(buf)
-        }
-    };
-    let replace_slot = |slot: &mut Option<wgpu::Buffer>, next: Option<wgpu::Buffer>| {
-        if let Some(old) = std::mem::replace(slot, next) {
-            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-            old.destroy();
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-            drop(old);
-        }
-    };
-    let need = (len as u64).next_power_of_two().max(4096);
-    if let Some(buf) = try_alloc(need) {
-        let cap = buf.size() as usize;
-        replace_slot(slot, Some(buf));
-        return cap;
-    }
-    // Keep existing buffer if it already has usable capacity and exact alloc
-    // fails, or free old buffer first so exact/reduced size has room.
-    let exact = ((len as u64).div_ceil(256) * 256).max(256);
-    let old_size = slot.as_ref().map_or(0, |b| b.size());
-    if exact < need {
-        if let Some(buf) = try_alloc(exact) {
-            let cap = buf.size() as usize;
-            replace_slot(slot, Some(buf));
-            return cap;
-        }
-    }
-    if old_size > 0 {
-        // Reclaim old buffer before retrying exact size; if that still fails,
-        // fall back to smaller capacities down to 4 KiB.
-        replace_slot(slot, None);
-    }
-    let mut attempt = exact;
-    loop {
-        if let Some(buf) = try_alloc(attempt) {
-            let cap = buf.size() as usize;
-            replace_slot(slot, Some(buf));
-            return cap;
-        }
-        if attempt <= 4096 {
-            return 0;
-        }
-        attempt = (attempt / 2).max(4096);
-    }
-}
-
-/// Writes `data` into an already-sized buffer `slot` (see [`ensure_buf`]).
-fn fill_existing(
-    staging: &mut wgpu::util::StagingBelt,
-    queue: &wgpu::Queue,
-    direct_queue: bool,
-    encoder: &mut wgpu::CommandEncoder,
-    slot: &Option<wgpu::Buffer>,
     data: &[u8],
 ) {
     if data.is_empty() {
         return;
     }
+    let need = (data.len() as u64).next_power_of_two().max(4096);
+    if slot.as_ref().is_none_or(|b| b.size() < data.len() as u64) {
+        *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world gui / effects"),
+            size: need,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
     if let Some(b) = slot {
-        stage(staging, queue, direct_queue, b, encoder, data);
+        stage(queue, b, data);
     }
 }
 
@@ -1692,7 +1039,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 fn vs(@builtin(vertex_index) i: u32) -> VOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     var o: VOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);
     o.uv = vec2<f32>(p.x, 1.0 - p.y);
     return o;
 }
@@ -1764,6 +1111,49 @@ fn draw_mips(
     }
 }
 
+/// Frames a refused mip copy waits before it is asked for again (~30 s).
+const MIP_RETRY_FRAMES: u64 = 1800;
+
+/// The memory the mip copies may hold together: beyond it the least
+/// recently used are let go first, and a copy that still does not fit is
+/// refused (its texture draws unmipped). Phones share the GPU's memory with
+/// everything else and refuse allocations long before a desktop would.
+/// `RUSTUDIO_GUI_MIP_BUDGET_MB` overrides.
+pub fn mip_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let default_mb: u64 = if cfg!(target_os = "android") { 24 } else { 512 };
+        std::env::var("RUSTUDIO_GUI_MIP_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
+    })
+}
+
+/// The bytes a `width` x `height` RGBA8 texture with a full mip chain holds.
+pub fn mip_copy_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 16 / 3
+}
+
+/// `device.create_texture` inside an out-of-memory error scope: None when
+/// the device refused the memory (wgpu otherwise hands back a texture that
+/// is invalid for everything after, and reports the failure only to the
+/// uncaptured-error handler).
+pub fn try_create_texture(device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>) -> Option<wgpu::Texture> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let texture = device.create_texture(desc);
+    match crate::gpu_caps::block_on(scope.pop()) {
+        None => Some(texture),
+        Some(e) => {
+            log::warn!(
+                "rustudio: no GPU memory for a {}x{} {} texture ({}): drawn without it — {e}",
+                desc.size.width,
+                desc.size.height,
+                desc.label.unwrap_or("unnamed"),
+                desc.mip_level_count
+            );
+            None
+        }
+    }
+}
+
 /// The mip-chain copy `WorldGuiPass` makes of a `width` x `height` egui
 /// texture (every level is drawn when it is first used).
 pub fn mip_copy_key(width: u32, height: u32) -> egui_wgpu::prewarm::Key {
@@ -1802,36 +1192,19 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
 }
 
 impl WorldGuiPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat, samples: u32) -> Self {
-        let storage_buffers = device.limits().max_storage_buffers_per_shader_stage > 0;
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat, hdr_format: wgpu::TextureFormat, samples: u32, has_vertex_ssbo: bool) -> Self {
         let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
-        if !storage_buffers {
+        if !has_vertex_ssbo {
             source = source
-                .replace(
-                    "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
-                    "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
-                    "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
-                    "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(8) var<storage, read> places: array<Place>;",
-                    "@group(0) @binding(8) var<uniform> places: array<Place, 128>;",
-                )
-                .replace(
-                    "let n = u32(tone.amb.w);",
-                    "let n = min(u32(tone.amb.w), 64u);",
-                )
-                .replace(
-                    "let g = glass[glass_idx[list.x + i]];",
-                    "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
-                );
+                .replace("@group(0) @binding(5) var<storage, read> lights: array<Light>;", "")
+                .replace("@group(0) @binding(6) var<storage, read> glass: array<Glass>;", "")
+                .replace("@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;", "")
+                .replace("c += fx_local(lights[i], p);", "let _skip_i = i;")
+                .replace("let g = glass[glass_idx[list.x + i]];\n        if (fx_hit(g, tone.cam.xyz, d, len)) { t *= 1.0 - g.pos.w; }", "let _skip_g = i;");
         }
+        let adapter_info = device.adapter_info();
+        let can_mip_gpu = adapter_info.backend != wgpu::Backend::Gl
+            && !crate::gpu_caps::is_powervr(&adapter_info);
         let source = crate::gpu_caps::shader_for(device, &source);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui"),
@@ -1847,14 +1220,7 @@ impl WorldGuiPass {
                 .into(),
             ),
         });
-        let fx_buf_binding = if storage_buffers {
-            wgpu::BufferBindingType::Storage { read_only: true }
-        } else {
-            wgpu::BufferBindingType::Uniform
-        };
-        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world gui depth"),
-            entries: &[
+        let mut depth_bgl_entries = vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1887,26 +1253,26 @@ impl WorldGuiPass {
                     binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
                 },
-                // The frame's local lights (render.rs lights_buf).
+        ];
+        if has_vertex_ssbo {
+            depth_bgl_entries.extend([
                 wgpu::BindGroupLayoutEntry {
                     binding: 5, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
-                // Effects: the glass in view, and each effect's list of it.
                 wgpu::BindGroupLayoutEntry {
                     binding: 6, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 7, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
-                // SurfaceGuis' placements (SurfacePlace) by slot.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-            ],
+            ]);
+        }
+        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world gui depth"),
+            entries: &depth_bgl_entries,
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui texture"),
@@ -1937,52 +1303,47 @@ impl WorldGuiPass {
         let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32, 7 => Float32];
         let strip_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
         let particle_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
-        let surface_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
-        let gui_into = |label: &str, vs_entry: &str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vs_entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: stride as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target,
-                        // egui's premultiplied blending.
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        let pipeline = gui_into("world gui", "vs", std::mem::size_of::<GuiVertex>(), &attrs);
-        let surface_pipeline = gui_into("world gui surfaces", "vs_surface", std::mem::size_of::<SurfaceVertex>(), &surface_attrs);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world gui"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GuiVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attrs,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    // egui's premultiplied blending.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world gui"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -2055,10 +1416,9 @@ impl WorldGuiPass {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        // Into the R10G10B10A2 effects buffer (`effects`) or direct-to-HDR
-        // fallback when VRAM cannot fit `fx_tex`: world GUIs, strips,
+        // Into the R10G10B10A2 effects buffer (`effects`): world GUIs, strips,
         // particles and sparkles, premultiplied, alpha kept.
-        let fx_into = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
+        let fx_into = |label: &str, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -2073,7 +1433,7 @@ impl WorldGuiPass {
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: FX_BUF_FORMAT,
                         blend: Some(wgpu::BlendState {
                             color: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::One,
@@ -2096,35 +1456,79 @@ impl WorldGuiPass {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let fx_pipeline = fx_into("world gui effects", FX_BUF_FORMAT, "vs", "fs_fx_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
-        let strip_pipeline = fx_into("effects strips", FX_BUF_FORMAT, "vs_strip", "fs_fx_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
-        let particle_pipeline = fx_into("effects particles", FX_BUF_FORMAT, "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let sparkles_pipeline = fx_into("effects sparkles", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_crazy_pipeline = fx_into("effects curve crazy", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_crazy", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_modulate_pipeline = fx_into("effects curve modulate", FX_BUF_FORMAT, "vs_particle", "fs_fx_curve_modulate", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let surface_pipelines = [
-            surface_pipeline,
-            fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
-        ];
+        let fx_pipeline = fx_into("world gui effects", "vs", "fs_fx_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
+        let strip_pipeline = fx_into("effects strips", "vs_strip", "fs_fx_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
+        let particle_pipeline = fx_into("effects particles", "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let sparkles_pipeline = fx_into("effects sparkles", "vs_sparkles", "fs_fx_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let fx_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world gui effects buffer"),
+            source: wgpu::ShaderSource::Wgsl(FX_SHADER.into()),
+        });
+        let fx_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world gui effects buffer"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world gui effects buffer"),
+            bind_group_layouts: &[Some(&fx_bgl)],
+            immediate_size: 0,
+        });
+        let full = |label: &str, entry: &str, fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &fx_module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fx_module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        };
+        let fx_in = full("world gui effects in", "fs_in", FX_BUF_FORMAT);
+        let fx_out = full("world gui effects out", "fs_out", hdr_format);
         let no_lights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effects no lights"),
-            size: if storage_buffers {
-                std::mem::size_of::<crate::render::LightRaw>() as u64
-            } else {
-                (crate::render::UNIFORM_MAX_LIGHTS * std::mem::size_of::<crate::render::LightRaw>()) as u64
-            },
-            usage: if storage_buffers {
-                wgpu::BufferUsages::STORAGE
-            } else {
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
-            },
+            size: std::mem::size_of::<crate::render::LightRaw>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let white = {
+        let make_rgba_bg = |label: &str, size: u32, pixels: &[u8]| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("effects white"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                label: Some(label),
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -2134,13 +1538,13 @@ impl WorldGuiPass {
             });
             queue.write_texture(
                 tex.as_image_copy(),
-                &[255u8; 4],
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
-                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: None },
+                wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
             );
             let view = tex.create_view(&Default::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("effects white"),
+                label: Some(label),
                 layout: &tex_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
@@ -2148,46 +1552,81 @@ impl WorldGuiPass {
                 ],
             })
         };
+        let white = make_rgba_bg("effects white", 1, &[255u8; 4]);
+        let fallback_puff = {
+            const N: u32 = 64;
+            let mut pixels = vec![0u8; (N * N * 4) as usize];
+            for y in 0..N {
+                let ny = ((y as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+                for x in 0..N {
+                    let nx = ((x as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+                    let r = (nx * nx + ny * ny).sqrt();
+                    let edge = (1.0 - r).clamp(0.0, 1.0);
+                    let smooth = edge * edge * (3.0 - 2.0 * edge);
+                    let a = (smooth * smooth * 0.65 + smooth * 0.35).clamp(0.0, 1.0);
+                    let idx = ((y * N + x) * 4) as usize;
+                    pixels[idx] = 255;
+                    pixels[idx + 1] = 255;
+                    pixels[idx + 2] = 255;
+                    pixels[idx + 3] = (a * 255.0).round() as u8;
+                }
+            }
+            make_rgba_bg("effects fallback puff", N, &pixels)
+        };
+        let fallback_sparkles = {
+            const N: u32 = 64;
+            let mut pixels = vec![0u8; (N * N * 4) as usize];
+            for y in 0..N {
+                let ny = ((y as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+                for x in 0..N {
+                    let nx = ((x as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+                    let r = (nx * nx + ny * ny).sqrt();
+                    let glow = (1.0 - r).clamp(0.0, 1.0).powf(1.5);
+                    let ax = (1.0 - ny.abs() / (0.14 * (1.0 - nx.abs() * 0.85).max(0.05))).clamp(0.0, 1.0)
+                        * (1.0 - nx.abs()).clamp(0.0, 1.0);
+                    let ay = (1.0 - nx.abs() / (0.14 * (1.0 - ny.abs() * 0.85).max(0.05))).clamp(0.0, 1.0)
+                        * (1.0 - ny.abs()).clamp(0.0, 1.0);
+                    let d1 = (nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
+                    let d2 = (nx - ny) * std::f32::consts::FRAC_1_SQRT_2;
+                    let ad1 = (1.0 - d2.abs() / (0.10 * (1.0 - d1.abs() * 1.1).max(0.05))).clamp(0.0, 1.0)
+                        * (1.0 - d1.abs() / 0.7).clamp(0.0, 1.0);
+                    let ad2 = (1.0 - d1.abs() / (0.10 * (1.0 - d2.abs() * 1.1).max(0.05))).clamp(0.0, 1.0)
+                        * (1.0 - d2.abs() / 0.7).clamp(0.0, 1.0);
+                    let core = (1.0 - r / 0.35).clamp(0.0, 1.0);
+                    let star = ax.max(ay).max(ad1 * 0.8).max(ad2 * 0.8).max(core).clamp(0.0, 1.0);
+                    let g = (glow * 255.0).round() as u8;
+                    let idx = ((y * N + x) * 4) as usize;
+                    pixels[idx] = g;
+                    pixels[idx + 1] = g;
+                    pixels[idx + 2] = g;
+                    pixels[idx + 3] = (star * 255.0).round() as u8;
+                }
+            }
+            make_rgba_bg("effects fallback sparkles", N, &pixels)
+        };
         WorldGuiPass {
             white,
+            fallback_puff,
+            fallback_sparkles,
             fx_pipeline,
             strip_pipeline,
             particle_pipeline,
             sparkles_pipeline,
-            curve_add_pipeline,
-            curve_crazy_pipeline,
-            curve_modulate_pipeline,
-            surface_pipelines,
-            surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
-            places: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("world gui surface places"),
-                size: if storage_buffers {
-                    std::mem::size_of::<SurfacePlace>() as u64
-                } else {
-                    (UNIFORM_MAX_PLACES * std::mem::size_of::<SurfacePlace>()) as u64
-                },
-                usage: if storage_buffers {
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-                } else {
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
-                },
-                mapped_at_creation: false,
-            }),
             lights: no_lights,
             n_lights: 0,
-            storage_buffers,
             bufs: Default::default(),
             glass: Default::default(),
             tex_groups: Default::default(),
             font_texture_update: None,
-            last_oom_epoch: crate::gpu_health::oom_epoch(),
-            scratch_vertices: Vec::new(),
-            scratch_indices: Vec::new(),
-            scratch_draws: Vec::new(),
+            fx_bgl,
+            fx_in,
+            fx_out,
+            fx_tex: None,
+            fx_bgs: None,
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+                format: hdr_format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
             }).create_view(&Default::default()),
             sun_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("sun shadow cascades"),
@@ -2204,8 +1643,9 @@ impl WorldGuiPass {
             sun_params: [0.0, 580.0, 0.05, 0.0],
             sun_cascades: Default::default(),
             tone_buf,
-            staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
             pipeline,
+            has_vertex_ssbo,
+            can_mip_gpu,
             depth_bgl,
             depth_binding: None,
             tex_bgl,
@@ -2213,6 +1653,7 @@ impl WorldGuiPass {
             sampler_wrap,
             mips: Default::default(),
             mips_making: Default::default(),
+            mips_refused: Default::default(),
             mips_release: Default::default(),
             mip_pipeline,
             mip_bgl,
@@ -2223,94 +1664,61 @@ impl WorldGuiPass {
         }
     }
 
-    /// Copy and downsample a texture when its uploaded contents change.
-    fn mips_vram_bytes(&self) -> usize {
-        self.mips.values().map(|(c, ..)| mip_tex_bytes(c)).sum()
-    }
-
-    /// Immediately frees all optional mipmap copies (and pending releases) so
-    /// effects keep drawing directly from egui's base textures with zero extra
-    /// mip VRAM.
-    pub fn purge_mips(&mut self) {
-        let mut freed = 0usize;
-        let mut destroy = Vec::new();
-        for (_, (copy, ..)) in self.mips.drain() {
-            freed = freed.saturating_add(mip_tex_bytes(&copy));
-            destroy.push(copy);
-        }
-        self.mips_making.clear();
-        while let Some((copy, _)) = self.mips_release.pop_front() {
-            freed = freed.saturating_add(mip_tex_bytes(&copy));
-            destroy.push(copy);
-        }
-        // Clear cached bind groups so subsequent draws rebind to egui's base
-        // texture rather than holding views into destroyed mip copies.
-        let old_groups: Vec<_> = self.tex_groups.drain().collect();
-        if !old_groups.is_empty() {
-            egui_wgpu::prewarm::drop_gpu_later(old_groups);
-        }
-        if !destroy.is_empty() {
-            egui_wgpu::prewarm::destroy_later(destroy, ());
-            crate::gpu_health::note_vram_reclaimed("world gui effect mips", freed);
+    /// Whether `tex`'s mip copy was refused lately (`mips_refused`).
+    fn mip_refused(&mut self, tex: &wgpu::Texture) -> bool {
+        let frame = self.frame;
+        match self.mips_refused.get(tex) {
+            Some(at) if frame.saturating_sub(*at) < MIP_RETRY_FRAMES => true,
+            Some(_) => {
+                self.mips_refused.remove(tex);
+                false
+            }
+            None => false,
         }
     }
 
-    /// Evicts least-recently-used mipmap copies that have been idle for at
-    /// least ~2 seconds until `need` bytes fit within `world_gui_mips_budget()`.
-    /// Avoiding eviction of textures used in the last couple seconds prevents
-    /// frame-to-frame GPU allocation/destruction thrashing when the visible
-    /// working set exceeds the mip budget (overflow textures sample mip 0 directly).
-    fn evict_mips_for(&mut self, need: usize) {
-        const LRU_MIN_IDLE_FRAMES: u64 = 120;
-        let budget = crate::gpu_caps::world_gui_mips_budget();
-        if budget == 0 || budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
-            return;
+    /// Makes room under [`mip_budget`] for a copy of `bytes`: the copies
+    /// not used this frame go, least recently used first. False when it
+    /// still does not fit.
+    fn mip_room_for(&mut self, bytes: u64) -> bool {
+        let budget = mip_budget();
+        if bytes > budget {
+            return false;
         }
-        let target = budget.saturating_sub(need);
-        let cur = self.frame;
-        let mut candidates: Vec<(u64, usize, wgpu::Texture)> = self
-            .mips
-            .iter()
-            .filter(|(_, (_, _, used, _))| cur.saturating_sub(*used) >= LRU_MIN_IDLE_FRAMES)
-            .map(|(k, (copy, _, used, _))| (*used, mip_tex_bytes(copy), k.clone()))
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-        let mut used_bytes = self.mips_vram_bytes();
-        let mut freed = 0usize;
-        for (_, bytes, key) in candidates {
-            if used_bytes <= target {
+        let held = |mips: &std::collections::HashMap<wgpu::Texture, (wgpu::Texture, wgpu::TextureView, u64, TextureRevision)>| {
+            mips.values().map(|(c, ..)| mip_copy_bytes(c.size().width, c.size().height)).sum::<u64>()
+        };
+        if held(&self.mips) + bytes <= budget {
+            return true;
+        }
+        let frame = self.frame;
+        let mut by_age: Vec<(u64, wgpu::Texture)> =
+            self.mips.iter().filter(|(_, (_, _, used, _))| *used != frame).map(|(t, (_, _, used, _))| (*used, t.clone())).collect();
+        by_age.sort_by_key(|(used, _)| *used);
+        for (_, t) in by_age {
+            if held(&self.mips) + bytes <= budget {
                 break;
             }
-            if let Some((copy, ..)) = self.mips.remove(&key) {
-                self.tex_groups.retain(|_, (t, _, _)| *t != key);
-                self.mips_release.push_back((copy, true));
-                used_bytes = used_bytes.saturating_sub(bytes);
-                freed = freed.saturating_add(bytes);
+            if let Some((copy, view, ..)) = self.mips.remove(&t) {
+                let sampled = self.tex_groups.values().any(|(s, _, _)| *s == t);
+                self.tex_groups.retain(|_, (s, _, _)| *s != t);
+                egui_wgpu::prewarm::drop_later(view);
+                self.mips_release.push_back((copy, !sampled));
             }
         }
-        if freed > 0 {
-            crate::gpu_health::note_vram_reclaimed("world gui effect mips (LRU)", freed);
-        }
+        held(&self.mips) + bytes <= budget
     }
 
-    fn sync_oom_pressure(&mut self) {
-        let epoch = crate::gpu_health::oom_epoch();
-        if epoch != self.last_oom_epoch {
-            self.last_oom_epoch = epoch;
-            self.purge_mips();
-        }
-    }
-
-    fn mipped(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, revision: TextureRevision) -> wgpu::TextureView {
-        if crate::gpu_caps::world_gui_mips_budget() == 0 {
-            return tex.create_view(&Default::default());
-        }
+    /// Copy and downsample a texture when its uploaded contents change.
+    /// None when the device has no memory for the copy (`mips_refused`):
+    /// the caller samples egui's texture unmipped.
+    fn mipped(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, revision: TextureRevision) -> Option<wgpu::TextureView> {
         let frame = self.frame;
         let mut dirty = None;
         let reuse = if let Some((copy, view, used, last)) = self.mips.get_mut(tex) {
             *used = frame;
             if *last == revision {
-                return view.clone();
+                return Some(view.clone());
             }
             // The Context only tracks its latest delta. After skipped
             // revisions, refill the full copy to include every missed write.
@@ -2333,21 +1741,16 @@ impl WorldGuiPass {
         let mipped = if let Some((copy, _)) = &reuse {
             copy.clone()
         } else {
-            let need = mip_tex_bytes(tex);
-            if !crate::gpu_health::oom_seen() {
-                self.evict_mips_for(need);
-            }
-            if crate::gpu_health::oom_seen()
-                || self.mips_vram_bytes().saturating_add(need) > crate::gpu_caps::world_gui_mips_budget()
-            {
-                return tex.create_view(&Default::default());
+            if self.mip_refused(tex) {
+                return None;
             }
             // (a grown font atlas's copy is made ahead of time: mip_copy_key)
-            match egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height)) {
-                Some(t) => t,
-                None => {
-                    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                    let t = device.create_texture(&wgpu::TextureDescriptor {
+            let made = match egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height)) {
+                Some(t) => Some(t),
+                None if !self.mip_room_for(mip_copy_bytes(size.width, size.height)) => None,
+                None => try_create_texture(
+                    device,
+                    &wgpu::TextureDescriptor {
                         label: Some("world gui effect texture"),
                         size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
                         mip_level_count: levels,
@@ -2356,22 +1759,24 @@ impl WorldGuiPass {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
-                    });
-                    if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
-                        crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
-                        return tex.create_view(&Default::default());
-                    }
-                    t
+                    },
+                ),
+            };
+            match made {
+                Some(t) => t,
+                None => {
+                    self.mips_refused.insert(tex.clone(), frame);
+                    return None;
                 }
             }
         };
         draw_mips(device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler, tex, &mipped, dirty);
         if let Some((_, view)) = reuse {
-            return view;
+            return Some(view);
         }
         let view = mipped.create_view(&Default::default());
         self.mips.insert(tex.clone(), (mipped, view.clone(), frame, revision));
-        view
+        Some(view)
     }
 
     /// The world GUIs (`batches`) and, into the scene, the effects (`fx`),
@@ -2392,7 +1797,7 @@ impl WorldGuiPass {
         exposure: f32,
     ) -> Option<Upload> {
         let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
-        if !fx_any && batches.iter().all(GuiBatch::is_empty) {
+        if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
             return None;
         }
         let device = &rs.device;
@@ -2413,11 +1818,7 @@ impl WorldGuiPass {
         u.extend(f.vp.iter().flatten().copied());
         u.extend(f.cam);
         let mut amb = f.light[0];
-        amb[3] = if self.storage_buffers {
-            self.n_lights as f32
-        } else {
-            self.n_lights.min(crate::render::UNIFORM_MAX_LIGHTS as u32) as f32
-        };
+        amb[3] = self.n_lights as f32;
         u.extend(amb);
         u.extend(f.light[1]);
         u.extend(f.light[2]);
@@ -2427,17 +1828,17 @@ impl WorldGuiPass {
         let texture_groups = rustudio_core::bench::scope("fx_texture_groups");
         // A bind group per egui texture (and sampler).
         self.frame += 1;
-        self.sync_oom_pressure();
         // (effects' textures unused for a while are let go)
         let frame = self.frame;
         // (let-go copies and bind groups are freed on another thread:
         // freeing a large texture costs an integrated GPU's driver tens of
         // milliseconds)
         let gone_mips: Vec<_> = self.mips.extract_if(|_, (_, _, used, _)| frame - *used >= 600).collect();
+        self.mips_refused.retain(|_, at| frame.saturating_sub(*at) < MIP_RETRY_FRAMES);
         let egui = rs.renderer.read();
         let gone_groups: Vec<_> = self.tex_groups.extract_if(|_, (_, _, used)| frame - *used >= 600).collect();
         if !gone_groups.is_empty() {
-            egui_wgpu::prewarm::drop_gpu_later(gone_groups);
+            egui_wgpu::prewarm::drop_later(gone_groups);
         }
         // The mip copies are this pass's own: destroyed on the drop thread,
         // about 8 MB a frame (wgpu holds its device lock while the driver
@@ -2461,7 +1862,7 @@ impl WorldGuiPass {
             if destroy {
                 egui_wgpu::prewarm::destroy_later(vec![copy], ());
             } else {
-                egui_wgpu::prewarm::drop_gpu_later(copy);
+                egui_wgpu::prewarm::drop_later(copy);
             }
         }
         // (kept from frame to frame while egui's texture for the id is the
@@ -2475,8 +1876,8 @@ impl WorldGuiPass {
                     (t, Some(g))
                 }
             };
-            let mipped = tex.size().width.max(tex.size().height) > 1
-                && crate::gpu_caps::world_gui_mips_budget() > 0;
+            let mipped = this.can_mip_gpu
+                && tex.size().width.max(tex.size().height) > 1;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)
             } else if id == egui::TextureId::default() {
@@ -2488,77 +1889,86 @@ impl WorldGuiPass {
                 if *t == tex {
                     let bg = bg.clone();
                     let first = std::mem::replace(used, frame) != frame;
-                    if first && mipped {
+                    // (a group made while the copy was refused samples egui's
+                    // texture: made again, below, once a copy may fit)
+                    let remake = first && mipped && !this.mips.contains_key(&tex) && !this.mips_making.contains_key(&tex) && !this.mip_refused(&tex);
+                    if first && mipped && !remake {
                         this.mipped(device, encoder, &tex, revision);
                     }
-                    return Some(bg);
+                    if !remake {
+                        return Some(bg);
+                    }
                 }
             }
             // (a static image's mip copy is made on another thread the first
             // time it is drawn; until it is, it draws as an image still
             // loading does: not at all. Fixed-step runs make it here.)
-            if mipped
-                && revision == TextureRevision::Static
-                && !this.mips.contains_key(&tex)
-                && !rustudio_core::sim_clock::on()
-                && !crate::gpu_caps::single_context_backend(device)
-                && !crate::gpu_health::oom_seen()
-                && this.mips_vram_bytes().saturating_add(mip_tex_bytes(&tex))
-                    <= crate::gpu_caps::world_gui_mips_budget()
-            {
-                match this.mips_making.get(&tex).map(|rx| rx.try_recv()) {
-                    Some(Ok((copy, view))) => {
-                        this.mips_making.remove(&tex);
-                        this.mips.insert(tex.clone(), (copy, view, frame, revision));
-                    }
-                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return None,
-                    Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                        this.mips_making.remove(&tex);
-                    }
-                    None => {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let (device, queue) = (device.clone(), rs.queue.clone());
-                        let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
-                        let source = tex.clone();
-                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
-                            // (GPU objects drop before the hold: render_thread::quiesce)
-                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                            let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
-                            let size = source.size();
-                            let key = mip_copy_key(size.width, size.height);
-                            let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                            let copy = device.create_texture(&wgpu::TextureDescriptor {
-                                label: Some("world gui effect texture"),
-                                size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
-                                mip_level_count: key.mip_levels,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: key.format,
-                                usage: key.usage,
-                                view_formats: &[],
+            let mut mipped = mipped;
+            if !cfg!(target_os = "android") && mipped && revision == TextureRevision::Static && !this.mips.contains_key(&tex) && !rustudio_core::sim_clock::on() {
+                let size = tex.size();
+                if this.mip_refused(&tex) {
+                    mipped = false;
+                } else {
+                    match this.mips_making.get(&tex).map(|rx| rx.try_recv()) {
+                        Some(Ok(Some((copy, view)))) => {
+                            this.mips_making.remove(&tex);
+                            this.mips.insert(tex.clone(), (copy, view, frame, revision));
+                        }
+                        Some(Ok(None)) => {
+                            this.mips_making.remove(&tex);
+                            this.mips_refused.insert(tex.clone(), frame);
+                            mipped = false;
+                        }
+                        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return None,
+                        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                            this.mips_making.remove(&tex);
+                        }
+                        None if !this.mip_room_for(mip_copy_bytes(size.width, size.height)) => {
+                            this.mips_refused.insert(tex.clone(), frame);
+                            mipped = false;
+                        }
+                        None => {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let (device, queue) = (device.clone(), rs.queue.clone());
+                            let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
+                            let source = tex.clone();
+                            let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                                let size = source.size();
+                                let key = mip_copy_key(size.width, size.height);
+                                let Some(copy) = try_create_texture(
+                                    &device,
+                                    &wgpu::TextureDescriptor {
+                                        label: Some("world gui effect texture"),
+                                        size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
+                                        mip_level_count: key.mip_levels,
+                                        sample_count: 1,
+                                        dimension: wgpu::TextureDimension::D2,
+                                        format: key.format,
+                                        usage: key.usage,
+                                        view_formats: &[],
+                                    },
+                                ) else {
+                                    let _ = tx.send(None);
+                                    return;
+                                };
+                                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui mips") });
+                                draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None);
+                                queue.submit([enc.finish()]);
+                                let view = copy.create_view(&Default::default());
+                                let _ = tx.send(Some((copy, view)));
                             });
-                            if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
-                                crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
-                                return;
+                            if made.is_ok() {
+                                this.mips_making.insert(tex.clone(), rx);
+                                return None;
                             }
-                            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui mips") });
-                            draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None);
-                            queue.submit([enc.finish()]);
-                            let view = copy.create_view(&Default::default());
-                            let _ = tx.send((copy, view));
-                        });
-                        if made.is_ok() {
-                            this.mips_making.insert(tex.clone(), rx);
-                            return None;
                         }
                     }
                 }
             }
-            let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let (view, sampler) = if mipped {
-                (this.mipped(device, encoder, &tex, revision), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
-            } else {
-                (tex.create_view(&Default::default()), if wrap { &this.sampler_wrap } else { &this.sampler })
+            let mip_view = if mipped { this.mipped(device, encoder, &tex, revision) } else { None };
+            let (view, sampler) = match mip_view {
+                Some(view) => (view, if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip }),
+                None => (tex.create_view(&Default::default()), if wrap { &this.sampler_wrap } else { &this.sampler }),
             };
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("world gui texture"),
@@ -2568,49 +1978,14 @@ impl WorldGuiPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            if crate::gpu_caps::pop_error_scope(val).is_some() {
-                return Some(this.white.clone());
-            }
             this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
             Some(bg)
         };
-        // SurfaceGuis: the meshes new this frame staged into the kept buffer.
-        let mut surfaces = self.surface.prepare(batches, |slot, n| {
-            ensure_buf(device, slot, wgpu::BufferUsages::VERTEX, n * std::mem::size_of::<SurfaceVertex>()) / std::mem::size_of::<SurfaceVertex>()
-        });
-        let mut vertices = std::mem::take(&mut self.scratch_vertices);
-        let mut indices = std::mem::take(&mut self.scratch_indices);
-        let mut draws = std::mem::take(&mut self.scratch_draws);
-        vertices.clear();
-        indices.clear();
-        draws.clear();
-        // (the texture of the last draw when it is a SurfaceGui's: runs of
-        // several GUIs with one texture are one draw)
-        let mut surface_texture = None;
+        let mut vertices: Vec<GuiVertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut draws: Vec<(Kind, wgpu::BindGroup, u32, u32)> = Vec::new();
         for b in batches {
             let Some(id) = b.texture else { continue };
-            if let Some(run) = &b.surface {
-                if !surfaces {
-                    continue;
-                }
-                let start = indices.len() as u32;
-                self.surface.indices(run, &mut indices);
-                let end = indices.len() as u32;
-                if end == start {
-                    continue;
-                }
-                if let Some(last) = draws.last_mut().filter(|d| d.0 == Kind::Surface && d.3 == start && surface_texture == Some((id, b.wrap))) {
-                    last.3 = end;
-                    continue;
-                }
-                let Some(bg) = group(self, id, b.wrap) else {
-                    indices.truncate(start as usize);
-                    continue;
-                };
-                draws.push((Kind::Surface, bg, start, end));
-                surface_texture = Some((id, b.wrap));
-                continue;
-            }
             if b.indices.is_empty() {
                 continue;
             }
@@ -2620,180 +1995,47 @@ impl WorldGuiPass {
             vertices.extend_from_slice(&b.vertices);
             indices.extend(b.indices.iter().map(|i| base + i));
             draws.push((Kind::Gui, bg, start, indices.len() as u32));
-            surface_texture = None;
         }
         // Effects after the world GUIs, far to near. (An untextured effect
         // reads egui's white texel: a 1×1 white texture, not the font
         // atlas, whose mips would be refilled every frame for it.)
         for d in &f.draws {
-            let bg = if d.texture == egui::TextureId::default() { Some(self.white.clone()) } else { group(self, d.texture, d.wrap) };
+            let bg = if d.texture == egui::TextureId::default() {
+                Some(self.white.clone())
+            } else if d.texture == FX_FALLBACK_PUFF {
+                Some(self.fallback_puff.clone())
+            } else if d.texture == FX_FALLBACK_SPARKLES {
+                Some(self.fallback_sparkles.clone())
+            } else {
+                group(self, d.texture, d.wrap)
+            };
             let Some(bg) = bg else { continue };
             let kind = match d.kind {
                 FxKind::Strip => Kind::Strip,
                 FxKind::Particles => Kind::Particles,
                 FxKind::Sparkles => Kind::Sparkles,
-                FxKind::CurveAdd => Kind::CurveAdd,
-                FxKind::CurveCrazy => Kind::CurveCrazy,
-                FxKind::CurveModulate => Kind::CurveModulate,
             };
             draws.push((kind, bg, d.start, d.end));
         }
         drop(texture_groups);
         drop(egui);
-        self.scratch_vertices = vertices;
-        self.scratch_indices = indices;
-        self.scratch_draws = draws;
-        if self.scratch_draws.is_empty() {
+        if draws.is_empty() {
             return None;
         }
-        // Size all vertex/index/storage buffers BEFORE touching `self.staging`,
-        // so an OutOfMemory abort never leaves unfinished staging chunks or
-        // invalid buffer copies in `encoder`. If any buffer cannot fit the full
-        // frame under tight VRAM, clamp only that buffer's draws instead of
-        // dropping every particle emitter, beam, trail, and world GUI.
-        let st = wgpu::BufferUsages::STORAGE;
-        let (v, i) = (wgpu::BufferUsages::VERTEX, wgpu::BufferUsages::INDEX);
-        let pad = [FxGlass::default()];
-        let mut uniform_glass = [FxGlass::default(); UNIFORM_MAX_GLASS];
-        let mut uniform_glass_idx = [0u32; UNIFORM_MAX_GLASS_IDX];
-        let (raw_glass, raw_glass_idx): (&[u8], &[u8]) = if self.storage_buffers {
-            (
-                bytemuck::cast_slice(if f.glass.is_empty() { &pad } else { &f.glass }),
-                bytemuck::cast_slice(if f.glass_idx.is_empty() { &[0u32][..] } else { &f.glass_idx }),
-            )
-        } else {
-            let n_glass = f.glass.len().min(UNIFORM_MAX_GLASS);
-            uniform_glass[..n_glass].copy_from_slice(&f.glass[..n_glass]);
-            let n_idx = f.glass_idx.len().min(UNIFORM_MAX_GLASS_IDX);
-            uniform_glass_idx[..n_idx].copy_from_slice(&f.glass_idx[..n_idx]);
-            (
-                bytemuck::cast_slice(&uniform_glass),
-                bytemuck::cast_slice(&uniform_glass_idx),
-            )
-        };
-        let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap) = {
-            let [g0, g1] = &mut self.glass;
-            let [b0, b1, b2, b3, b4] = &mut self.bufs;
-            let (g0_cap, g1_cap) = if self.storage_buffers {
-                (
-                    ensure_buf(device, g0, st, raw_glass.len()),
-                    ensure_buf(device, g1, st, raw_glass_idx.len()),
-                )
-            } else {
-                (
-                    ensure_fixed_uniform_buf(device, g0, raw_glass.len()),
-                    ensure_fixed_uniform_buf(device, g1, raw_glass_idx.len()),
-                )
-            };
-            let (b0_cap, b1_cap) = if self.scratch_indices.is_empty() {
-                (0, 0)
-            } else {
-                (
-                    ensure_buf(device, b0, v, std::mem::size_of_val(self.scratch_vertices.as_slice())),
-                    ensure_buf(device, b1, i, std::mem::size_of_val(self.scratch_indices.as_slice())),
-                )
-            };
-            let b2_cap = ensure_buf(device, b2, v, std::mem::size_of_val(f.strips.as_slice()));
-            let b3_cap = ensure_buf(device, b3, i, std::mem::size_of_val(f.indices.as_slice()));
-            let b4_cap = ensure_buf(device, b4, v, std::mem::size_of_val(f.particles.as_slice()));
-            (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap)
-        };
-        let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
-        let min_g1 = if self.storage_buffers { std::mem::size_of::<u32>() } else { raw_glass_idx.len() };
-        if g0_cap < min_g0 || g1_cap < min_g1 {
-            self.scratch_draws.clear();
-            return None;
-        }
-        let place_bytes: &[u8] = bytemuck::cast_slice(&self.surface.places);
-        if surfaces && (self.places.size() as usize) < place_bytes.len() {
-            let mut grown = None;
-            ensure_buf(device, &mut grown, st, place_bytes.len());
-            match grown {
-                Some(b) if b.size() as usize >= place_bytes.len() => self.places = b,
-                _ => surfaces = false,
-            }
-        }
-        let glass_bytes: &[u8] = if raw_glass.len() <= g0_cap && raw_glass_idx.len() <= g1_cap {
-            raw_glass
-        } else {
-            bytemuck::cast_slice(&pad)
-        };
-        let glass_idx_bytes: &[u8] = if raw_glass.len() <= g0_cap && raw_glass_idx.len() <= g1_cap {
-            raw_glass_idx
-        } else {
-            bytemuck::cast_slice(&[0u32][..])
-        };
-        let gui_v_count = (b0_cap / std::mem::size_of::<GuiVertex>()).min(self.scratch_vertices.len());
-        let gui_i_count = (b1_cap / std::mem::size_of::<u32>()).min(self.scratch_indices.len());
-        let strip_v_count = (b2_cap / std::mem::size_of::<FxVertex>()).min(f.strips.len());
-        let strip_i_count = (b3_cap / std::mem::size_of::<u32>()).min(f.indices.len());
-        let part_count = (b4_cap / std::mem::size_of::<FxParticle>()).min(f.particles.len());
-
-        // Clamp/filter draw ranges to uploaded buffer bounds so out-of-bounds
-        // GPU draws can never happen even under severe VRAM pressure.
-        let vertices_len = self.scratch_vertices.len();
-        let scratch_indices = &self.scratch_indices;
-        self.scratch_draws.retain_mut(|(kind, _, start, end)| match kind {
-            Kind::Gui => {
-                if *end as usize > gui_i_count {
-                    return false;
-                }
-                if gui_v_count < vertices_len {
-                    scratch_indices[*start as usize..*end as usize].iter().all(|&idx| (idx as usize) < gui_v_count)
-                } else {
-                    true
-                }
-            }
-            Kind::Surface => surfaces && *end as usize <= gui_i_count,
-            Kind::Strip => {
-                if *end as usize > strip_i_count {
-                    return false;
-                }
-                if strip_v_count < f.strips.len() {
-                    f.indices[*start as usize..*end as usize].iter().all(|&idx| (idx as usize) < strip_v_count)
-                } else {
-                    true
-                }
-            }
-            Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
-                *end = (*end).min(part_count as u32);
-                *start < *end
-            }
-        });
-        if self.scratch_draws.is_empty() {
-            return None;
-        }
-        // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
-        // `Validation failure.` when a `StagingBelt` encodes multiple
-        // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
-        // chunk and schedules `map_buffer_on_submit`. Use `queue.write_buffer`
-        // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
-        let direct_queue = cfg!(target_arch = "wasm32");
-        let queue = &rs.queue;
-        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else {
-            self.scratch_draws.clear();
-            return None;
-        };
-        let vert_bytes: &[u8] = bytemuck::cast_slice(&self.scratch_vertices[..gui_v_count]);
-        let idx_bytes: &[u8] = bytemuck::cast_slice(&self.scratch_indices[..gui_i_count]);
-        let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
-        let strip_idx_bytes: &[u8] = bytemuck::cast_slice(&f.indices[..strip_i_count]);
-        let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
         {
             let _scope = rustudio_core::bench::scope("fx_tone_write");
-            stage(&mut self.staging, queue, direct_queue, &self.tone_buf, encoder, bytemuck::cast_slice(&u));
+            stage(&rs.queue, &self.tone_buf, bytemuck::cast_slice(&u));
         }
         let glass_upload = rustudio_core::bench::scope("fx_glass_upload");
-        // (storage bindings can't be empty)
-        if !glass_bytes.is_empty() {
-            stage(&mut self.staging, queue, direct_queue, g0, encoder, glass_bytes);
-        }
-        if !glass_idx_bytes.is_empty() {
-            stage(&mut self.staging, queue, direct_queue, g1, encoder, glass_idx_bytes);
-        }
+        let st = wgpu::BufferUsages::STORAGE;
+        let pad = [FxGlass::default()];
+        let [g0, g1] = &mut self.glass;
+        fill(device, &rs.queue, g0, st, bytemuck::cast_slice(if f.glass.is_empty() { &pad } else { &f.glass }));
+        fill(device, &rs.queue, g1, st, bytemuck::cast_slice(if f.glass_idx.is_empty() { &[0u32][..] } else { &f.glass_idx }));
+        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
         drop(glass_upload);
         let views = [depth, &self.sun_atlas, &self.sun_grid];
-        let buffers = [&self.lights, g0, g1, &self.places];
+        let buffers = [&self.lights, g0, g1];
         let depth_bg = {
             let _bind = rustudio_core::bench::scope("fx_depth_binding");
             if self.depth_binding.as_ref().is_none_or(|cached| {
@@ -2802,124 +2044,72 @@ impl WorldGuiPass {
                 self.depth_binding = Some(DepthBinding {
                     views: views.map(Clone::clone),
                     buffers: buffers.map(Clone::clone),
-                    group: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("world gui depth"),
-                        layout: &self.depth_bgl,
-                        entries: &[
+                    group: {
+                        let mut entries = vec![
                             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
                             wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_atlas) },
                             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sun_sampler) },
                             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sun_grid) },
-                            wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
-                        ],
-                    }),
+                        ];
+                        if self.has_vertex_ssbo {
+                            entries.extend([
+                                wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
+                            ]);
+                        }
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("world gui depth"),
+                            layout: &self.depth_bgl,
+                            entries: &entries,
+                        })
+                    },
                 });
             }
             self.depth_binding.as_ref().expect("depth bindings initialized").group.clone()
         };
         let _buffers = rustudio_core::bench::scope("fx_draw_buffer_upload");
-        let [b0, b1, b2, b3, b4] = &self.bufs;
-        if !self.scratch_indices.is_empty() {
+        let (v, i) = (wgpu::BufferUsages::VERTEX, wgpu::BufferUsages::INDEX);
+        let [b0, b1, b2, b3, b4] = &mut self.bufs;
+        if !indices.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_world_mesh_upload");
-            fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
-            fill_existing(&mut self.staging, queue, direct_queue, encoder, b1, idx_bytes);
+            fill(device, &rs.queue, b0, v, bytemuck::cast_slice(&vertices));
+            fill(device, &rs.queue, b1, i, bytemuck::cast_slice(&indices));
         }
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
-        fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
-        if !self.surface.pending.is_empty() {
-            let _upload = rustudio_core::bench::scope("gui_surface_upload");
-            rustudio_core::bench::add("count: gui_surface_new_verts", self.surface.pending.len() as f64, 1);
-            let data: &[u8] = bytemuck::cast_slice(&self.surface.pending);
-            if let (Some(buf), Some(size)) = (&self.surface.buf, wgpu::BufferSize::new(data.len() as u64)) {
-                let at = (self.surface.write_at * std::mem::size_of::<SurfaceVertex>()) as u64;
-                if direct_queue {
-                    queue.write_buffer(buf, at, data);
-                } else {
-                    self.staging.write_buffer(encoder, buf, at, size).copy_from_slice(data);
-                }
-                self.surface.flushed();
-            }
-        }
-        if surfaces {
-            stage(&mut self.staging, queue, direct_queue, &self.places, encoder, bytemuck::cast_slice(&self.surface.places));
-        }
-        if !direct_queue {
-            self.staging.finish_and_recall_on_submit(encoder);
-        }
-        Some(Upload { depth_bg })
+        fill(device, &rs.queue, b2, v, bytemuck::cast_slice(&f.strips));
+        fill(device, &rs.queue, b3, i, bytemuck::cast_slice(&f.indices));
+        fill(device, &rs.queue, b4, v, bytemuck::cast_slice(&f.particles));
+        Some(Upload { depth_bg, draws })
     }
 
-    fn clear_scratch(&mut self) {
-        const MAX_VERTS_CAP: usize = 131_072;
-        const MAX_INDICES_CAP: usize = 262_144;
-        const MAX_DRAWS_CAP: usize = 4_096;
-        self.scratch_draws.clear();
-        if self.scratch_draws.capacity() > MAX_DRAWS_CAP {
-            self.scratch_draws.shrink_to(MAX_DRAWS_CAP);
-        }
-        self.scratch_vertices.clear();
-        if self.scratch_vertices.capacity() > MAX_VERTS_CAP {
-            self.scratch_vertices.shrink_to(MAX_VERTS_CAP);
-        }
-        self.scratch_indices.clear();
-        if self.scratch_indices.capacity() > MAX_INDICES_CAP {
-            self.scratch_indices.shrink_to(MAX_INDICES_CAP);
-        }
-    }
-
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 8], up: &Upload) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, gui: &wgpu::RenderPipeline, up: &Upload) {
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
-        for (kind, bg, start, end) in &self.scratch_draws {
+        for (kind, bg, start, end) in &up.draws {
             if bound != Some(*kind) {
                 let [b0, b1, b2, b3, b4] = &self.bufs;
                 match kind {
                     Kind::Gui => {
                         let (Some(vb), Some(ib)) = (b0, b1) else { continue };
-                        pass.set_pipeline(pipes[0]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    }
-                    Kind::Surface => {
-                        let (Some(vb), Some(ib)) = (&self.surface.buf, b1) else { continue };
-                        pass.set_pipeline(pipes[4]);
+                        pass.set_pipeline(gui);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
                     Kind::Strip => {
                         let (Some(vb), Some(ib)) = (b2, b3) else { continue };
-                        pass.set_pipeline(pipes[1]);
+                        pass.set_pipeline(&self.strip_pipeline);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
                     Kind::Particles => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[2]);
+                        pass.set_pipeline(&self.particle_pipeline);
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     Kind::Sparkles => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[3]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                    }
-                    Kind::CurveAdd => {
-                        let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[5]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                    }
-                    Kind::CurveCrazy => {
-                        let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[6]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                    }
-                    Kind::CurveModulate => {
-                        let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[7]);
+                        pass.set_pipeline(&self.sparkles_pipeline);
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                 }
@@ -2927,16 +2117,12 @@ impl WorldGuiPass {
             }
             pass.set_bind_group(1, bg, &[]);
             let tris = match kind {
-                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
-                    2 * (end - start)
-                }
+                Kind::Particles | Kind::Sparkles => 2 * (end - start),
                 _ => (end - start) / 3,
             };
             rustudio_core::bench::perf::draw(rustudio_core::bench::perf::UI3D, 1, tris as u64);
             match kind {
-                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
-                    pass.draw(0..6, *start..*end)
-                }
+                Kind::Particles | Kind::Sparkles => pass.draw(0..6, *start..*end),
                 _ => pass.draw_indexed(*start..*end, 0, 0..1),
             }
         }
@@ -2955,6 +2141,9 @@ impl WorldGuiPass {
         fog: [f32; 4],
         fog_rgb: [f32; 3],
     ) {
+        if batches.is_empty() {
+            return;
+        }
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui") });
         let Some(up) = self.upload(rs, &mut enc, depth, batches, None, tone_curve, fog, fog_rgb, 1.0) else { return };
         {
@@ -2971,32 +2160,21 @@ impl WorldGuiPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.record(
-                &mut pass,
-                [
-                    &self.pipeline,
-                    &self.strip_pipeline,
-                    &self.particle_pipeline,
-                    &self.sparkles_pipeline,
-                    &self.surface_pipelines[0],
-                    &self.curve_add_pipeline,
-                    &self.curve_crazy_pipeline,
-                    &self.curve_modulate_pipeline,
-                ],
-                &up,
-            );
+            self.record(&mut pass, &self.pipeline, &up);
         }
-        self.clear_scratch();
-        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
+        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc.finish()]);
     }
 
-    /// Draws world GUIs and effects directly into the scene's R10G10B10A2
-    /// sqrt-encoded buffer `hdr` (before postprocessing), recorded into `enc`.
+    /// Draws world GUIs and effects into the scene's HDR image `hdr`
+    /// (linear light, before postprocessing), blended in the
+    /// square root of linear light as Studio blends them: the image is
+    /// copied into that space, the effects drawn over it far to near, and
+    /// squared back. False when there were none (the view needn't be
+    /// finished again).
     #[allow(clippy::too_many_arguments)]
-    pub fn effects(
+    pub fn effects_cmd(
         &mut self,
         rs: &egui_wgpu::RenderState,
-        enc: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         size: [u32; 2],
         depth: &wgpu::TextureView,
@@ -3006,148 +2184,119 @@ impl WorldGuiPass {
         fog: [f32; 4],
         fog_rgb: [f32; 3],
         exposure: f32,
-    ) {
-        let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
-        if !fx_any && batches.iter().all(GuiBatch::is_empty) {
-            return;
+    ) -> Option<wgpu::CommandBuffer> {
+        if batches.is_empty() && fx.is_none_or(|f| f.draws.is_empty()) {
+            return None;
         }
-        let _ = size;
-        self.sync_oom_pressure();
+        let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui effects") });
         let up = {
             let _b = rustudio_core::bench::scope("fx_upload");
-            self.upload(rs, enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
+            self.upload(rs, &mut enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
         };
-        let Some(up) = up else { return };
+        let up = up?;
         let _b = rustudio_core::bench::scope("fx_encode");
-        // The main scene target (`hdr`) is already Studio's R10G10B10A2_UNORM
-        // sqrt-encoded buffer, so world GUIs and effects blend directly into it
-        // with zero intermediate texture VRAM or encode/decode passes.
-        {
+        let device = &rs.device;
+        if size[0] == 0 || size[1] == 0 { return None; }
+        if self.fx_tex.as_ref().is_none_or(|(s, _)| *s != size) {
+            let view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("world gui effects buffer"),
+                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FX_BUF_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            self.fx_tex = Some((size, view));
+            self.fx_bgs = None;
+        }
+        let &(fx_size, ref buf) = self.fx_tex.as_ref()?;
+        let need_bgs = self
+            .fx_bgs
+            .as_ref()
+            .is_none_or(|(hs, fs, hv, _, _)| *hs != size || *fs != fx_size || hv != hdr);
+        if need_bgs {
+            let source = |v: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("world gui effects buffer"),
+                    layout: &self.fx_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
+                        wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf.as_entire_binding() },
+                    ],
+                })
+            };
+            let bgs = (size, fx_size, hdr.clone(), source(hdr), source(buf));
+            self.fx_bgs = Some(bgs);
+        }
+        let (_, buf) = self.fx_tex.as_ref()?;
+        let (_, _, _, from_hdr, from_buf) = self.fx_bgs.as_ref()?;
+        let mut step = |label: &str, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, f: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("effects"),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: hdr,
+                    view,
                     resolve_target: None,
                     depth_slice: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.record(
-                &mut pass,
-                [
-                    &self.fx_pipeline,
-                    &self.strip_pipeline,
-                    &self.particle_pipeline,
-                    &self.sparkles_pipeline,
-                    &self.surface_pipelines[1],
-                    &self.curve_add_pipeline,
-                    &self.curve_crazy_pipeline,
-                    &self.curve_modulate_pipeline,
-                ],
-                &up,
-            );
-        }
-        self.clear_scratch();
-        crate::gpu_timing::mark(enc, "gpu: world gui effects");
+            f(&mut pass);
+        };
+        // Merge `effects in` + `effects` into ONE render pass targeting `buf` so `fx_tex`
+        // stays in Mali/Adreno on-chip tile memory (saves ~20.6 MB/frame DRAM Store+Load).
+        step("effects in+draw", buf, wgpu::LoadOp::Clear(wgpu::Color::BLACK), &mut |p| {
+            p.set_pipeline(&self.fx_in);
+            p.set_bind_group(0, from_hdr, &[]);
+            p.draw(0..3, 0..1);
+            self.record(p, &self.fx_pipeline, &up);
+        });
+        step("effects out", hdr, wgpu::LoadOp::Clear(wgpu::Color::BLACK), &mut |p| {
+            p.set_pipeline(&self.fx_out);
+            p.set_bind_group(0, from_buf, &[]);
+            p.draw(0..3, 0..1);
+        });
+        drop(step);
+        let commands = {
+            let _b = rustudio_core::bench::scope("fx_finish");
+            enc.finish()
+        };
+        Some(commands)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn effects(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        hdr: &wgpu::TextureView,
+        size: [u32; 2],
+        depth: &wgpu::TextureView,
+        batches: &[GuiBatch],
+        fx: Option<&FxFrame>,
+        tone_curve: Option<[f32; 5]>,
+        fog: [f32; 4],
+        fog_rgb: [f32; 3],
+        exposure: f32,
+    ) -> bool {
+        let Some(commands) = self.effects_cmd(rs, hdr, size, depth, batches, fx, tone_curve, fog, fog_rgb, exposure) else {
+            return false;
+        };
+        let _b = rustudio_core::bench::scope("fx_submit");
+        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui effects", [commands]);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{mip_dirty_rect, push_surface, GuiBatch, SurfacePlace, SurfaceStore};
-    use egui::epaint::{Mesh, Vertex};
-    use rbx_dom_weak::types::Ref;
-    use std::sync::Arc;
-
-    fn fan(n: usize, texture: u64) -> Arc<Mesh> {
-        let mut m = Mesh::with_texture(egui::TextureId::Managed(texture));
-        for i in 0..n {
-            m.vertices.push(Vertex { pos: egui::pos2(i as f32, texture as f32), uv: egui::pos2(0.5, 0.5), color: egui::Color32::WHITE });
-        }
-        for i in 1..n as u32 - 1 {
-            m.indices.extend([0, i, i + 1]);
-        }
-        Arc::new(m)
-    }
-
-    /// A SurfaceGui's kept meshes are uploaded the first frame they are
-    /// drawn, once per GUI, and drawn from there with nothing uploaded; a
-    /// frame that draws nothing leaves its new vertices for the next one;
-    /// a full buffer starts over with the frame's meshes alone.
-    #[test]
-    fn kept_surface_meshes_are_uploaded_once() {
-        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
-        let a = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
-        let b = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
-        let place = |k: f32| SurfacePlace { clip: [[k; 4]; 3], rel: [[k; 4]; 3] };
-        let frame = |list: &[(Ref, f32, &Arc<Mesh>)]| {
-            let mut out = Vec::new();
-            for (root, k, m) in list {
-                push_surface(&mut out, *root, place(*k), Arc::clone(m));
-            }
-            out
-        };
-        let indices = |store: &SurfaceStore, batches: &[GuiBatch]| {
-            let mut out = Vec::new();
-            for g in batches {
-                store.indices(g.surface.as_ref().expect("surface"), &mut out);
-            }
-            out
-        };
-        let (m1, m2, m3) = (fan(4, 1), fan(6, 1), fan(5, 2));
-        let mut store = SurfaceStore::default();
-        let mut allocs = Vec::new();
-        // Every mesh new; m1, drawn by both GUIs, kept once for each.
-        let f1 = frame(&[(a, 1.0, &m1), (a, 1.0, &m2), (b, 2.0, &m3), (b, 2.0, &m1)]);
-        assert_eq!(f1.len(), 3);
-        assert!(store.prepare(&f1, |_, n| {
-            allocs.push(n);
-            n
-        }));
-        assert_eq!(allocs, [1 << 16]);
-        assert_eq!((store.write_at, store.pending.len()), (0, 19));
-        assert_eq!(store.places, [place(1.0), place(2.0)]);
-        let first = indices(&store, &f1);
-        let want: Vec<([f32; 2], u32)> = f1
-            .iter()
-            .flat_map(|g| {
-                let s = g.surface.as_ref().unwrap();
-                let slot = u32::from(s.root == b);
-                s.meshes.iter().flat_map(move |m| m.indices.iter().map(move |&i| ([m.vertices[i as usize].pos.x, m.vertices[i as usize].pos.y], slot)))
-            })
-            .collect();
-        let got: Vec<([f32; 2], u32)> = first.iter().map(|&i| (store.pending[i as usize].pos, store.pending[i as usize].slot)).collect();
-        assert_eq!(got, want);
-        store.flushed();
-        // The same meshes, moved: nothing to upload, the same indices.
-        let f2 = frame(&[(a, 3.0, &m1), (a, 3.0, &m2), (b, 2.0, &m3), (b, 2.0, &m1)]);
-        assert!(store.prepare(&f2, |_, _| unreachable!()));
-        assert!(store.pending.is_empty());
-        assert_eq!(indices(&store, &f2), first);
-        assert_eq!(store.places[0], place(3.0));
-        // New meshes go after the kept ones; a frame that drew nothing
-        // (not flushed) leaves its vertices to the next.
-        let (m4, m5) = (fan(7, 1), fan(3, 1));
-        assert!(store.prepare(&frame(&[(a, 1.0, &m1), (a, 1.0, &m4)]), |_, _| unreachable!()));
-        assert_eq!((store.write_at, store.pending.len()), (19, 7));
-        assert!(store.prepare(&frame(&[(a, 1.0, &m5)]), |_, _| unreachable!()));
-        assert_eq!((store.write_at, store.pending.len()), (19, 10));
-        store.flushed();
-        // Full: the frame's meshes alone, from the start.
-        let big = fan(70_000, 1);
-        allocs.clear();
-        assert!(store.prepare(&frame(&[(b, 1.0, &m3), (a, 1.0, &big)]), |_, n| {
-            allocs.push(n);
-            n
-        }));
-        assert_eq!(allocs, [(2 * 70_005usize).next_power_of_two()]);
-        assert_eq!((store.write_at, store.pending.len()), (0, 70_005));
-        assert_eq!((store.pending[0].slot, store.pending[5].slot), (0, 1));
-    }
+    use super::mip_dirty_rect;
 
     #[test]
     fn partial_mips_cover_every_bilinear_tap_of_the_dirty_texel() {
@@ -3168,33 +2317,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn curve_add_shader_validates() {
-        use egui_wgpu::wgpu;
-        let base = super::SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
-        let src = format!(
-            "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{base}",
-            rustudio_core::mech::EVSM_POS_EXP,
-            rustudio_core::mech::EVSM_NEG_EXP,
-            rustudio_core::mech::EVSM_SHADOW_BIAS,
-            rustudio_core::mech::EVSM_BLEED_CUT,
-            super::fx_constants(),
-        );
-        let module = wgpu::naga::front::wgsl::parse_str(&src)
-            .unwrap_or_else(|e| panic!("world_gui WGSL parse failed: {}", e.emit_to_string(&src)));
-        let _info = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("world_gui WGSL validation failed");
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_add"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_add"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_crazy"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_crazy"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_modulate"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_modulate"));
     }
 }

@@ -49,10 +49,7 @@ fn op_name(op: &RepOp) -> &'static str {
         RepOp::Reparent { .. } => "reparent",
         RepOp::Presence { .. } => "presence",
         RepOp::Event { .. } => "event",
-        RepOp::Ping(_) => "ping",
         RepOp::Unhandled { .. } => "unhandled",
-        RepOp::StreamInfo { .. } => "stream_info",
-        RepOp::StreamRegions(_) => "stream_regions",
         RepOp::NetAsset { .. } => "net_asset",
         RepOp::Terrain { .. } => "terrain",
         RepOp::Services(_) => "services",
@@ -233,18 +230,6 @@ fn replay(
         if m.is_empty() {
             continue;
         }
-        let unwrapped;
-        let m: &[u8] = if m[0] == packet_id::COMPRESSED {
-            match rustudio_net::replicator::decompress_packet(&m[1..]) {
-                Ok(inner) => {
-                    unwrapped = inner;
-                    &unwrapped
-                }
-                Err(_) => m,
-            }
-        } else {
-            m
-        };
         let pid = m[0];
         if pid == packet_id::NEW_SCHEMA {
             schema = Some(m.to_vec());
@@ -511,8 +496,11 @@ fn apply_terrain_chunks(
                         for dz in 0..scale {
                             let local = [bx + dx, by + dy, bz + dz];
                             if chunk.boxes.is_empty()
-                                || chunk.boxes.iter().any(|(min, max)| {
-                                    (0..3).all(|a| (i32::from(min[a])..i32::from(max[a])).contains(&local[a]))
+                                || chunk.boxes.iter().any(|(offset, extent)| {
+                                    (0..3).all(|a| {
+                                        let s = i32::from(offset[a]);
+                                        (s..s + i32::from(extent[a])).contains(&local[a])
+                                    })
                                 })
                             {
                                 let pos = [

@@ -6,29 +6,27 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ureq = { version = "3", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 sha2 = "0.10"
 md-5 = "0.10"
 base64 = "0.23"
-flate2 = "1"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ureq = { version = "3", features = ["json"] }
 dirs = "6"
-
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
-keyring = "4"
-
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+flate2 = "1"
+# The OS's roots where there are any, plus Mozilla's: Android keeps its CA
+# store in a form rustls-native-certs can't read (no OpenSSL directory),
+# which left the MessagingService socket with no roots at all.
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# The login keyring. keyring 4's facade covers macOS, Windows and the
+# Secret Service; it has no Android store (Entry::new fails there), so
+# Android goes straight to keyring-core with the Android Keystore store
+# (src/store.rs).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = "4"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = "0.3"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Storage", "Window"] }
+[target.'cfg(target_os = "android")'.dependencies]
+keyring-core = "1"
+android-native-keyring-store = "1"

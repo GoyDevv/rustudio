@@ -5,7 +5,7 @@
 //! game script may touch (Security None).
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -26,15 +26,6 @@ impl Kind {
     }
 }
 
-/// A member's api-dump `ThreadSafety` (missing: Unsafe).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ThreadSafety {
-    #[default]
-    Unsafe,
-    ReadSafe,
-    Safe,
-}
-
 #[derive(Clone, Debug)]
 pub struct Member {
     pub kind: Kind,
@@ -43,24 +34,16 @@ pub struct Member {
     /// Saved in place files (Serialization.CanLoad): the value a script reads
     /// is the stored one. Not saved = the engine works it out at run time.
     pub can_load: bool,
-    pub can_save: bool,
     pub read_only: bool,
-    pub not_replicated: bool,
     pub deprecated: bool,
     /// The Properties panel's category ("Appearance", "Data"...).
     pub category: String,
     /// Tagged Hidden or NotBrowsable: never listed in Properties.
     pub hidden: bool,
-    /// For Class-typed (`Variant::Ref`) properties, the expected Roblox class
-    /// (e.g. "Attachment", "BasePart", "Instance").
-    pub value_class: Option<String>,
-    /// Raw `(Category, Name)` from `ValueType` in the API dump
-    /// (e.g. `("DataType", "Color3")`, `("Primitive", "bool")`, `("Enum", "Material")`).
-    pub value_type: Option<(String, String)>,
-    /// `"SimulationAccess": true`: usable inside BindToSimulation /
-    /// BindToAnimation callbacks under Server Authority.
-    pub simulation_access: bool,
-    pub thread_safety: ThreadSafety,
+    /// API dump ValueType category ("Primitive", "DataType", "Enum", "Class").
+    pub value_type_category: String,
+    /// API dump ValueType name (e.g. "Color3", "GradientType", "float").
+    pub value_type_name: String,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +54,7 @@ pub struct Class {
     pub order: Vec<String>,
     pub creatable: bool,
     pub service: bool,
+    pub not_replicated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,179 +70,261 @@ pub struct Api {
     pub enums: HashMap<String, Vec<(String, u32)>>,
 }
 
-impl Api {
-    /// Expected class for a Class-typed (`Variant::Ref`) property on `class`
-    /// (walking its superclass chain).
-    pub fn prop_value_class(&self, class: &str, prop: &str) -> Option<&str> {
-        let mut cur = Some(class);
-        while let Some(name) = cur {
-            let c = self.classes.get(name)?;
-            if let Some(m) = c.members.get(prop) {
-                if m.kind == Kind::Property {
-                    return m.value_class.as_deref();
-                }
-            }
-            cur = c.superclass.as_deref();
-        }
-        None
-    }
-}
-
 fn dump_path() -> std::path::PathBuf {
     std::env::var_os("RUSTUDIO_API_DUMP")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| crate::paths::resource("api-dump.json"))
 }
 
-/// The workspace's api-dump.json as it was at build time (build.rs).
-const BUILT_IN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api-dump.json.gz"));
+static API: OnceLock<Api> = OnceLock::new();
 
-fn built_in() -> Option<String> {
-    use std::io::Read as _;
-    let mut out = String::new();
-    flate2::read::GzDecoder::new(BUILT_IN).read_to_string(&mut out).ok()?;
-    Some(out)
+/// True once the reflection API dump has finished parsing.
+pub fn is_loaded() -> bool {
+    API.get().is_some()
 }
 
-/// The dump at `path`, else the built-in copy. A binary whose source tree
-/// is not on the machine it runs on (built on a build host or from a git
-/// dependency, as rustudio-client is) had no dump before the built-in copy:
-/// scripts then lost the dump's LegacyNames (`Enum.Font.GothamSemibold` is
-/// GothamMedium) and the member check that makes `module.source` a child
-/// named "source" rather than the Source property.
-fn read_dump(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().or_else(built_in)
-}
-
-/// The dump's JSON text: `RUSTUDIO_API_DUMP`, else api-dump.json beside the
-/// executable or in the source tree, else the copy built in.
-pub fn dump_text() -> Option<String> {
-    read_dump(&dump_path())
-}
-
-/// The dump, parsed once.
+/// The dump, parsed once when available. Never permanently latches `None` if
+/// called before Android finishes unpacking `assets/api-dump.json`.
 pub fn get() -> Option<&'static Api> {
-    static API: LazyLock<Option<Api>> = LazyLock::new(|| parse(&dump_text()?));
-    API.as_ref()
+    static INIT_LOCK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    let mut last_fail = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    if last_fail.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
+        return None;
+    }
+    let path = dump_path();
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            log::error!("api: failed to open {}: {e}", path.display());
+            *last_fail = Some(std::time::Instant::now());
+            return None;
+        }
+    };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let Some(parsed) = parse_reader(reader) else {
+        log::error!("api: failed to parse {}", path.display());
+        *last_fail = Some(std::time::Instant::now());
+        return None;
+    };
+    let _ = API.set(parsed);
+    API.get()
 }
 
-pub fn parse(text: &str) -> Option<Api> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+#[derive(serde::Deserialize)]
+struct RawDump {
+    #[serde(rename = "Classes", default)]
+    classes: Vec<RawClass>,
+    #[serde(rename = "Enums", default)]
+    enums: Vec<RawEnum>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawClass {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Superclass", default)]
+    superclass: Option<String>,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<serde_json::Value>,
+    #[serde(rename = "Members", default)]
+    members: Vec<RawMember>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawSecurity {
+    Str(String),
+    Obj {
+        #[serde(rename = "Read", default)]
+        read: Option<String>,
+        #[serde(rename = "Write", default)]
+        write: Option<String>,
+    },
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawSerialization {
+    #[serde(rename = "CanLoad", default)]
+    can_load: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct RawMember {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "MemberType", default)]
+    member_type: Option<String>,
+    #[serde(rename = "Security", default)]
+    security: Option<RawSecurity>,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<serde_json::Value>,
+    #[serde(rename = "Serialization", default)]
+    serialization: RawSerialization,
+    #[serde(rename = "Category", default)]
+    category: Option<String>,
+    #[serde(rename = "ValueType", default)]
+    value_type: Option<RawValueType>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawValueType {
+    #[serde(rename = "Category", default)]
+    category: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawEnum {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "Items", default)]
+    items: Vec<RawEnumItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawEnumItem {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "Value", default)]
+    value: Option<u64>,
+    #[serde(rename = "LegacyNames", default)]
+    legacy_names: Vec<String>,
+}
+
+fn has_tag(tags: &[serde_json::Value], needle: &str) -> bool {
+    tags.iter().any(|t| t.as_str() == Some(needle))
+}
+
+fn build_api(raw: RawDump) -> Option<Api> {
+    if raw.classes.is_empty() {
+        return None;
+    }
     let mut api = Api::default();
-    for c in v.get("Classes")?.as_array()? {
-        let name = c.get("Name")?.as_str()?.to_string();
-        let tags: Vec<&str> = c
-            .get("Tags")
-            .and_then(|t| t.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-            .unwrap_or_default();
+    api.classes.reserve(raw.classes.len());
+    api.class_order.reserve(raw.classes.len());
+    for c in raw.classes {
         let mut class = Class {
-            superclass: c
-                .get("Superclass")
-                .and_then(|s| s.as_str())
-                .filter(|s| *s != "<<<ROOT>>>")
-                .map(str::to_string),
-            creatable: !tags.contains(&"NotCreatable") && !tags.contains(&"Service"),
-            service: tags.contains(&"Service"),
+            superclass: c.superclass.filter(|s| s != "<<<ROOT>>>"),
+            creatable: !has_tag(&c.tags, "NotCreatable") && !has_tag(&c.tags, "Service"),
+            service: has_tag(&c.tags, "Service"),
+            not_replicated: has_tag(&c.tags, "NotReplicated"),
             ..Default::default()
         };
-        for m in c.get("Members").and_then(|m| m.as_array()).into_iter().flatten() {
-            let Some(mname) = m.get("Name").and_then(|n| n.as_str()) else {
+        for m in c.members {
+            let Some(mname) = m.name else {
                 continue;
             };
-            let kind = match m.get("MemberType").and_then(|t| t.as_str()) {
+            let kind = match m.member_type.as_deref() {
                 Some("Property") => Kind::Property,
                 Some("Function") => Kind::Function,
                 Some("Event") => Kind::Event,
                 Some("Callback") => Kind::Callback,
                 _ => continue,
             };
-            let security = match m.get("Security") {
-                Some(serde_json::Value::String(s)) => s.clone(),
-                Some(o) => o
-                    .get("Read")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("None")
-                    .to_string(),
-                None => "None".into(),
+            let (security, write_sec) = match m.security {
+                Some(RawSecurity::Str(s)) => (s.clone(), s),
+                Some(RawSecurity::Obj { read, write }) => (
+                    read.unwrap_or_else(|| "None".into()),
+                    write.unwrap_or_else(|| "None".into()),
+                ),
+                None => ("None".into(), "None".into()),
             };
-            let mtags: Vec<&str> = m
-                .get("Tags")
-                .and_then(|t| t.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            let can_load = m
-                .get("Serialization")
-                .and_then(|s| s.get("CanLoad"))
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let can_save = m
-                .get("Serialization")
-                .and_then(|s| s.get("CanSave"))
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            class.order.push(mname.to_string());
+            let studio_editable = matches!(
+                (c.name.as_str(), mname.as_str()),
+                ("MeshPart", "MeshId")
+                    | ("MeshPart", "MeshContent")
+                    | ("HttpService", "HttpEnabled")
+                    | ("MaterialService", "Use2022Materials")
+                    | ("TextChatService", "ChatVersion")
+                    | ("Chat", "LoadDefaultChat")
+                    | ("AudioDeviceInput", "Active")
+                    | ("GamepadService", "GamepadCursorEnabled")
+                    | ("NetworkSettings", "HttpProxyEnabled" | "HttpProxyURL")
+                    | (
+                        "UserGameSettings",
+                        "VREnabled" | "VRRotationIntensity" | "VRSafetyBubbleMode" | "VignetteEnabled"
+                    )
+                    | ("Studio", "LocalAssetsFolder")
+            ) || (c.name == "MaterialService"
+                && kind == Kind::Property
+                && mname.ends_with("Name"));
+            let read_only = !studio_editable
+                && (has_tag(&m.tags, "ReadOnly")
+                    || (kind == Kind::Property
+                        && !matches!(write_sec.as_str(), "None" | "PluginSecurity")));
+            let deprecated = has_tag(&m.tags, "Deprecated");
+            let unhide_2026 = (c.name == "UIGradient" && matches!(mname.as_str(), "Scale" | "TileMode" | "Type"))
+                || (c.name == "MaterialVariant" && mname == "AlphaMode");
+            let hidden = !unhide_2026 && (has_tag(&m.tags, "Hidden") || has_tag(&m.tags, "NotBrowsable"));
+            let (vt_cat, vt_name) = match m.value_type {
+                Some(vt) => (vt.category.unwrap_or_default(), vt.name.unwrap_or_default()),
+                None => (String::new(), String::new()),
+            };
+            class.order.push(mname.clone());
             class.members.insert(
-                mname.to_string(),
+                mname,
                 Member {
                     kind,
                     security,
-                    can_load,
-                    can_save,
-                    read_only: mtags.contains(&"ReadOnly"),
-                    not_replicated: mtags.contains(&"NotReplicated"),
-                    deprecated: mtags.contains(&"Deprecated"),
-                    category: m
-                        .get("Category")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    hidden: mtags.contains(&"Hidden") || mtags.contains(&"NotBrowsable"),
-                    value_class: m
-                        .get("ValueType")
-                        .filter(|vt| vt.get("Category").and_then(|c| c.as_str()) == Some("Class"))
-                        .and_then(|vt| vt.get("Name"))
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string),
-                    value_type: m.get("ValueType").and_then(|vt| {
-                        let cat = vt.get("Category").and_then(|c| c.as_str())?;
-                        let name = vt.get("Name").and_then(|n| n.as_str())?;
-                        Some((cat.to_string(), name.to_string()))
-                    }),
-                    simulation_access: m.get("SimulationAccess").and_then(|b| b.as_bool()).unwrap_or(false),
-                    thread_safety: match m.get("ThreadSafety").and_then(|t| t.as_str()) {
-                        Some("Safe") => ThreadSafety::Safe,
-                        Some("ReadSafe") => ThreadSafety::ReadSafe,
-                        _ => ThreadSafety::Unsafe,
-                    },
+                    can_load: m.serialization.can_load,
+                    read_only,
+                    deprecated,
+                    category: m.category.unwrap_or_default(),
+                    hidden,
+                    value_type_category: vt_cat,
+                    value_type_name: vt_name,
                 },
             );
         }
-        api.class_order.push(name.clone());
-        api.classes.insert(name, class);
+        api.class_order.push(c.name.clone());
+        api.classes.insert(c.name, class);
     }
-    for e in v.get("Enums").and_then(|e| e.as_array()).into_iter().flatten() {
-        let Some(en) = e.get("Name").and_then(|n| n.as_str()) else {
+    for e in raw.enums {
+        let Some(en) = e.name else {
             continue;
         };
         // An enum with no items still exists (AudioCaptureMode in 0.744).
-        api.enums.entry(en.to_string()).or_default();
-        for it in e.get("Items").and_then(|i| i.as_array()).into_iter().flatten() {
-            let Some(name) = it.get("Name").and_then(|n| n.as_str()) else {
+        let entry = api.enums.entry(en.clone()).or_default();
+        for it in e.items {
+            let Some(name) = it.name else {
                 continue;
             };
-            if let Some(v) = it.get("Value").and_then(|v| v.as_u64()) {
-                api.enums.entry(en.to_string()).or_default().push((name.to_string(), v as u32));
+            if let Some(v) = it.value {
+                entry.push((name.clone(), v as u32));
             }
-            for old in it.get("LegacyNames").and_then(|l| l.as_array()).into_iter().flatten() {
-                if let Some(old) = old.as_str() {
-                    api.legacy_enum_items
-                        .insert((en.to_string(), old.to_string()), name.to_string());
-                }
+            for old in it.legacy_names {
+                api.legacy_enum_items.insert((en.clone(), old), name.clone());
             }
         }
     }
+    // Newer Studio Camera enums referenced by Roblox's PlayerModule (ZoomController/Popper)
+    // that may be absent from older api-dump.json snapshots.
+    api.enums.entry("ProjectionType".into()).or_insert_with(|| vec![
+        ("Perspective".into(), 0),
+        ("Orthographic".into(), 1),
+    ]);
+    api.enums.entry("OrthographicMode".into()).or_insert_with(|| vec![
+        ("Vertical".into(), 0),
+        ("Horizontal".into(), 1),
+    ]);
     Some(api)
+}
+
+fn parse_reader<R: std::io::Read>(reader: R) -> Option<Api> {
+    let raw: RawDump = serde_json::from_reader(reader).ok()?;
+    build_api(raw)
+}
+
+pub fn parse(text: &str) -> Option<Api> {
+    let raw: RawDump = serde_json::from_str(text).ok()?;
+    build_api(raw)
 }
 
 impl Api {
@@ -270,25 +336,6 @@ impl Api {
             let (k, info) = self.classes.get_key_value(c)?;
             if let Some(m) = info.members.get(name) {
                 return Some((k.as_str(), m));
-            }
-            cur = info.superclass.as_deref();
-            guard += 1;
-            if guard > 64 {
-                break;
-            }
-        }
-        None
-    }
-
-    /// `lookup` with the member's name as the dump spells it: (declaring
-    /// class, member name, member), all borrowed from the parsed dump.
-    pub fn lookup_entry<'a>(&'a self, class: &str, name: &str) -> Option<(&'a str, &'a str, &'a Member)> {
-        let mut cur = Some(class);
-        let mut guard = 0;
-        while let Some(c) = cur {
-            let (k, info) = self.classes.get_key_value(c)?;
-            if let Some((n, m)) = info.members.get_key_value(name) {
-                return Some((k.as_str(), n.as_str(), m));
             }
             cur = info.superclass.as_deref();
             guard += 1;
@@ -364,65 +411,22 @@ mod tests {
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 
-    /// The flags the simulation-access rule reads (sim_access.rs in the
-    /// engine), against this repo's dump.
     #[test]
-    fn simulation_access_and_thread_safety() {
+    fn write_security_read_only_parity() {
         let Some(api) = super::get() else { return };
-        use super::ThreadSafety::*;
-        let sa = |c: &str, m: &str| api.lookup(c, m).unwrap_or_else(|| panic!("{c}.{m}")).1.simulation_access;
-        let ts = |c: &str, m: &str| api.lookup(c, m).unwrap_or_else(|| panic!("{c}.{m}")).1.thread_safety;
-        for (c, m) in [
-            ("Part", "CFrame"),
-            ("Part", "FindFirstChild"),
-            ("HingeConstraint", "AngularVelocity"),
-            ("VehicleSeat", "ThrottleFloat"),
-            ("PrismaticConstraint", "Velocity"),
-            ("Player", "GetCameraState"),
-        ] {
-            assert!(sa(c, m), "{c}.{m}");
-        }
-        for (c, m) in [("Part", "Color"), ("Part", "Destroy"), ("Player", "Character"), ("Part", "FindFirstChildOfClass")] {
-            assert!(!sa(c, m), "{c}.{m}");
-        }
-        for (c, m) in [
-            ("Players", "GetPlayers"),
-            ("Part", "IsA"),
-            ("Part", "FindFirstChildOfClass"),
-            ("CollectionService", "GetTagged"),
-            ("RunService", "IsServer"),
-        ] {
-            assert_eq!(ts(c, m), Safe, "{c}.{m}");
-        }
-        for (c, m) in [
-            ("DataModel", "GetService"),
-            ("Part", "WaitForChild"),
-            ("Part", "AddTag"),
-            ("RunService", "SetPredictionMode"),
-            ("Part", "Destroy"),
-            ("Part", "ClearAllChildren"),
-        ] {
-            assert_eq!(ts(c, m), Unsafe, "{c}.{m}");
-        }
-        assert_eq!(api.lookup("Part", "Color").unwrap().0, "BasePart");
-        assert_eq!(api.lookup("Part", "Name").unwrap().0, "Instance");
-        assert_eq!(api.lookup("PrismaticConstraint", "Velocity").unwrap().0, "SlidingBallConstraint");
-        assert_eq!(api.lookup("Part", "IsA").unwrap().0, "Object");
-        // 442 members of the API dump carry SimulationAccess.
-        let n: usize = api.classes.values().flat_map(|c| c.members.values()).filter(|m| m.simulation_access).count();
-        assert_eq!(n, 442);
-    }
-
-    #[test]
-    fn missing_dump_file_reads_the_built_in_copy() {
-        let text = super::read_dump(std::path::Path::new("/nonexistent/api-dump.json")).unwrap();
-        let api = super::parse(&text).unwrap();
-        // [verified: version-7f4fdf0456f844a4-API-Dump.json and Studio
-        // 0.744's: Font.GothamMedium = 18, LegacyNames GothamSemibold,
-        // MontserratMedium]
-        let key = ("Font".to_string(), "GothamSemibold".to_string());
-        assert_eq!(api.legacy_enum_items.get(&key).map(String::as_str), Some("GothamMedium"));
-        assert!(api.lookup("ModuleScript", "Source").is_some());
-        assert!(api.lookup("ModuleScript", "source").is_none());
+        let (_, tri) = api.lookup("PartOperation", "TriangleCount").unwrap();
+        assert!(tri.read_only, "PartOperation.TriangleCount should be read_only");
+        let (_, mesh_id) = api.lookup("MeshPart", "MeshId").unwrap();
+        assert!(!mesh_id.read_only, "MeshPart.MeshId should be Studio-editable");
+        let (_, mesh_content) = api.lookup("MeshPart", "MeshContent").unwrap();
+        assert!(!mesh_content.read_only, "MeshPart.MeshContent should be Studio-editable");
+        let (_, http_enabled) = api.lookup("HttpService", "HttpEnabled").unwrap();
+        assert!(!http_enabled.read_only, "HttpService.HttpEnabled should be Studio-editable");
+        let (_, use_2022) = api.lookup("MaterialService", "Use2022Materials").unwrap();
+        assert!(!use_2022.read_only, "MaterialService.Use2022Materials should be Studio-editable");
+        let (_, grass_name) = api.lookup("MaterialService", "GrassName").unwrap();
+        assert!(!grass_name.read_only, "MaterialService.GrassName should be Studio-editable");
+        let (_, plastic_name) = api.lookup("MaterialService", "PlasticName").unwrap();
+        assert!(!plastic_name.read_only, "MaterialService.PlasticName should be Studio-editable");
     }
 }

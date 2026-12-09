@@ -47,10 +47,10 @@ pub enum LiveOp {
 #[derive(Default, Debug)]
 pub struct Plan {
     pub ops: Vec<LiveOp>,
-    /// Edits that cannot be sent (saving stays blocked): `(instance, message)`.
-    pub unsynced: Vec<(Ref, String)>,
-    /// Properties left out of a create (the rest of the instance is sent): `(instance, message)`.
-    pub skipped: Vec<(Ref, String)>,
+    /// Edits that cannot be sent (saving stays blocked), by instance path.
+    pub unsynced: Vec<String>,
+    /// Properties left out of a create (the rest of the instance is sent).
+    pub skipped: Vec<String>,
 }
 
 /// Plans one frame's journal marks. `allocate` hands out new instance
@@ -62,31 +62,41 @@ pub fn plan(
     allocate: &mut dyn FnMut() -> Result<u64, String>,
 ) -> Plan {
     let mut out = Plan::default();
+    if marks.is_empty() {
+        return out;
+    }
+    // Always bind local services (e.g. HttpService) before planning property
+    // edits so toggling HttpService.HttpEnabled replicates even when the
+    // service already existed locally without a Mark::Tree event.
     bind_services(doc, model);
     let root = doc.dom.root_ref();
     let mut trees = Vec::new();
     let mut seen = HashSet::new();
+    let mut deletes = Vec::new();
     for mark in marks {
         if let Mark::Tree(r) = *mark {
-            if seen.insert(r) && !is_local_live_instance(doc, model, r) {
-                trees.push(r);
+            if seen.insert(r) {
+                if is_local_live_instance(doc, model, r) {
+                    if model.server_id(r).is_some() {
+                        deletes.push(r);
+                    }
+                } else {
+                    trees.push(r);
+                }
             }
         }
     }
     let mut create_roots = Vec::new();
+    let mut create_roots_set = HashSet::new();
     let mut moves = Vec::new();
-    let mut deletes = Vec::new();
     for &r in &trees {
         if !in_place(doc, r) {
             if model.server_id(r).is_some() {
                 deletes.push(r);
             } else if model.lost_referent(r) {
-                out.unsynced.push((
-                    r,
-                    format!(
-                        "{}: removed here, but it is still on the Team Create server: another instance has its server referent, so it can't be deleted by it",
-                        path(doc, r)
-                    ),
+                out.unsynced.push(format!(
+                    "{}: removed here, but it is still on the Team Create server: another instance has its server referent, so it can't be deleted by it",
+                    path(doc, r)
                 ));
             }
         } else if model.server_id(r).is_some() {
@@ -105,10 +115,10 @@ pub fn plan(
                 top = parent;
             }
             if doc.dom.get_by_ref(top).is_some_and(|i| i.parent() == root) {
-                out.unsynced.push((top, format!("{}: a service the Team Create server does not have", path(doc, top))));
+                out.unsynced.push(format!("{}: a service the Team Create server does not have", path(doc, top)));
                 continue;
             }
-            if !create_roots.contains(&top) {
+            if create_roots_set.insert(top) {
                 create_roots.push(top);
             }
         }
@@ -118,12 +128,9 @@ pub fn plan(
     let mut deferred: Vec<(Ref, String)> = Vec::new();
     for top in create_roots {
         let Some(parent) = doc.dom.get_by_ref(top).and_then(|i| model.server_id(i.parent())) else {
-            out.unsynced.push((
-                top,
-                format!(
-                    "{}: its parent is not on the Team Create server (a service it does not have?)",
-                    path(doc, top)
-                ),
+            out.unsynced.push(format!(
+                "{}: its parent is not on the Team Create server (a service it does not have?)",
+                path(doc, top)
             ));
             continue;
         };
@@ -151,7 +158,7 @@ pub fn plan(
             let id = match id {
                 Ok(id) => id,
                 Err(error) => {
-                    out.unsynced.push((r, format!("{}: {error}", path(doc, r))));
+                    out.unsynced.push(format!("{}: {error}", path(doc, r)));
                     continue;
                 }
             };
@@ -162,6 +169,8 @@ pub fn plan(
             queue.extend(inst.children().iter().map(|&c| (c, id)));
         }
     }
+    let dom_depth = |r: Ref| std::iter::successors(doc.dom.get_by_ref(r), |i| doc.dom.get_by_ref(i.parent())).count();
+    moves.sort_by_key(|&r| dom_depth(r));
     let mut moved = HashSet::new();
     for r in moves {
         if !moved.insert(r) {
@@ -170,7 +179,7 @@ pub fn plan(
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
         match model.server_id(inst.parent()) {
             Some(parent) => out.ops.push(LiveOp::Reparent { reference: r, id, parent }),
-            None => out.unsynced.push((r, format!("{}: moved under an instance that is not on the server", path(doc, r)))),
+            None => out.unsynced.push(format!("{}: moved under an instance that is not on the server", path(doc, r))),
         }
     }
     // A NewObject carrying any Ref-typed property (Motor6D.Part0,
@@ -181,63 +190,95 @@ pub fn plan(
     // (a Model's PrimaryPart).
     for (r, name) in deferred {
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
+        if let Some(Variant::Ref(target)) = doc.prop(r, &name) {
+            if target.is_none() || !in_place(doc, target) || is_local_live_instance(doc, model, target) {
+                continue;
+            }
+        }
         match doc.prop(r, &name).as_ref().and_then(|v| live_value(v, model)) {
             Some(value) => out.ops.push(LiveOp::Property { reference: r, id, class: inst.class.to_string(), name, value }),
-            None => out.unsynced.push((r, format!("{}.{name}: refers to an instance that is not on the Team Create server", path(doc, r)))),
+            None => out.unsynced.push(format!("{}.{name}: refers to an instance that is not on the Team Create server", path(doc, r))),
         }
     }
     let mut props_seen = HashSet::new();
     for mark in marks {
         let Mark::Prop(r, name) = *mark else { continue };
-        if created.contains(&r) || !in_place(doc, r) {
+        if created.contains(&r) || !props_seen.insert((r, name)) || !in_place(doc, r) {
             continue;
         }
-        let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
         if is_local_live_instance(doc, model, r) {
             continue;
         }
-        // Workspace.CurrentCamera naming this client's own camera.
-        if name.as_str() == "CurrentCamera" && local_camera(doc, model).is_some_and(|c| doc.prop(r, "CurrentCamera") == Some(Variant::Ref(c))) {
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        let Some(id) = model.server_id(r) else {
+            out.unsynced.push(format!("{}.{name}: instance is not on the Team Create server yet", path(doc, r)));
+            continue;
+        };
+        if name.as_str() == "CurrentCamera" {
+            if let Some(Variant::Ref(c)) = doc.prop(r, "CurrentCamera") {
+                if c.is_none() || is_local_live_instance(doc, model, c) {
+                    continue;
+                }
+            }
+        }
+        let wire_name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            name
+        };
+        if server_owned(inst.class.as_str(), wire_name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), wire_name.as_str())
+        {
             continue;
         }
-        let class = inst.class.as_str();
-        let targets = canonical_live_props(class, name.as_str());
-        for target_name in targets {
-            let prop_ustr = rbx_dom_weak::ustr(target_name);
-            if !props_seen.insert((r, prop_ustr)) {
+        if let Some(twin) = rustudio_core::doc::content_twin(wire_name.as_str()) {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr(twin)) {
                 continue;
             }
-            if server_owned(class, target_name) {
-                continue;
-            }
-            if target_name == "Source" {
-                if let Some(Variant::String(text)) = doc.prop(r, "Source") {
-                    out.ops.push(LiveOp::Source { id, text });
-                }
-                continue;
-            }
-            let value = if target_name == "Name" {
-                Some(Variant::String(inst.name.clone()))
-            } else {
-                doc.prop(r, target_name)
+        }
+        if wire_name.as_str() == "Source" {
+            let text = match doc.prop(r, "Source") {
+                Some(Variant::String(text)) => text,
+                _ => String::new(),
             };
-            match value.as_ref().and_then(|v| live_value(v, model)) {
-                Some(value) => out.ops.push(LiveOp::Property {
-                    reference: r,
-                    id,
-                    class: class.to_string(),
-                    name: target_name.to_string(),
-                    value,
-                }),
-                None => out.unsynced.push((
-                    r,
-                    format!("{}.{target_name}: Team Create cannot synchronize this value yet", path(doc, r)),
-                )),
+            out.ops.push(LiveOp::Source { id, text });
+            continue;
+        }
+        let value = if name.as_str() == "Name" {
+            Some(Variant::String(inst.name.clone()))
+        } else {
+            doc.prop(r, name.as_str()).or_else(|| {
+                if name.as_str() == "Attributes" {
+                    Some(Variant::BinaryString(Vec::new().into()))
+                } else if name.as_str() == "Tags" {
+                    Some(Variant::Tags(rbx_types::Tags::new()))
+                } else if inst.class.as_str() == "Terrain" && name.as_str() == "SmoothGrid" {
+                    Some(Variant::BinaryString(rustudio_core::terrain::Voxels::empty().encode().into()))
+                } else if name.as_str() == "WorldPivotData" {
+                    Some(Variant::OptionalCFrame(None))
+                } else {
+                    rustudio_core::doc::class_default(inst.class.as_str(), name.as_str())
+                }
+            })
+        };
+        if let Some(Variant::Ref(target)) = value {
+            if target.is_some() && (!in_place(doc, target) || is_local_live_instance(doc, model, target)) {
+                continue;
             }
+        }
+        match value.as_ref().and_then(|v| live_value(v, model)) {
+            Some(value) => out.ops.push(LiveOp::Property {
+                reference: r,
+                id,
+                class: inst.class.to_string(),
+                name: wire_name.to_string(),
+                value,
+            }),
+            None => out.unsynced.push(format!("{}.{name}: Team Create cannot synchronize this value yet", path(doc, r))),
         }
     }
     // Deepest first, so a child is never named after its server parent went.
-    let depth = |r: Ref| std::iter::successors(doc.dom.get_by_ref(r), |i| doc.dom.get_by_ref(i.parent())).count();
+    let depth = |r: Ref| std::iter::successors(doc.instance_or_limbo(r), |i| doc.instance_or_limbo(i.parent())).count();
     deletes.sort_by_key(|&r| std::cmp::Reverse(depth(r)));
     for r in deletes {
         let Some(id) = model.server_id(r) else { continue };
@@ -281,109 +322,55 @@ fn in_place(doc: &Document, r: Ref) -> bool {
 /// plugin made with RunContext = Legacy and Disabled = false set explicitly,
 /// while ModuleScripts (no such properties) went through. A value without a
 /// wire form is left out and reported; the rest of the instance is created.
-fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Ref, String)>, deferred: &mut Vec<(Ref, String)>) -> Vec<(String, PropValue)> {
+fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<String>, deferred: &mut Vec<(Ref, String)>) -> Vec<(String, PropValue)> {
     let Some(inst) = doc.dom.get_by_ref(r) else { return Vec::new() };
-    let class = inst.class.as_str();
     let mut props = vec![("Name".to_string(), PropValue::String(inst.name.clone()))];
     let mut names: Vec<_> = inst.properties.iter().collect();
     names.sort_by_key(|(name, _)| name.as_str());
-    let mut emitted: HashSet<rbx_dom_weak::Ustr> = HashSet::new();
-    for (name, raw_value) in names {
-        for target_name in canonical_live_props(class, name.as_str()) {
-            let target_ustr = rbx_dom_weak::ustr(target_name);
-            if !emitted.insert(target_ustr) {
+    for (name, value) in names {
+        let name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr("PlaybackSpeed")) {
                 continue;
             }
-            if server_owned(class, target_name) || is_binary_only_alias(target_name) {
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            *name
+        };
+        if server_owned(inst.class.as_str(), name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
+        {
+            continue;
+        }
+        if let Some(twin) = rustudio_core::doc::content_twin(name.as_str()) {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr(twin)) {
                 continue;
             }
-            let owned;
-            let value = if target_name == name.as_str() {
-                raw_value
-            } else {
-                let Some(v) = doc.prop(r, target_name) else { continue };
-                owned = v;
-                &owned
-            };
-            let always = matches!(target_name, "Source" | "ScriptGuid");
-            // The server's default is the constructor's (Studio's measured
-            // values where the reflection database is wrong: a Part's Smooth
-            // top, the database's default, has to be sent, or it is Studs).
-            if !always
-                && rustudio_core::doc::class_default(class, target_name)
-                    .as_ref()
-                    .is_some_and(|def| same_default_value(def, value))
-            {
-                continue;
+        }
+        let is_constraint_class = inst.class.as_str() == "WeldConstraint"
+            || rustudio_core::doc::is_a(inst.class.as_str(), "Constraint")
+            || rustudio_core::doc::is_a(inst.class.as_str(), "JointInstance");
+        let is_empty_value = matches!(value, Variant::String(s) if s.is_empty())
+            || matches!(value, Variant::BinaryString(b) if AsRef::<[u8]>::as_ref(b).is_empty());
+        let always = matches!(name.as_str(), "Source" | "ScriptGuid")
+            || (is_constraint_class && !is_empty_value);
+        // The server's default is the constructor's (Studio's measured
+        // values where the reflection database is wrong: a Part's Smooth
+        // top, the database's default, has to be sent, or it is Studs).
+        if !always && rustudio_core::doc::class_default(inst.class.as_str(), name.as_str()).as_ref() == Some(value) {
+            continue;
+        }
+        if let Variant::Ref(target) = value {
+            if !target.is_none() {
+                deferred.push((r, name.to_string()));
             }
-            if !always && is_materialized_default_base_prop(target_name, value) {
-                continue;
-            }
-            if matches!(value, Variant::Ref(_)) {
-                deferred.push((r, target_name.to_string()));
-                continue;
-            }
-            match live_value(value, model) {
-                Some(value) => props.push((target_name.to_string(), value)),
-                None => skipped.push((r, format!("{}.{target_name}: its value has no Team Create form yet", path(doc, r)))),
-            }
+            continue;
+        }
+        match live_value(value, model) {
+            Some(value) => props.push((name.to_string(), value)),
+            None => skipped.push(format!("{}.{name}: its value has no Team Create form yet", path(doc, r))),
         }
     }
     props
-}
-
-/// Compares a property value against its class default, normalizing
-/// `Color3uint8` ↔ `Color3` so materialized default part colors (e.g. from
-/// `rbx_binary` Copy/Paste or Duplicate) are not needlessly sent in `NewObject`.
-fn same_default_value(default: &Variant, value: &Variant) -> bool {
-    if default == value {
-        return true;
-    }
-    match (default, value) {
-        (Variant::Color3(d), Variant::Color3uint8(v))
-        | (Variant::Color3uint8(v), Variant::Color3(d)) => {
-            let vc = rbx_types::Color3::from(*v);
-            (d.r - vc.r).abs() <= 0.5 / 255.0
-                && (d.g - vc.g).abs() <= 0.5 / 255.0
-                && (d.b - vc.b).abs() <= 0.5 / 255.0
-        }
-        _ => false,
-    }
-}
-
-/// Non-replicated `rbx_binary` serialization-only alias names that should not
-/// be sent directly in `NewObject` (canonical properties like `FormFactor` and
-/// `Attributes` still map through `writer::wire_name_for` when non-default).
-fn is_binary_only_alias(name: &str) -> bool {
-    matches!(name, "formFactorRaw" | "formFactor" | "AttributesSerialize")
-}
-
-/// Base `Instance` / `BasePart` / `Model` properties that `rbx_binary`
-/// materializes at default/empty values during Copy/Paste or Duplicate
-/// round-trips and that should not be sent in `NewObject`.
-fn is_materialized_default_base_prop(name: &str, value: &Variant) -> bool {
-    match (name, value) {
-        ("Tags", Variant::Tags(t)) => t.len() == 0,
-        ("Tags", Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).is_empty(),
-        ("Tags", Variant::SharedString(s)) => s.data().is_empty(),
-        ("Tags", Variant::String(s)) => s.is_empty(),
-        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::Attributes(a)) => {
-            let mut bytes = Vec::new();
-            a.to_writer(&mut bytes).is_ok_and(|()| bytes.is_empty())
-        }
-        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::BinaryString(b)) => {
-            AsRef::<[u8]>::as_ref(b).is_empty()
-        }
-        ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::String(s)) => {
-            s.is_empty()
-        }
-        ("SourceAssetId", Variant::Int64(-1) | Variant::Int32(-1)) => true,
-        ("Capabilities", Variant::SecurityCapabilities(c)) => c.bits() == 0,
-        ("DefinesCapabilities" | "Sandboxed", Variant::Bool(false)) => true,
-        (_, Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default)) => true,
-        (_, Variant::OptionalCFrame(None)) => true,
-        _ => false,
-    }
 }
 
 /// A new script (not yet on the server) whose ScriptGuid another script in
@@ -435,120 +422,65 @@ pub fn renew_shared_script_guids(doc: &mut Document, model: &LiveModel, marks: &
     }
 }
 
-/// Maps a local/alias property name to the canonical replicated property name(s)
-/// the Team Create server schema accepts, so editing either side of a twin pair
-/// (even via a path that only marks the alias) always replicates once under the
-/// canonical name instead of being dropped or failing schema lookup.
-fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
-    match (class, name) {
-        ("Lighting", "ClockTime") => return vec!["TimeOfDay"],
-        ("ScreenGui", "IgnoreGuiInset") => return vec!["ScreenInsets"],
-        (c, "Enabled") if rustudio_core::doc::is_a(c, "BaseScript") => return vec!["Disabled"],
-        ("WeldConstraint", "Enabled") => return vec!["State"],
-        ("WeldConstraint", "Part0") => return vec!["Part0Internal"],
-        ("WeldConstraint", "Part1") => return vec!["Part1Internal"],
-        ("MaterialService", "Use2022Materials") => return vec!["Use2022MaterialsXml"],
-        (c, "BrickColor") if rustudio_core::doc::is_a(c, "BasePart") => return vec!["Color"],
-        ("BodyColors", "HeadColor") => return vec!["HeadColor3"],
-        ("BodyColors", "LeftArmColor") => return vec!["LeftArmColor3"],
-        ("BodyColors", "LeftLegColor") => return vec!["LeftLegColor3"],
-        ("BodyColors", "RightArmColor") => return vec!["RightArmColor3"],
-        ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
-        ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
-        ("Humanoid", "Health") => return vec!["Health_XML"],
-        ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
-        ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
-        ("TrussPart", "style") => return vec!["Style"],
-        ("Model", "WorldPivot") => return vec!["WorldPivotData"],
-        ("UICorner", "CornerRadius") => {
-            return vec!["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
-        }
-        _ => {}
-    }
-    if class != "CharacterMesh" {
-        if let Some(twin) = rustudio_core::doc::content_twin(name) {
-            let db = rustudio_core::doc::db();
-            let has_twin = db
-                .classes
-                .get(class)
-                .is_some_and(|c| db.superclasses_iter(c).any(|s| s.properties.contains_key(twin)));
-            if has_twin {
-                return vec![twin];
-            }
-        }
-    }
-    vec![name]
-}
-
-/// State the server streams to clients and never takes back, or local/runtime
-/// state the server never replicates: an instance copied from the live
-/// DataModel keeps it, and sending it in a NewObject reset a test place's
-/// session (0x104, 2026-11-21: a pasted R6 rig whose Parts carried
-/// NetworkOwnerV3 and whose containers carried numExpectedDirectChildren).
-/// Built-in Studio plugins also write non-replicated local properties (such as
-/// `StarterGui.ProcessUserInput`), which the server's replication schema does
-/// not list and which would otherwise fail sync and block saving.
-///
-/// Covers runtime-only properties (`DoesNotSerialize` with `NotScriptable` or
-/// `NotReplicated`, excluding properties with an explicit wire alias in
-/// `writer::wire_name` such as `MaterialVariant` and `Sandboxed`), stream-only
-/// properties absent from the reflection DB, and newer non-replicated runtime
-/// properties from `api-dump.json`.
+/// State the server streams to clients and never takes back: an instance
+/// copied from the live DataModel keeps it, and sending it in a NewObject
+/// reset a test place's session (0x104, 2026-11-21: a pasted R6 rig whose
+/// Parts carried NetworkOwnerV3 and whose containers carried
+/// numExpectedDirectChildren). Covers the runtime-only properties
+/// (not saved, not scriptable) and the ones the reflection DB doesn't list
+/// but the stream carries.
 pub fn server_owned(class: &str, name: &str) -> bool {
     use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
+    if matches!(name, "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping") {
+        return true;
+    }
+    let db = rustudio_core::doc::db();
+    let Some(class) = db.classes.get(class) else { return false };
+    db.superclasses_iter(class).find_map(|c| c.properties.get(name)).is_some_and(|p| {
+        p.tags.contains(&PropertyTag::NotScriptable)
+            && matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize })
+    })
+}
+
+/// Non-replicated alias/twin properties, computed GUI/identity properties, and
+/// ReadOnly + DoesNotSerialize reflection properties that the Team Create
+/// server schema never accepts. Skipped silently before `live_value()` in both
+/// `plan()` and `create_props()`.
+pub fn non_replicated_twin_or_computed(class: &str, name: &str) -> bool {
+    use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
     if matches!(
-        name,
-        "numExpectedDirectChildren"
-            | "NetworkOwnerV3"
-            | "NetworkOwnerV2"
-            | "NetworkIsSleeping"
-            | "UniqueId"
-            | "HistoryId"
+        (class, name),
+        ("ScreenGui", "IgnoreGuiInset")
+            | ("Lighting", "ClockTime")
+            | ("MaterialService", "Use2022Materials")
     ) {
         return true;
     }
-    // Terrain voxel grids replicate over 0x8d ClusterItem, never as a 0x03
-    // ChangeProperty; sending SmoothGrid as a property fails sync and blocks saving.
-    if class == "Terrain" && matches!(name, "SmoothGrid" | "PhysicsGrid") {
+    if matches!(
+        name,
+        "AbsolutePosition"
+            | "AbsoluteSize"
+            | "AbsoluteRotation"
+            | "AbsoluteWindowSize"
+            | "AbsoluteContentSize"
+            | "AbsoluteCanvasSize"
+            | "ClassName"
+    ) {
         return true;
     }
-    // Local-only Studio viewport toggle (Explorer eye icon on StarterGui).
-    if class == "StarterGui" && name == "ShowDevelopmentGui" {
-        return true;
-    }
-    // Avatar/mesh asset properties not in Roblox's Team Create replication schema.
-    if (matches!(class, "WrapTarget" | "WrapLayer" | "BaseWrap") && name == "HSRContent")
-        || (class == "SpecialMesh" && matches!(name, "LODX" | "LODY"))
-    {
-        return true;
-    }
-    let has_wire_alias = rustudio_net::writer::wire_name_for(class, name) != name;
     let db = rustudio_core::doc::db();
-    if let Some(cls) = db.classes.get(class) {
-        if let Some(p) = db.superclasses_iter(cls).find_map(|c| c.properties.get(name)) {
-            if !has_wire_alias
-                && !matches!(name, "Source" | "ScriptGuid")
-                && p.tags.contains(&PropertyTag::NotReplicated)
-            {
-                return true;
-            }
-            if !matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize }) {
-                return false;
-            }
-            return p.tags.contains(&PropertyTag::NotScriptable);
-        }
-    }
-    if !has_wire_alias {
-        if let Some(api) = rustudio_core::api::get() {
-            if let Some((_, m)) = api.lookup(class, name) {
-                return m.kind == rustudio_core::api::Kind::Property
-                    && m.not_replicated
-                    && !m.can_load
-                    && !m.can_save;
-            }
-        }
-    }
-    false
+    let Some(class_desc) = db.classes.get(class) else { return false };
+    db.superclasses_iter(class_desc)
+        .find_map(|c| c.properties.get(name))
+        .is_some_and(|p| {
+            p.tags.contains(&PropertyTag::ReadOnly)
+                && matches!(
+                    p.kind,
+                    PropertyKind::Canonical {
+                        serialization: PropertySerialization::DoesNotSerialize
+                    }
+                )
+        })
 }
 
 /// `game.Workspace.Model.Part` (or `(removed) Part`).
@@ -596,15 +528,11 @@ pub fn is_local_live_instance(doc: &Document, model: &LiveModel, reference: Ref)
         if instance.parent().is_none() {
             return instance.class.as_str() == "Plugin";
         }
-        let class = instance.class.as_str();
-        // Native Roblox Studio 3D Comments (`WorkspaceAnnotation` / `Annotation`)
-        // under `AnnotationsService` replicate via dedicated `AnnotationsService`
-        // RPCs (`AnnotationAdded` / `AnnotationEdited` / `AnnotationResolved` /
-        // `AnnotationDeleted`) rather than generic DOM journal replication.
-        if matches!(class, "Annotation" | "WorkspaceAnnotation" | "AnnotationsService") {
+        if rustudio_core::doc::is_non_replicated_non_service(instance.class.as_str()) {
             return true;
         }
         if instance.parent() == doc.dom.root_ref() {
+            let class = instance.class.as_str();
             if rustudio_core::doc::UNSAVED_SERVICES.contains(&class) {
                 return true;
             }
@@ -613,16 +541,6 @@ pub fn is_local_live_instance(doc: &Document, model: &LiveModel, reference: Ref)
                     descriptor.tags.contains(&ClassTag::Service)
                         && (current == reference || descriptor.tags.contains(&ClassTag::NotReplicated))
                 });
-        }
-        // Non-replicated classes (e.g. Camera / Accessory.ThumbnailCamera) and
-        // anything parented beneath them are never sent to the Team Create server.
-        if model.server_id(current).is_none()
-            && rustudio_core::doc::db()
-                .classes
-                .get(class)
-                .is_some_and(|descriptor| descriptor.tags.contains(&ClassTag::NotReplicated))
-        {
-            return true;
         }
         current = instance.parent();
     }
@@ -635,16 +553,464 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
     Some(match value {
         V::Bool(v) => P::Bool(*v), V::Int32(v) => P::Int(*v as i64), V::Int64(v) => P::Int(*v),
         V::Float32(v) => P::Float(*v as f64), V::Float64(v) => P::Float(*v),
-        V::Enum(v) => P::Enum(v.to_u32()), V::String(v) => P::String(v.clone()),
+        V::Enum(v) => P::Enum(v.to_u32()),
+        V::EnumItem(v) => P::Enum(v.value),
+        V::String(v) => P::String(v.clone()),
         V::BinaryString(v)=>P::BinaryString(v.clone().into_vec()),
         V::Attributes(v)=>{let mut bytes=Vec::new();v.to_writer(&mut bytes).ok()?;P::BinaryString(bytes)},
         V::SharedString(v) => P::SharedString(v.data().to_vec()),
+        V::MaterialColors(v) => P::BinaryString(v.encode()),
         V::Color3(v) => P::Color3([v.r, v.g, v.b]), V::Color3uint8(v) => P::Color3uint8([v.r, v.g, v.b]),
         V::Vector2(v) => P::Vector2([v.x, v.y]), V::Vector3(v) => P::Vector3([v.x, v.y, v.z]),
         V::CFrame(v) => P::CFrame { pos: [v.position.x, v.position.y, v.position.z], rot: [v.orientation.x.x, v.orientation.x.y, v.orientation.x.z, v.orientation.y.x, v.orientation.y.y, v.orientation.y.z, v.orientation.z.x, v.orientation.z.y, v.orientation.z.z] },
         V::Ref(v) if v.is_none() => P::Ref(None), V::Ref(v) => P::Ref(Some(model.server_id(*v)?)),
         other => rustudio_net::model::typed_value(other)?,
     })
+}
+
+/// Maximum number of automatic background Team Create enable/reconnect attempts
+/// after falling back to a standalone local cloud copy.
+pub const TC_FALLBACK_MAX_AUTO_ATTEMPTS: u32 = 2;
+
+/// Delay after opening the standalone local copy before the first automatic
+/// background attempt to turn Team Create on.
+pub const TC_FALLBACK_FIRST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Delay before the second automatic background Team Create reconnect attempt.
+pub const TC_FALLBACK_SECOND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// RTT threshold (ms) at or above which the connection is classified as unplayable.
+/// Conservative so normal mobile 4G/5G/Wi-Fi never triggers warnings.
+pub const UNPLAYABLE_RTT_MS: u64 = 2000;
+
+/// Number of consecutive probe timeouts required before classifying the
+/// connection as unplayable.
+pub const UNPLAYABLE_CONSECUTIVE_TIMEOUTS: u32 = 3;
+
+/// Gentle background interval between network quality probes when cloud/TC is active.
+pub const NETWORK_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Per-probe TCP connect timeout (must exceed `UNPLAYABLE_RTT_MS`).
+pub const NETWORK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(4000);
+
+/// Stage of the automatic Team Create fallback & background reconnect state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamCreateFallbackStage {
+    /// Initial Team Create join failed; downloading the place as a standalone
+    /// non-Team-Create local cloud copy so the user can start editing right away.
+    DownloadingLocalCopy,
+    /// Standalone copy is open; waiting briefly before automatically turning
+    /// Team Create on / reconnecting in the background.
+    ScheduledAutoEnable {
+        attempt: u32,
+        retry_at: std::time::Instant,
+    },
+    /// Actively enabling/joining Team Create in the background.
+    EnablingTeamCreate { attempt: u32 },
+    /// Automatic background retries did not succeed; a non-blocking 1-tap
+    /// "Retry Team Create" banner stays available while the user edits locally.
+    RetryAvailable { attempts: u32, last_error: String },
+}
+
+/// Automatic fallback state when joining a Team Create session fails:
+/// opens the place as a standalone copy without Team Create, then turns
+/// Team Create on / reconnects in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamCreateFallback {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub place_name: String,
+    pub initial_error: String,
+    pub document_id: Option<u64>,
+    pub preserve_next_doc_reset: bool,
+    pub dismissed: bool,
+    pub stage: TeamCreateFallbackStage,
+}
+
+impl TeamCreateFallback {
+    /// Starts fallback after an initial Team Create join failure by downloading
+    /// the place as a standalone local cloud copy.
+    pub fn begin(
+        universe_id: u64,
+        place_id: u64,
+        place_name: String,
+        initial_error: String,
+    ) -> Self {
+        Self {
+            universe_id,
+            place_id,
+            place_name,
+            initial_error,
+            document_id: None,
+            preserve_next_doc_reset: true,
+            dismissed: false,
+            stage: TeamCreateFallbackStage::DownloadingLocalCopy,
+        }
+    }
+
+    /// Starts fallback directly on an already-open standalone copy of the place.
+    pub fn begin_for_open_doc(
+        universe_id: u64,
+        place_id: u64,
+        place_name: String,
+        document_id: u64,
+        initial_error: String,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            universe_id,
+            place_id,
+            place_name,
+            initial_error,
+            document_id: Some(document_id),
+            preserve_next_doc_reset: false,
+            dismissed: false,
+            stage: TeamCreateFallbackStage::ScheduledAutoEnable {
+                attempt: 1,
+                retry_at: now + TC_FALLBACK_FIRST_RETRY_DELAY,
+            },
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.place_name.trim().is_empty() {
+            self.place_name.clone()
+        } else {
+            format!("Place {}", self.place_id)
+        }
+    }
+
+    pub fn is_downloading_local_copy(&self) -> bool {
+        matches!(self.stage, TeamCreateFallbackStage::DownloadingLocalCopy)
+    }
+
+    pub fn is_enabling(&self) -> bool {
+        matches!(self.stage, TeamCreateFallbackStage::EnablingTeamCreate { .. })
+    }
+
+    /// Preserves the fallback state across the single document reset that
+    /// installs the downloaded standalone copy. Returns `true` if kept alive.
+    pub fn on_document_reset(&mut self) -> bool {
+        if self.preserve_next_doc_reset {
+            self.preserve_next_doc_reset = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called once the standalone/non-Team-Create local copy finishes loading.
+    /// Schedules the first automatic background Team Create turn-on attempt.
+    pub fn on_local_copy_opened(
+        &mut self,
+        document_id: u64,
+        universe_id: u64,
+        place_name: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.is_downloading_local_copy() {
+            return false;
+        }
+        self.document_id = Some(document_id);
+        self.preserve_next_doc_reset = false;
+        if self.universe_id == 0 && universe_id > 0 {
+            self.universe_id = universe_id;
+        }
+        if self.place_name.trim().is_empty() && !place_name.trim().is_empty() {
+            self.place_name = place_name.to_string();
+        }
+        self.stage = TeamCreateFallbackStage::ScheduledAutoEnable {
+            attempt: 1,
+            retry_at: now + TC_FALLBACK_FIRST_RETRY_DELAY,
+        };
+        true
+    }
+
+    /// Returns the attempt number when an automatic background enable/reconnect
+    /// is due to start.
+    pub fn due_auto_attempt(&self, now: std::time::Instant) -> Option<u32> {
+        match self.stage {
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, retry_at } if now >= retry_at => {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the background Team Create enable/reconnect attempt as in flight.
+    pub fn mark_enabling(&mut self, attempt: u32) {
+        self.stage = TeamCreateFallbackStage::EnablingTeamCreate { attempt };
+    }
+
+    /// Called when a background Team Create enable or join attempt fails.
+    /// Automatically schedules another retry up to `TC_FALLBACK_MAX_AUTO_ATTEMPTS`,
+    /// then settles into `RetryAvailable` so the user can retry with 1 tap
+    /// without ever looping back into another full local-copy download.
+    pub fn on_reconnect_failed(&mut self, error: String, now: std::time::Instant) {
+        let attempt = match self.stage {
+            TeamCreateFallbackStage::EnablingTeamCreate { attempt } => attempt,
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, .. } => attempt,
+            TeamCreateFallbackStage::RetryAvailable { attempts, .. } => attempts,
+            TeamCreateFallbackStage::DownloadingLocalCopy => 1,
+        };
+        if attempt < TC_FALLBACK_MAX_AUTO_ATTEMPTS {
+            let next = attempt + 1;
+            let delay = if next == 2 {
+                TC_FALLBACK_SECOND_RETRY_DELAY
+            } else {
+                TC_FALLBACK_SECOND_RETRY_DELAY
+            };
+            self.stage = TeamCreateFallbackStage::ScheduledAutoEnable {
+                attempt: next,
+                retry_at: now + delay,
+            };
+        } else {
+            self.stage = TeamCreateFallbackStage::RetryAvailable {
+                attempts: attempt,
+                last_error: error,
+            };
+        }
+    }
+
+    /// Defers automatic background retry when the network probe already knows
+    /// the device is offline, offering a 1-tap manual retry instead of spamming
+    /// Roblox endpoints.
+    pub fn on_offline_defer(&mut self, attempt: u32) {
+        self.stage = TeamCreateFallbackStage::RetryAvailable {
+            attempts: attempt,
+            last_error: "Network is offline — tap Retry Team Create once reconnected".into(),
+        };
+    }
+
+    /// Starts an immediate user-triggered retry from the 1-tap banner.
+    pub fn request_manual_retry(&mut self) -> u32 {
+        let next = match self.stage {
+            TeamCreateFallbackStage::RetryAvailable { attempts, .. } => attempts.saturating_add(1),
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, .. } => attempt,
+            TeamCreateFallbackStage::EnablingTeamCreate { attempt } => attempt,
+            TeamCreateFallbackStage::DownloadingLocalCopy => 1,
+        };
+        self.dismissed = false;
+        self.stage = TeamCreateFallbackStage::EnablingTeamCreate { attempt: next };
+        next
+    }
+}
+
+/// Raw result of a single lightweight connectivity/latency probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkProbeOutcome {
+    Connected { rtt_ms: u64 },
+    Timeout,
+    Offline(String),
+}
+
+/// Conservative connection quality classification. Only `Offline` and
+/// `Unplayable` trigger UI warnings; normal Wi-Fi / 4G / 5G stays silent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetworkQuality {
+    #[default]
+    Unknown,
+    Playable { rtt_ms: u64 },
+    Unplayable {
+        rtt_ms: Option<u64>,
+        consecutive_timeouts: u32,
+    },
+    Offline { reason: String },
+}
+
+impl NetworkQuality {
+    /// True only when the connection is genuinely offline or unplayable.
+    pub fn should_warn(&self) -> bool {
+        matches!(self, NetworkQuality::Offline { .. } | NetworkQuality::Unplayable { .. })
+    }
+
+    pub fn is_offline(&self) -> bool {
+        matches!(self, NetworkQuality::Offline { .. })
+    }
+
+    pub fn badge_text(&self) -> Option<String> {
+        match self {
+            NetworkQuality::Unknown | NetworkQuality::Playable { .. } => None,
+            NetworkQuality::Offline { .. } => Some("Offline — no internet connection".into()),
+            NetworkQuality::Unplayable { rtt_ms: Some(ms), .. } => {
+                Some(format!("Unplayable connection ({ms} ms)"))
+            }
+            NetworkQuality::Unplayable { rtt_ms: None, consecutive_timeouts } => {
+                Some(format!("Unplayable connection ({consecutive_timeouts} timeouts)"))
+            }
+        }
+    }
+
+    pub fn tooltip(&self) -> Option<String> {
+        match self {
+            NetworkQuality::Unknown | NetworkQuality::Playable { .. } => None,
+            NetworkQuality::Offline { reason } => Some(format!(
+                "Cannot reach Roblox cloud servers ({reason}). Check Wi-Fi or mobile data."
+            )),
+            NetworkQuality::Unplayable { rtt_ms: Some(ms), .. } => Some(format!(
+                "Network latency is {ms} ms (unplayable threshold: {UNPLAYABLE_RTT_MS} ms). Cloud saves and Team Create may stall."
+            )),
+            NetworkQuality::Unplayable { rtt_ms: None, consecutive_timeouts } => Some(format!(
+                "{consecutive_timeouts} consecutive network probes timed out. Cloud saves and Team Create may stall."
+            )),
+        }
+    }
+}
+
+/// Tracks lightweight background connectivity probes and classifies whether
+/// the connection has crossed the unplayable threshold.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkQualityTracker {
+    pub quality: NetworkQuality,
+    pub consecutive_timeouts: u32,
+    pub last_probe_at: Option<std::time::Instant>,
+    pub probe_inflight: bool,
+    pub dismissed_warning: bool,
+}
+
+impl NetworkQualityTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies a completed probe outcome and returns `true` if `should_warn()`
+    /// changed state (entered warning or recovered back to playable).
+    pub fn record(&mut self, outcome: NetworkProbeOutcome, now: std::time::Instant) -> bool {
+        let prev_warn = self.quality.should_warn();
+        self.probe_inflight = false;
+        self.last_probe_at = Some(now);
+
+        match outcome {
+            NetworkProbeOutcome::Connected { rtt_ms } => {
+                self.consecutive_timeouts = 0;
+                if rtt_ms >= UNPLAYABLE_RTT_MS {
+                    self.quality = NetworkQuality::Unplayable {
+                        rtt_ms: Some(rtt_ms),
+                        consecutive_timeouts: 0,
+                    };
+                } else {
+                    self.quality = NetworkQuality::Playable { rtt_ms };
+                    self.dismissed_warning = false;
+                }
+            }
+            NetworkProbeOutcome::Timeout => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                if self.consecutive_timeouts >= UNPLAYABLE_CONSECUTIVE_TIMEOUTS {
+                    self.quality = NetworkQuality::Unplayable {
+                        rtt_ms: None,
+                        consecutive_timeouts: self.consecutive_timeouts,
+                    };
+                }
+            }
+            NetworkProbeOutcome::Offline(reason) => {
+                self.quality = NetworkQuality::Offline { reason };
+            }
+        }
+
+        let now_warn = self.quality.should_warn();
+        if now_warn && !prev_warn {
+            self.dismissed_warning = false;
+        }
+        now_warn != prev_warn
+    }
+
+    /// Whether a new background probe should be launched now.
+    pub fn should_probe(&self, active_cloud: bool, now: std::time::Instant) -> bool {
+        if !active_cloud || self.probe_inflight {
+            return false;
+        }
+        match self.last_probe_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= NETWORK_PROBE_INTERVAL,
+        }
+    }
+
+    pub fn should_show_banner(&self) -> bool {
+        self.quality.should_warn() && !self.dismissed_warning
+    }
+
+    pub fn dismiss_warning(&mut self) {
+        self.dismissed_warning = true;
+    }
+
+    pub fn force_probe_now(&mut self) {
+        self.last_probe_at = None;
+    }
+}
+
+/// Extracts `host:port` from an HTTP(S) endpoint URL for lightweight TCP
+/// reachability probing (defaults to `apis.roblox.com:443`).
+pub fn probe_host_port_from_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        (443u16, trimmed)
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return "apis.roblox.com:443".to_string();
+    }
+    if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    }
+}
+
+/// Performs a single lightweight, blocking TCP connect probe (always call on a
+/// background thread, never on `android_main`).
+pub fn probe_tcp_endpoint(host_port: &str, timeout: std::time::Duration) -> NetworkProbeOutcome {
+    use std::io::ErrorKind;
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let t0 = std::time::Instant::now();
+    let addrs: Vec<_> = match host_port.to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(e) => {
+            return match e.kind() {
+                ErrorKind::TimedOut => NetworkProbeOutcome::Timeout,
+                _ => NetworkProbeOutcome::Offline(e.to_string()),
+            };
+        }
+    };
+    if addrs.is_empty() {
+        return NetworkProbeOutcome::Offline("DNS returned no addresses".into());
+    }
+
+    let mut addrs = addrs;
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs.into_iter().take(2) {
+        let remaining = timeout.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            return NetworkProbeOutcome::Timeout;
+        }
+        let t_conn = std::time::Instant::now();
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(_stream) => {
+                let rtt_ms = t_conn.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return NetworkProbeOutcome::Connected { rtt_ms };
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    match last_err {
+        Some(e) if e.kind() == ErrorKind::TimedOut => NetworkProbeOutcome::Timeout,
+        Some(e) => NetworkProbeOutcome::Offline(e.to_string()),
+        None => NetworkProbeOutcome::Offline("connection failed".into()),
+    }
 }
 
 #[cfg(test)]
@@ -940,7 +1306,7 @@ mod tests {
         let plan = live.plan();
         assert!(plan.ops.is_empty());
         assert_eq!(plan.unsynced.len(), 1);
-        assert!(plan.unsynced[0].1.starts_with("ReplicatedFirst.First"), "{:?}", plan.unsynced);
+        assert!(plan.unsynced[0].starts_with("ReplicatedFirst.First"), "{:?}", plan.unsynced);
     }
 
     /// Place A's LocalMapAssets: a new script was given the folder's referent (a
@@ -967,47 +1333,83 @@ mod tests {
         let plan = live.plan();
         assert!(plan.ops.is_empty(), "{plan:?}");
         assert_eq!(plan.unsynced.len(), 1);
-        assert!(plan.unsynced[0].1.contains("still on the Team Create server"), "{:?}", plan.unsynced);
+        assert!(plan.unsynced[0].contains("still on the Team Create server"), "{:?}", plan.unsynced);
     }
 
-    /// Built-in plugins write non-replicated runtime properties like
-    /// `StarterGui.ProcessUserInput`; they must never be sent to Team Create
-    /// (which would fail sync and block saving), while replicated properties
-    /// that use a wire alias (`Size`, `Color`, `MaterialVariant`, `Sandboxed`…)
-    /// must still be sent.
     #[test]
-    fn non_replicated_runtime_properties_are_skipped_without_dropping_wire_aliases() {
-        assert!(server_owned("StarterGui", "ProcessUserInput"));
-        assert!(server_owned("WrapLayer", "Color"));
-        for (class, prop) in [
-            ("Part", "Size"),
-            ("Part", "Color"),
-            ("Part", "Shape"),
-            ("Part", "MaterialVariant"),
-            ("Part", "CollisionGroup"),
-            ("MeshPart", "RenderFidelity"),
-            ("MeshPart", "MeshId"),
-            ("MeshPart", "TextureID"),
-            ("Script", "Sandboxed"),
-            ("Script", "Source"),
-            ("Folder", "Attributes"),
-            ("Frame", "Position"),
-        ] {
-            assert!(!server_owned(class, prop), "{class}.{prop} must replicate");
-        }
+    fn screen_gui_ignore_gui_inset_is_silently_skipped_in_creates_and_updates() {
+        assert!(non_replicated_twin_or_computed("ScreenGui", "IgnoreGuiInset"));
+        assert!(non_replicated_twin_or_computed("Lighting", "ClockTime"));
+        assert!(non_replicated_twin_or_computed("MaterialService", "Use2022Materials"));
+        assert!(non_replicated_twin_or_computed("Frame", "AbsoluteSize"));
+        assert!(non_replicated_twin_or_computed("Part", "ClassName"));
 
-        let (mut live, [.., root]) = Live::new();
-        let sg = live.doc.dom.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui"));
-        live.model.bind_local(0x2444, sg);
+        let (mut live, [server, ..]) = Live::new();
         live.start();
-        live.doc.set_props(
-            "Plugin",
-            vec![(sg, rbx_dom_weak::ustr("ProcessUserInput"), Variant::Bool(false))],
-            None,
+        let gui = live.new_inst(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Hud")
+                .with_property("IgnoreGuiInset", true)
+                .with_property("ScreenInsets", rbx_types::Enum::from_u32(1)),
         );
+        live.set_parent(gui, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        let Some(LiveOp::Create { props, .. }) = plan.ops.first() else { panic!("{plan:?}") };
+        let names: Vec<_> = props.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(!names.contains(&"IgnoreGuiInset"), "{names:?}");
+        assert!(names.contains(&"ScreenInsets"), "{names:?}");
+
+        // Property updates to IgnoreGuiInset on an existing ScreenGui are also skipped silently.
+        live.doc.mark_prop(gui, rbx_dom_weak::ustr("IgnoreGuiInset"));
         let plan = live.plan();
         assert!(plan.ops.is_empty(), "{:?}", plan.ops);
         assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+    }
+
+    #[test]
+    fn live_value_encodes_variant_enum_item() {
+        let model = LiveModel::new();
+        let item = Variant::EnumItem(rbx_types::EnumItem {
+            ty: "ScreenInsets".into(),
+            value: 2,
+        });
+        assert_eq!(live_value(&item, &model), Some(PropValue::Enum(2)));
+    }
+
+    #[test]
+    fn create_props_preserves_explicit_constraint_properties() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let part = live.new_inst(InstanceBuilder::new("Part").with_name("Body"));
+        let att = live.doc.dom.insert(part, InstanceBuilder::new("Attachment").with_name("Att"));
+        let lv = live.doc.dom.insert(
+            part,
+            InstanceBuilder::new("LinearVelocity")
+                .with_name("Mover")
+                .with_property("Enabled", true)
+                .with_property("MaxForce", 1000.0f32)
+                .with_property("VectorVelocity", rbx_types::Vector3::new(0.0, 0.0, 0.0))
+                .with_property("Attachment0", att),
+        );
+        live.set_parent(part, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        let lv_create = plan.ops.iter().find_map(|op| match op {
+            LiveOp::Create { reference, props, .. } if *reference == lv => Some(props),
+            _ => None,
+        }).expect("LinearVelocity Create op");
+        let names: Vec<_> = lv_create.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"Enabled"), "Enabled should be preserved: {names:?}");
+        assert!(names.contains(&"MaxForce"), "MaxForce should be preserved: {names:?}");
+        assert!(names.contains(&"VectorVelocity"), "VectorVelocity should be preserved: {names:?}");
+        assert!(!names.contains(&"Attachment0"), "Ref property must still be deferred: {names:?}");
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            LiveOp::Property { reference, name, value: PropValue::Ref(Some(_)), .. }
+                if *reference == lv && name == "Attachment0"
+        )));
     }
 }
 
@@ -1100,10 +1502,10 @@ mod studio_parity_tests {
             next += 1;
             Ok(next)
         });
-        for (_, line) in &plan.skipped {
+        for line in &plan.skipped {
             println!("SKIPPED {line}");
         }
-        for (_, line) in &plan.unsynced {
+        for line in &plan.unsynced {
             println!("UNSYNCED {line}");
         }
         for op in plan.ops {
@@ -1126,285 +1528,6 @@ mod studio_parity_tests {
             };
             println!("{} {class} {} bytes; wire: {}; writer skipped: {skipped:?}", path(&doc, reference), frame.len(), wire.join(" | "));
         }
-    }
-
-    #[test]
-    fn not_replicated_camera_and_avatar_props_stay_local() {
-        use rbx_dom_weak::InstanceBuilder;
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let mut model = LiveModel::new();
-        model.bind_local(1, doc.dom.root_ref());
-        model.bind_local(2, ws);
-        let acc = doc.insert(ws, InstanceBuilder::new("Accessory").with_name("Hat"));
-        let handle = doc.insert(acc, InstanceBuilder::new("Part").with_name("Handle"));
-        let mesh = doc.insert(
-            handle,
-            InstanceBuilder::new("SpecialMesh")
-                .with_name("Mesh")
-                .with_property("LODX", Variant::Enum(rbx_types::Enum::from_u32(2)))
-                .with_property("LODY", Variant::Enum(rbx_types::Enum::from_u32(2))),
-        );
-        let wrap = doc.insert(
-            handle,
-            InstanceBuilder::new("WrapTarget")
-                .with_name("Wrap")
-                .with_property("HSRContent", Variant::Content(rbx_types::Content::from_uri("rbxassetid://123"))),
-        );
-        let cam = doc.insert(
-            acc,
-            InstanceBuilder::new("Camera")
-                .with_name("ThumbnailCamera")
-                .with_property("CameraSubject", Variant::Ref(handle)),
-        );
-        let mut next = 100u64;
-        let p = plan(&doc, &mut model, &[Mark::Tree(acc)], &mut || {
-            next += 1;
-            Ok(next)
-        });
-        assert!(p.unsynced.is_empty(), "{:?}", p.unsynced);
-        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
-        assert!(model.server_id(cam).is_none(), "ThumbnailCamera must stay local");
-        assert!(model.server_id(mesh).is_some());
-        assert!(model.server_id(wrap).is_some());
-        let mesh_op = p.ops.iter().find_map(|o| match o {
-            LiveOp::Create { reference, props, .. } if *reference == mesh => Some(props),
-            _ => None,
-        }).unwrap();
-        assert!(!mesh_op.iter().any(|(n, _)| n == "LODX" || n == "LODY"));
-        let wrap_op = p.ops.iter().find_map(|o| match o {
-            LiveOp::Create { reference, props, .. } if *reference == wrap => Some(props),
-            _ => None,
-        }).unwrap();
-        assert!(!wrap_op.iter().any(|(n, _)| n == "HSRContent"));
-    }
-
-    #[test]
-    fn lighting_clock_time_edits_replicate_time_of_day_once() {
-        let mut doc = Document::new_place();
-        let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").unwrap();
-        // Simulate Team Create join: Lighting holds only TimeOfDay.
-        if let Some(inst) = doc.dom.get_by_ref_mut(lighting) {
-            inst.properties.remove(&rbx_dom_weak::ustr("ClockTime"));
-            inst.properties.insert(rbx_dom_weak::ustr("TimeOfDay"), Variant::String("07:36:00".into()));
-        }
-        let mut model = LiveModel::new();
-        model.bind_local(1, doc.dom.root_ref());
-        model.bind_local(2, lighting);
-
-        // Slider drag path (`set_prop_live`).
-        let _ = doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
-        doc.set_prop_live(lighting, rbx_dom_weak::ustr("ClockTime"), Variant::Float32(9.0));
-        let rustudio_core::doc::Marks::Some(marks) = doc.marks_for(rustudio_core::doc::Reader::TeamCreate) else { panic!() };
-        let mut next = 100u64;
-        let p = plan(&doc, &mut model, &marks, &mut || { next += 1; Ok(next) });
-        assert!(p.unsynced.is_empty(), "{:?}", p.unsynced);
-        let props: Vec<_> = p.ops.iter().filter_map(|o| match o {
-            LiveOp::Property { class, name, value, .. } => Some((class.as_str(), name.as_str(), value.clone())),
-            _ => None,
-        }).collect();
-        assert_eq!(props, vec![("Lighting", "TimeOfDay", PropValue::String("09:00:00".into()))]);
-
-        // Even a bare ClockTime mark translates to TimeOfDay without sending ClockTime.
-        let p2 = plan(&doc, &mut model, &[Mark::Prop(lighting, rbx_dom_weak::ustr("ClockTime"))], &mut || { next += 1; Ok(next) });
-        assert!(p2.unsynced.is_empty(), "{:?}", p2.unsynced);
-        let props2: Vec<_> = p2.ops.iter().filter_map(|o| match o {
-            LiveOp::Property { class, name, value, .. } => Some((class.as_str(), name.as_str(), value.clone())),
-            _ => None,
-        }).collect();
-        assert_eq!(props2, vec![("Lighting", "TimeOfDay", PropValue::String("09:00:00".into()))]);
-    }
-
-    #[test]
-    fn twin_and_wire_aliased_properties_replicate_canonically() {
-        use rbx_dom_weak::InstanceBuilder;
-        use rbx_types::{BrickColor, ContentId, Enum, UDim};
-
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").unwrap();
-
-        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("P"));
-        let script = doc.insert(ws, InstanceBuilder::new("Script").with_name("S"));
-        let fire = doc.insert(part, InstanceBuilder::new("Fire").with_name("F"));
-        let smoke = doc.insert(part, InstanceBuilder::new("Smoke").with_name("Sm"));
-        let model_inst = doc.insert(ws, InstanceBuilder::new("Model").with_name("M"));
-        let hum = doc.insert(model_inst, InstanceBuilder::new("Humanoid").with_name("H"));
-        let truss = doc.insert(ws, InstanceBuilder::new("TrussPart").with_name("T"));
-        let bc = doc.insert(model_inst, InstanceBuilder::new("BodyColors").with_name("BC"));
-        let sg = doc.insert(ws, InstanceBuilder::new("ScreenGui").with_name("SG"));
-        let corner = doc.insert(sg, InstanceBuilder::new("UICorner").with_name("UC"));
-        let sky = doc.insert(lighting, InstanceBuilder::new("Sky").with_name("Sky"));
-        let decal = doc.insert(part, InstanceBuilder::new("Decal").with_name("D"));
-        let weld = doc.insert(part, InstanceBuilder::new("WeldConstraint").with_name("W"));
-
-        let mut model = LiveModel::new();
-        for (i, r) in [
-            doc.dom.root_ref(), ws, lighting, part, script, fire, smoke, model_inst, hum, truss, bc, sg, corner, sky, decal, weld,
-        ].into_iter().enumerate() {
-            model.bind_local((i + 1) as u64, r);
-        }
-
-        let _ = doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
-
-        doc.set_prop_live(part, rbx_dom_weak::ustr("BrickColor"), Variant::BrickColor(BrickColor::BrightRed));
-        doc.set_prop_live(script, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
-        doc.set_prop_live(fire, rbx_dom_weak::ustr("Heat"), Variant::Float32(15.0));
-        doc.set_prop_live(fire, rbx_dom_weak::ustr("Size"), Variant::Float32(10.0));
-        doc.set_prop_live(smoke, rbx_dom_weak::ustr("Opacity"), Variant::Float32(0.8));
-        doc.set_prop_live(smoke, rbx_dom_weak::ustr("RiseVelocity"), Variant::Float32(4.0));
-        doc.set_prop_live(smoke, rbx_dom_weak::ustr("Size"), Variant::Float32(3.0));
-        doc.set_prop_live(model_inst, rbx_dom_weak::ustr("Scale"), Variant::Float32(2.0));
-        doc.set_prop_live(hum, rbx_dom_weak::ustr("Health"), Variant::Float32(55.0));
-        doc.set_prop_live(truss, rbx_dom_weak::ustr("Style"), Variant::Enum(Enum::from_u32(1)));
-        doc.set_prop_live(bc, rbx_dom_weak::ustr("HeadColor"), Variant::BrickColor(BrickColor::BrightBlue));
-        doc.set_prop_live(sg, rbx_dom_weak::ustr("IgnoreGuiInset"), Variant::Bool(true));
-        doc.set_prop_live(corner, rbx_dom_weak::ustr("CornerRadius"), Variant::UDim(UDim::new(0.0, 12)));
-        doc.set_prop_live(sky, rbx_dom_weak::ustr("SkyboxBk"), Variant::ContentId(ContentId::from("rbxassetid://999")));
-        doc.set_prop_live(decal, rbx_dom_weak::ustr("Texture"), Variant::ContentId(ContentId::from("rbxassetid://888")));
-        doc.set_prop_live(weld, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
-
-        let rustudio_core::doc::Marks::Some(marks) = doc.marks_for(rustudio_core::doc::Reader::TeamCreate) else { panic!() };
-        let mut next = 100u64;
-        let p = plan(&doc, &mut model, &marks, &mut || { next += 1; Ok(next) });
-        assert!(p.unsynced.is_empty(), "{:?}", p.unsynced);
-
-        let sent: Vec<(&str, &str)> = p.ops.iter().filter_map(|o| match o {
-            LiveOp::Property { class, name, .. } => Some((class.as_str(), name.as_str())),
-            _ => None,
-        }).collect();
-
-        for want in [
-            ("Part", "Color"),
-            ("Script", "Disabled"),
-            ("Fire", "Heat"),
-            ("Fire", "Size"),
-            ("Smoke", "Opacity"),
-            ("Smoke", "RiseVelocity"),
-            ("Smoke", "Size"),
-            ("Model", "Scale"),
-            ("Humanoid", "Health_XML"),
-            ("TrussPart", "Style"),
-            ("BodyColors", "HeadColor3"),
-            ("ScreenGui", "ScreenInsets"),
-            ("UICorner", "TopLeftRadius"),
-            ("UICorner", "TopRightRadius"),
-            ("UICorner", "BottomLeftRadius"),
-            ("UICorner", "BottomRightRadius"),
-            ("Sky", "SkyboxBackContent"),
-            ("Decal", "TextureContent"),
-            ("WeldConstraint", "State"),
-        ] {
-            assert_eq!(
-                sent.iter().filter(|&&x| x == want).count(),
-                1,
-                "expected {want:?} sent once; got {sent:?}"
-            );
-        }
-        // None of the non-replicated legacy aliases should be sent directly.
-        for forbidden in [
-            ("Part", "BrickColor"),
-            ("Script", "Enabled"),
-            ("BodyColors", "HeadColor"),
-            ("ScreenGui", "IgnoreGuiInset"),
-            ("UICorner", "CornerRadius"),
-            ("Sky", "SkyboxBk"),
-            ("Decal", "Texture"),
-            ("WeldConstraint", "Enabled"),
-        ] {
-            assert!(!sent.contains(&forbidden), "should not send non-replicated {forbidden:?}; got {sent:?}");
-        }
-        // Verify class-aware wire names for Fire/Smoke/Model/TrussPart/Humanoid.
-        assert_eq!(rustudio_net::writer::wire_name_for("Fire", "Heat"), "heat_xml");
-        assert_eq!(rustudio_net::writer::wire_name_for("Fire", "Size"), "size_xml");
-        assert_eq!(rustudio_net::writer::wire_name_for("Part", "Size"), "size");
-        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "Opacity"), "opacity_xml");
-        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "RiseVelocity"), "riseVelocity_xml");
-        assert_eq!(rustudio_net::writer::wire_name_for("Smoke", "Size"), "size_xml");
-        assert_eq!(rustudio_net::writer::wire_name_for("Model", "Scale"), "ScaleFactor");
-        assert_eq!(rustudio_net::writer::wire_name_for("TrussPart", "Style"), "style");
-        assert_eq!(rustudio_net::writer::wire_name_for("Humanoid", "Health"), "Health_XML");
-        assert_eq!(rustudio_net::writer::wire_name_for("Sound", "PlaybackSpeed"), "Pitch");
-        assert!(!server_owned("Sound", "PlaybackSpeed"));
-    }
-
-    #[test]
-    fn create_props_strips_materialized_default_base_properties() {
-        let mut doc = Document::new_place();
-        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
-        let mut model = LiveModel::new();
-        model.bind_local(1, ws);
-
-        let part = doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("PastedPart"));
-        {
-            let inst = doc.dom.get_by_ref_mut(part).unwrap();
-            inst.properties.insert("Tags".into(), Variant::Tags(rbx_types::Tags::new()));
-            inst.properties.insert("Attributes".into(), Variant::Attributes(rbx_types::Attributes::new()));
-            inst.properties.insert("SourceAssetId".into(), Variant::Int64(-1));
-            inst.properties.insert("Capabilities".into(), Variant::SecurityCapabilities(rbx_types::SecurityCapabilities::from_bits(0)));
-            inst.properties.insert("DefinesCapabilities".into(), Variant::Bool(false));
-            inst.properties.insert("CustomPhysicalProperties".into(), Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default));
-            inst.properties.insert("WorldPivotData".into(), Variant::OptionalCFrame(None));
-            inst.properties.insert("Size".into(), Variant::Vector3(rbx_types::Vector3::new(6.0, 2.0, 4.0)));
-        }
-        let mut deferred = Vec::new();
-        let mut skipped = Vec::new();
-        let props = create_props(&doc, &model, part, &mut deferred, &mut skipped);
-        let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
-        for forbidden in [
-            "Tags",
-            "Attributes",
-            "SourceAssetId",
-            "Capabilities",
-            "DefinesCapabilities",
-            "CustomPhysicalProperties",
-            "WorldPivotData",
-        ] {
-            assert!(!names.contains(&forbidden), "default/empty {forbidden} should be stripped; got {names:?}");
-        }
-        assert!(names.contains(&"Size"), "non-default Size should be kept; got {names:?}");
-    }
-
-    #[test]
-    fn server_owned_rejects_unique_id_and_history_id_and_create_props_normalizes_defaults() {
-        assert!(server_owned("Part", "UniqueId"));
-        assert!(server_owned("Part", "HistoryId"));
-        assert!(server_owned("Script", "UniqueId"));
-        assert!(server_owned("Frame", "HistoryId"));
-
-        let mut doc = Document::new_place();
-        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
-        let mut model = LiveModel::new();
-        model.bind_local(1, ws);
-
-        let part = doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("ClonedPart"));
-        {
-            let inst = doc.dom.get_by_ref_mut(part).unwrap();
-            inst.properties.insert("UniqueId".into(), Variant::UniqueId(rbx_types::UniqueId::new(1, 2, 3)));
-            inst.properties.insert("HistoryId".into(), Variant::UniqueId(rbx_types::UniqueId::new(4, 5, 6)));
-            // Materialized default Medium stone grey (163, 162, 165) as Color3uint8.
-            inst.properties.insert("Color".into(), Variant::Color3uint8(rbx_types::Color3uint8::new(163, 162, 165)));
-            inst.properties.insert("formFactorRaw".into(), Variant::Enum(rbx_types::Enum::from_u32(1)));
-            inst.properties.insert("formFactor".into(), Variant::Enum(rbx_types::Enum::from_u32(1)));
-            inst.properties.insert("AttributesSerialize".into(), Variant::BinaryString(vec![1, 2, 3].into()));
-        }
-        let mut skipped = Vec::new();
-        let mut deferred = Vec::new();
-        let props = create_props(&doc, &model, part, &mut skipped, &mut deferred);
-        let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
-        for forbidden in ["UniqueId", "HistoryId", "Color", "formFactorRaw", "formFactor", "AttributesSerialize"] {
-            assert!(!names.contains(&forbidden), "{forbidden} should be omitted; got {names:?}");
-        }
-        assert!(skipped.is_empty(), "{skipped:?}");
-
-        // Non-default Color3uint8 must still be emitted.
-        doc.dom
-            .get_by_ref_mut(part)
-            .unwrap()
-            .properties
-            .insert("Color".into(), Variant::Color3uint8(rbx_types::Color3uint8::new(255, 0, 0)));
-        let props2 = create_props(&doc, &model, part, &mut skipped, &mut deferred);
-        assert!(props2.iter().any(|(n, _)| n == "Color"), "non-default Color must be emitted; got {props2:?}");
     }
 
     #[test]
@@ -1463,7 +1586,7 @@ mod studio_parity_tests {
                 next += 1;
                 Ok(next)
             });
-            for (_, line) in &plan.skipped {
+            for line in &plan.skipped {
                 println!("SKIPPED {line}");
             }
             for op in plan.ops {
@@ -1479,5 +1602,149 @@ mod studio_parity_tests {
                 println!("{} {class} {} bytes; wire: {}; writer skipped: {skipped:?}", path(&doc, reference), frame.len(), wire.join(" | "));
             }
         }
+    }
+
+    #[test]
+    fn tc_fallback_state_machine_opens_local_copy_auto_retries_then_offers_manual_retry() {
+        let t0 = std::time::Instant::now();
+        let mut fb = TeamCreateFallback::begin(
+            42,
+            1001,
+            "My Place".into(),
+            "handshake timeout".into(),
+        );
+        assert!(fb.is_downloading_local_copy());
+        assert!(fb.on_document_reset(), "first doc reset must preserve fallback while installing local copy");
+        assert!(!fb.preserve_next_doc_reset);
+
+        assert!(fb.on_local_copy_opened(77, 42, "My Place", t0));
+        assert_eq!(fb.document_id, Some(77));
+        assert_eq!(fb.due_auto_attempt(t0), None);
+        assert_eq!(fb.due_auto_attempt(t0 + TC_FALLBACK_FIRST_RETRY_DELAY), Some(1));
+
+        // Attempt 1 starts and fails -> schedules attempt 2.
+        fb.mark_enabling(1);
+        assert!(fb.is_enabling());
+        let t1 = t0 + TC_FALLBACK_FIRST_RETRY_DELAY;
+        fb.on_reconnect_failed("server busy".into(), t1);
+        assert_eq!(fb.due_auto_attempt(t1), None);
+        assert_eq!(fb.due_auto_attempt(t1 + TC_FALLBACK_SECOND_RETRY_DELAY), Some(2));
+
+        // Attempt 2 starts and fails -> settles in RetryAvailable (never loops local download).
+        fb.mark_enabling(2);
+        let t2 = t1 + TC_FALLBACK_SECOND_RETRY_DELAY;
+        fb.on_reconnect_failed("session unavailable".into(), t2);
+        assert_eq!(
+            fb.stage,
+            TeamCreateFallbackStage::RetryAvailable {
+                attempts: 2,
+                last_error: "session unavailable".into(),
+            }
+        );
+        assert_eq!(fb.due_auto_attempt(t2 + std::time::Duration::from_secs(60)), None);
+
+        // User taps 1-tap "Retry Team Create" -> enters EnablingTeamCreate attempt 3.
+        fb.dismissed = true;
+        let next = fb.request_manual_retry();
+        assert_eq!(next, 3);
+        assert!(!fb.dismissed);
+        assert_eq!(fb.stage, TeamCreateFallbackStage::EnablingTeamCreate { attempt: 3 });
+
+        // Subsequent doc reset (user opened a different place) clears fallback.
+        assert!(!fb.on_document_reset());
+    }
+
+    #[test]
+    fn tc_fallback_offline_defers_to_manual_retry() {
+        let t0 = std::time::Instant::now();
+        let mut fb = TeamCreateFallback::begin_for_open_doc(
+            99,
+            555,
+            "".into(),
+            12,
+            "connection reset".into(),
+            t0,
+        );
+        assert_eq!(fb.display_name(), "Place 555");
+        assert_eq!(fb.due_auto_attempt(t0 + TC_FALLBACK_FIRST_RETRY_DELAY), Some(1));
+        fb.on_offline_defer(1);
+        assert!(matches!(
+            fb.stage,
+            TeamCreateFallbackStage::RetryAvailable { attempts: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn network_quality_classifier_ignores_normal_mobile_and_warns_only_at_unplayable_or_offline() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = NetworkQualityTracker::new();
+        assert!(!tracker.quality.should_warn());
+        assert!(!tracker.should_show_banner());
+        assert!(tracker.should_probe(true, t0));
+        assert!(!tracker.should_probe(false, t0));
+
+        // Normal Wi-Fi / 4G / 5G latencies (even high mobile latency like 1999ms) stay quiet.
+        for rtt in [35u64, 180, 450, 1200, UNPLAYABLE_RTT_MS - 1] {
+            assert!(!tracker.record(NetworkProbeOutcome::Connected { rtt_ms: rtt }, t0));
+            assert_eq!(tracker.quality, NetworkQuality::Playable { rtt_ms: rtt });
+            assert!(!tracker.quality.should_warn());
+            assert!(tracker.quality.badge_text().is_none());
+        }
+
+        // 1 or 2 transient timeouts do NOT nag.
+        assert!(!tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert!(!tracker.quality.should_warn());
+        assert!(!tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert!(!tracker.quality.should_warn());
+
+        // 3rd consecutive timeout crosses the unplayable threshold.
+        assert!(tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert_eq!(
+            tracker.quality,
+            NetworkQuality::Unplayable {
+                rtt_ms: None,
+                consecutive_timeouts: UNPLAYABLE_CONSECUTIVE_TIMEOUTS,
+            }
+        );
+        assert!(tracker.quality.should_warn());
+        assert!(tracker.should_show_banner());
+
+        // Dismissal hides banner for current incident.
+        tracker.dismiss_warning();
+        assert!(!tracker.should_show_banner());
+
+        // Recovery to playable immediately clears warning & resets dismissal.
+        assert!(tracker.record(NetworkProbeOutcome::Connected { rtt_ms: 140 }, t0));
+        assert_eq!(tracker.quality, NetworkQuality::Playable { rtt_ms: 140 });
+        assert_eq!(tracker.consecutive_timeouts, 0);
+        assert!(!tracker.quality.should_warn());
+
+        // RTT >= 2000ms triggers Unplayable warning again.
+        assert!(tracker.record(NetworkProbeOutcome::Connected { rtt_ms: UNPLAYABLE_RTT_MS }, t0));
+        assert_eq!(
+            tracker.quality,
+            NetworkQuality::Unplayable {
+                rtt_ms: Some(UNPLAYABLE_RTT_MS),
+                consecutive_timeouts: 0,
+            }
+        );
+        assert!(tracker.should_show_banner());
+
+        // Offline classification triggers warning with reason.
+        assert!(!tracker.record(NetworkProbeOutcome::Offline("no route to host".into()), t0));
+        assert!(tracker.quality.is_offline());
+        assert!(tracker.quality.should_warn());
+        assert!(tracker.quality.badge_text().unwrap().contains("Offline"));
+
+        // Interval throttling prevents probe spam.
+        assert!(!tracker.should_probe(true, t0 + std::time::Duration::from_secs(5)));
+        assert!(tracker.should_probe(true, t0 + NETWORK_PROBE_INTERVAL));
+    }
+
+    #[test]
+    fn probe_host_port_parses_https_http_and_fallback() {
+        assert_eq!(probe_host_port_from_endpoint("https://apis.roblox.com"), "apis.roblox.com:443");
+        assert_eq!(probe_host_port_from_endpoint("http://127.0.0.1:8080/v1"), "127.0.0.1:8080");
+        assert_eq!(probe_host_port_from_endpoint(""), "apis.roblox.com:443");
     }
 }

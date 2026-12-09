@@ -192,28 +192,9 @@ struct Asked {
     /// The settings the page showed (what a change starts from).
     settings: Option<MenuSettings>,
     fullscreen: Option<bool>,
-    inspect_user: Option<i64>,
 }
 
 impl Game {
-    /// The Device Simulator's Android back button: Roblox's in-game menu
-    /// opens or closes (GuiService.MenuOpened fires), with no key event
-    /// (measured in Studio). With Roblox's CoreScripts it is their
-    /// SettingsHub.
-    pub fn android_back(&mut self) {
-        let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
-        if !core_scripts {
-            self.toggle_game_menu();
-            return;
-        }
-        let _ = self.run_luau_as(
-            rustudio_engine::runtime::Side::Client,
-            r#"local hub = require(game:GetService("CoreGui").RobloxGui.Modules.Settings.SettingsHub)
-hub:ToggleVisibility()"#,
-            rustudio_engine::runtime::security::CORE,
-        );
-    }
-
     /// Esc during Play opens (and closes) the in-game menu, as in Roblox; a
     /// focused TextBox or the chat box take Esc first. On a confirmation
     /// page Esc goes back to the tab it came from (SettingsHub:PopMenu).
@@ -297,7 +278,7 @@ hub:ToggleVisibility()"#,
     /// 20) 208 px down, the Robux total under it, "Buy items" (120 × 40) on
     /// the right; then a 100 px row per item, 16 px apart (placeholder rows
     /// while loading). Buying is not wired: it never spends Robux here.
-    pub(crate) fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Some(view) = rustudio_engine::gui::share().inspect.clone() else { return };
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);
@@ -421,15 +402,14 @@ hub:ToggleVisibility()"#,
         let confirm = matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave);
         // SettingsHub's sizes: the page view is as tall as the screen allows
         // (5% margins, the bars), at most 600 and at least 150.
-        let pad_x = PAD_X.min((rect.width() * 0.05).max(8.0));
-        let hub_w = HUB_W.min((rect.width() - 2.0 * pad_x - 16.0).max(160.0));
+        let hub_w = HUB_W.min(rect.width() - 2.0 * PAD_X - 24.0).max(320.0);
         let buffer = 0.05 * rect.height();
-        let page_h = (rect.height() - 2.0 * buffer - BAR_H - BOTTOM_H).clamp(120.0, 600.0);
+        let page_h = (rect.height() - 2.0 * buffer - BAR_H - BOTTOM_H).clamp(150.0, 600.0);
         let size = if confirm {
             // The confirmation page: its question (200 tall) and two 200×50 buttons.
-            Vec2::new(hub_w + 2.0 * pad_x, 250.0 + PAD_BOTTOM + 20.0)
+            Vec2::new(hub_w + 2.0 * PAD_X, 250.0 + PAD_BOTTOM + 20.0)
         } else {
-            Vec2::new(hub_w + 2.0 * pad_x, BAR_H + page_h + BOTTOM_H + PAD_BOTTOM)
+            Vec2::new(hub_w + 2.0 * PAD_X, BAR_H + page_h + BOTTOM_H + PAD_BOTTOM)
         };
         // Centred, 10 px low (Theme.MenuContainerPosition).
         let container = Rect::from_center_size(rect.center() + Vec2::new(0.0, 10.0 + dy), size);
@@ -443,8 +423,8 @@ hub:ToggleVisibility()"#,
         let shield = ui.interact(rect, ui.id().with("game_menu_shield"), Sense::click());
         let _ = shield;
         let inner = Rect::from_min_max(
-            container.min + Vec2::new(pad_x, 0.0),
-            container.max - Vec2::new(pad_x, PAD_BOTTOM),
+            container.min + Vec2::new(PAD_X, 0.0),
+            container.max - Vec2::new(PAD_X, PAD_BOTTOM),
         );
         let mut asked = Asked::default();
         let mut rects: HashMap<&'static str, Rect> = HashMap::new();
@@ -540,24 +520,17 @@ hub:ToggleVisibility()"#,
             // GameSettings.lua: each ValueChanged plays VolumeChangeSound
             // (rbxasset://sounds/uuhhh.mp3) from the start at Volume = level / 10.
             if changed {
-                if let Some(b) = rustudio_core::assets::read_local_bytes("rbxasset://sounds/uuhhh.mp3", None) {
+                if let Some(b) = rustudio_core::assets::resolve("rbxasset://sounds/uuhhh.mp3", None)
+                    .and_then(|p| std::fs::read(p).ok())
+                {
                     let a = g.audio.get_or_insert_with(rustudio_engine::audio::Audio::new);
-                    let _ = a.play(u64::MAX, b, f, 1.0, false, 0.0, Default::default());
+                    let _ = a.play(u64::MAX, std::sync::Arc::new(b), f, 1.0, false, 0.0, Default::default());
                 }
             }
         }
         if let Some(on) = asked.inverted {
             g.menu.lua.push(format!(
                 "UserSettings():GetService(\"UserGameSettings\").CameraYInverted = {on}"
-            ));
-        }
-        if let Some(uid) = asked.inspect_user {
-            g.menu_open = false;
-            g.menu_events.push(false);
-            g.menu.changed_at = Some(now);
-            g.menu.back = None;
-            g.menu.lua.push(format!(
-                "game:GetService(\"GuiService\"):InspectPlayerFromUserId({uid})"
             ));
         }
         if asked.close || asked.reset || asked.leave {
@@ -784,7 +757,7 @@ hub:ToggleVisibility()"#,
         // (5 px top padding: PageViewInnerFrame's UIPadding)
         let top = view.min + Vec2::new(0.0, 5.0 - scroll);
         let height = match page {
-            MenuPage::People => self.menu_people(ui, &p, top, view.width(), interactive, asked),
+            MenuPage::People => self.menu_people(&ctx, &p, top, view.width()),
             MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked),
             MenuPage::Captures => {
                 let c = Pos2::new(view.center().x, top.y + 120.0);
@@ -850,19 +823,9 @@ hub:ToggleVisibility()"#,
     }
 
     /// Players.lua: a 62 px row per player, 80 apart (Slate, 8 px corners),
-    /// headshot 36 at 12,12, display name over @name from x = 60, plus an
-    /// Examine button on the right to open the Avatar Inspect menu.
-    fn menu_people(
-        &self,
-        ui: &mut egui::Ui,
-        p: &egui::Painter,
-        top: Pos2,
-        w: f32,
-        interactive: bool,
-        asked: &mut Asked,
-    ) -> f32 {
-        let ctx = ui.ctx().clone();
-        let players: Vec<(i64, String, String)> = self
+    /// headshot 36 at 12,12, display name over @name from x = 60.
+    fn menu_people(&self, ctx: &egui::Context, p: &egui::Painter, top: Pos2, w: f32) -> f32 {
+        let players: Vec<(String, String)> = self
             .play
             .as_ref()
             .and_then(|s| {
@@ -876,26 +839,19 @@ hub:ToggleVisibility()"#,
                         .filter_map(|c| d.dom.get_by_ref(*c))
                         .filter(|i| i.class == "Player")
                         .map(|i| {
-                            let uid = match i.properties.get(&rbx_dom_weak::ustr("UserId")) {
-                                Some(Variant::Int64(n)) => *n,
-                                Some(Variant::Int32(n)) => *n as i64,
-                                _ => 0,
-                            };
                             let display = match i.properties.get(&rbx_dom_weak::ustr("DisplayName")) {
                                 Some(Variant::String(t)) if !t.is_empty() => t.clone(),
                                 _ => i.name.clone(),
                             };
-                            (uid, display, i.name.clone())
+                            (display, i.name.clone())
                         })
                         .collect(),
                 )
             })
             .unwrap_or_default();
-        let name_f = font(&ctx, 18.0, Weight::Medium);
-        let user_f = font(&ctx, 14.0, Weight::Regular);
-        let btn_f = font(&ctx, 14.0, Weight::Medium);
-        let mut inspect_uid: Option<i64> = None;
-        for (n, (uid, display, user)) in players.iter().enumerate() {
+        let name_f = font(ctx, 18.0, Weight::Medium);
+        let user_f = font(ctx, 14.0, Weight::Regular);
+        for (n, (display, user)) in players.iter().enumerate() {
             let r = Rect::from_min_size(top + Vec2::new(0.0, 80.0 * n as f32), Vec2::new(w, 62.0));
             p.rect_filled(r, CornerRadius::same(RADIUS as u8), SLATE);
             let head = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(36.0));
@@ -904,7 +860,7 @@ hub:ToggleVisibility()"#,
                 head.center(),
                 egui::Align2::CENTER_CENTER,
                 display.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                font(&ctx, 18.0, Weight::Bold),
+                font(ctx, 18.0, Weight::Bold),
                 Color32::WHITE,
             );
             p.text(
@@ -921,26 +877,6 @@ hub:ToggleVisibility()"#,
                 user_f.clone(),
                 Color32::from_rgb(162, 162, 162),
             );
-            if *uid != 0 && w >= 240.0 {
-                let btn = Rect::from_min_size(
-                    Pos2::new(r.max.x - 108.0, r.center().y - 16.0),
-                    Vec2::new(96.0, 32.0),
-                );
-                let resp = if interactive {
-                    Some(ui.interact(btn, egui::Id::new(("menu_people_inspect", n)), egui::Sense::click()))
-                } else {
-                    None
-                };
-                let hovered = resp.as_ref().is_some_and(|r| r.hovered());
-                p.rect_filled(btn, CornerRadius::same(6), if hovered { white(0.22) } else { white(0.12) });
-                p.text(btn.center(), egui::Align2::CENTER_CENTER, "Examine", btn_f.clone(), Color32::WHITE);
-                if resp.is_some_and(|r| r.clicked()) {
-                    inspect_uid = Some(*uid);
-                }
-            }
-        }
-        if let Some(uid) = inspect_uid {
-            asked.inspect_user = Some(uid);
         }
         if players.is_empty() {
             p.text(

@@ -309,53 +309,9 @@ struct WireRec {
     seen: Option<(Option<Ref>, String, Option<Ref>, String)>,
 }
 
-/// (target, pin) → [(source, source pin)] over connected wires.
-type Inputs = HashMap<(Ref, String), Vec<(Ref, String)>>;
-
-/// The frame's walks over `Media::nodes`, made once per change of it: each
-/// node's place in it, and in its order the AudioPlayers, AudioEmitters and
-/// sinks (AudioDeviceOutput, or AudioAnalyzer: true).
-#[derive(Default)]
-struct NodeLists {
-    at: rustc_hash::FxHashMap<Ref, usize>,
-    players: Vec<Ref>,
-    emitters: Vec<Ref>,
-    sinks: Vec<(Ref, bool)>,
-}
-
-impl NodeLists {
-    fn of(nodes: &[(Ref, String)]) -> Self {
-        let mut l = NodeLists::default();
-        for (i, (r, c)) in nodes.iter().enumerate() {
-            l.at.insert(*r, i);
-            match c.as_str() {
-                "AudioPlayer" => l.players.push(*r),
-                "AudioEmitter" => l.emitters.push(*r),
-                "AudioDeviceOutput" => l.sinks.push((*r, false)),
-                "AudioAnalyzer" => l.sinks.push((*r, true)),
-                _ => {}
-            }
-        }
-        l
-    }
-
-    fn has_output(&self) -> bool {
-        self.sinks.iter().any(|(_, analyzer)| !analyzer)
-    }
-}
-
 enum Load {
     Fetch(u64, bool),
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
-    #[cfg(target_arch = "wasm32")]
-    Vfs(bool),
-}
-
-enum SoundLoad {
-    Fetch(u64, bool),
-    Probe(std::sync::mpsc::Receiver<Result<f64, String>>),
-    #[cfg(target_arch = "wasm32")]
-    Vfs(bool),
 }
 
 #[derive(Default)]
@@ -386,29 +342,10 @@ struct Action {
 }
 
 pub struct Media {
-    /// (Fx hashing: looked up for every wire several times a frame.)
-    wires: rustc_hash::FxHashMap<Ref, WireRec>,
+    wires: HashMap<Ref, WireRec>,
     wire_order: Vec<Ref>,
-    /// Wirable instances (and VideoFrames) in the DataModel at the last scan,
-    /// by class. Shared: the step reads it every frame without copying it.
-    nodes: Arc<[(Ref, String)]>,
-    /// What the frame's walks read off `nodes`, made with it (`NodeLists`).
-    lists: Arc<NodeLists>,
-    /// Wires in the index at the last scan (with `nodes`: unchanged while
-    /// the index is).
-    indexed_wires: Vec<Ref>,
-    /// Moves whenever what `render` maps the connected wires into can
-    /// change: a wire's validity or Connected, its four properties (checked
-    /// by `validate`), the wire list, a wire leaving the document. The map
-    /// is kept with the number it was made at.
-    graph_rev: u64,
-    wire_count: usize,
-    inputs: Option<(u64, Arc<Inputs>)>,
-    /// Sounds in the DataModel's index at the last scan. Kept apart from
-    /// `nodes`: a place's thousands of Sounds were copied with it, with
-    /// their class names, several times a frame on each side (2 ms a frame
-    /// in a large game).
-    sounds: Vec<Ref>,
+    /// Wirable instances in the DataModel at the last scan, by class.
+    nodes: Vec<(Ref, String)>,
     scanned_at: f64,
     /// Wires and wirable instances, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
@@ -425,25 +362,17 @@ pub struct Media {
     next_action: i64,
     /// Last SoundId seen for each Sound, including failed and empty ids.
     sound_assets: HashMap<Ref, String>,
-    /// Sounds whose SoundId is probing duration for Sound.Loaded / TimeLength.
-    sound_loads: HashMap<Ref, (String, Option<SoundLoad>)>,
-    /// Playing sounds whose scripts explicitly read `Sound.PlaybackLoudness`.
-    loudness_loads: HashMap<String, Option<Load>>,
+    /// Sounds whose SoundId is loading for Sound.Loaded / TimeLength.
+    sound_loads: HashMap<Ref, (String, Option<Load>)>,
     pub misc: misc::MiscState,
 }
 
 impl Default for Media {
     fn default() -> Self {
         Media {
-            wires: Default::default(),
+            wires: HashMap::new(),
             wire_order: Vec::new(),
-            nodes: Arc::from(Vec::new()),
-            lists: Default::default(),
-            indexed_wires: Vec::new(),
-            graph_rev: 0,
-            wire_count: 0,
-            inputs: None,
-            sounds: Vec::new(),
+            nodes: Vec::new(),
             scanned_at: f64::NEG_INFINITY,
             index: None,
             players: HashMap::new(),
@@ -458,7 +387,6 @@ impl Default for Media {
             next_action: 1,
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
-            loudness_loads: HashMap::new(),
             misc: Default::default(),
         }
     }
@@ -470,122 +398,81 @@ fn media(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Media>> {
 
 // ------------------------------------------------------------ decoded audio
 
-struct PcmCache {
-    entries: HashMap<String, (Arc<Pcm>, u64)>,
+const PCM_CACHE_BUDGET: usize = if cfg!(target_os = "android") {
+    24 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+
+fn pcm_bytes(p: &Pcm) -> usize {
+    p.chans
+        .iter()
+        .map(Vec::len)
+        .sum::<usize>()
+        .saturating_mul(std::mem::size_of::<f32>())
+}
+
+struct PcmEntry {
+    pcm: Arc<Pcm>,
+    bytes: usize,
     tick: u64,
 }
 
+#[derive(Default)]
+struct PcmCache {
+    map: HashMap<String, PcmEntry>,
+    bytes: usize,
+    clock: u64,
+}
+
 impl PcmCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            tick: 0,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
     fn get(&mut self, id: &str) -> Option<Arc<Pcm>> {
-        let tick = self.next_tick();
-        let entry = self.entries.get_mut(id)?;
-        entry.1 = tick;
-        Some(entry.0.clone())
+        let entry = self.map.get_mut(id)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.tick = self.clock;
+        Some(entry.pcm.clone())
     }
 
-    fn total_bytes(&self) -> usize {
-        self.entries.values().map(|(p, _)| p.bytes()).sum()
+    fn insert(&mut self, id: String, pcm: Arc<Pcm>) {
+        let bytes = pcm_bytes(&pcm);
+        if let Some(old) = self.map.remove(&id) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        if bytes > PCM_CACHE_BUDGET {
+            return;
+        }
+        while self.bytes.saturating_add(bytes) > PCM_CACHE_BUDGET {
+            let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.map.insert(id, PcmEntry { pcm, bytes, tick: self.clock });
     }
 
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn remove(&mut self, id: &str) -> Option<Arc<Pcm>> {
-        self.entries.remove(id).map(|(p, _)| p)
+    #[cfg(test)]
+    fn remove(&mut self, id: &str) {
+        if let Some(old) = self.map.remove(id) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to_fit();
-    }
-
-    fn insert_unbounded(&mut self, id: &str, p: Arc<Pcm>) {
-        let tick = self.next_tick();
-        self.entries.insert(id.to_string(), (p, tick));
-    }
-
-    /// Inserts `p` while enforcing `max_entry` and `max_total` via LRU eviction.
-    /// Unused cached entries (`Arc::strong_count == 1`) are evicted oldest-first
-    /// before touching actively playing/referenced sounds, keeping active and
-    /// recently used cutscene audio intact instead of wiping the whole cache.
-    fn insert_bounded(&mut self, id: &str, p: Arc<Pcm>, max_entry: usize, max_total: usize) {
-        let entry_bytes = p.bytes();
-        if entry_bytes > max_entry {
-            return;
-        }
-        self.entries.remove(id);
-        let mut cur_bytes = self.total_bytes();
-        if cur_bytes.saturating_add(entry_bytes) > max_total {
-            let mut candidates: Vec<(bool, u64, String, usize)> = self
-                .entries
-                .iter()
-                .map(|(k, (v, last_used))| {
-                    let in_use = Arc::strong_count(v) > 1;
-                    (in_use, *last_used, k.clone(), v.bytes())
-                })
-                .collect();
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            for (_in_use, _ts, k, bytes) in candidates {
-                if cur_bytes.saturating_add(entry_bytes) <= max_total {
-                    break;
-                }
-                if self.entries.remove(&k).is_some() {
-                    cur_bytes = cur_bytes.saturating_sub(bytes);
-                }
-            }
-        }
-        let tick = self.next_tick();
-        self.entries.insert(id.to_string(), (p, tick));
+        self.map.clear();
+        self.bytes = 0;
     }
 }
 
 static PCM: Mutex<Option<PcmCache>> = Mutex::new(None);
-/// Duration-only cache (8 bytes/entry) for legacy `Sound.TimeLength` / `Loaded`,
-/// avoiding decoding every place `Sound` into hundreds of MiB of uncompressed f32 PCM.
-static SOUND_LEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
-
-pub fn pcm_cache_stats() -> (usize, usize) {
-    let Ok(g) = PCM.lock() else { return (0, 0) };
-    let Some(cache) = g.as_ref() else { return (0, 0) };
-    (cache.total_bytes(), cache.len())
-}
-
-pub fn clear_pcm_cache() {
-    if let Ok(mut g) = PCM.lock() {
-        if let Some(cache) = g.as_mut() {
-            cache.clear();
-        }
-    }
-}
-
-fn sound_len_cached(id: &str) -> Option<f64> {
-    if !audio_allowed(id) {
-        return None;
-    }
-    if let Some(secs) = SOUND_LEN.lock().ok()?.as_ref().and_then(|m| m.get(id).copied()) {
-        return Some(secs);
-    }
-    pcm_cached(id).map(|p| p.len_secs())
-}
-
-fn sound_len_store(id: &str, secs: f64) {
-    if let Ok(mut g) = SOUND_LEN.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), secs);
-    }
-}
 
 fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
     if !audio_allowed(id) {
@@ -596,16 +483,15 @@ fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
 
 fn pcm_store(id: &str, p: Arc<Pcm>) {
     if let Ok(mut g) = PCM.lock() {
-        let cache = g.get_or_insert_with(PcmCache::new);
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-            const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-            cache.insert_bounded(id, p, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES);
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            cache.insert_unbounded(id, p);
+        g.get_or_insert_with(PcmCache::default).insert(id.to_string(), p);
+    }
+}
+
+/// Drops all cached decoded PCM audio buffers (e.g. on place switch or low-memory trim).
+pub fn clear_pcm_cache() {
+    if let Ok(mut g) = PCM.lock() {
+        if let Some(cache) = g.as_mut() {
+            cache.clear();
         }
     }
 }
@@ -616,22 +502,10 @@ enum Got {
     Failed(String),
 }
 
-enum GotLen {
-    Ready(f64),
-    Pending(SoundLoad),
-    Failed,
-}
-
 struct DecodeJob {
     id: String,
     bytes: Arc<Vec<u8>>,
     result: std::sync::mpsc::Sender<Result<Arc<Pcm>, String>>,
-}
-
-struct ProbeJob {
-    id: String,
-    bytes: Arc<Vec<u8>>,
-    result: std::sync::mpsc::Sender<Result<f64, String>>,
 }
 
 fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
@@ -639,10 +513,9 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<DecodeJob>();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 };
         // A place can load many SoundIds in one step. Bound the decoding
         // concurrency so a burst cannot spawn a worker per Sound.
-        for _ in 0..workers {
+        for _ in 0..2 {
             let rx = rx.clone();
             std::thread::spawn(move || loop {
                 let job = { rx.lock().unwrap().recv() };
@@ -668,15 +541,10 @@ thread_local! {
     static SYNC_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A new frame's game-thread decoding (`take_sync_decode`), at the start of
-/// the media step.
 fn begin_frame_decodes() {
     SYNC_DECODED.with(|c| c.set(0));
 }
 
-/// Whether `len` more compressed bytes fit in this frame's game-thread
-/// decoding (`mech::AUDIO_SYNC_DECODE_BYTES`); counts them when they do.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn take_sync_decode(len: usize) -> bool {
     SYNC_DECODED.with(|c| {
         let used = c.get() + len;
@@ -688,49 +556,15 @@ fn take_sync_decode(len: usize) -> bool {
     })
 }
 
-fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
-    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<ProbeJob>> = std::sync::OnceLock::new();
-    JOBS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<ProbeJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let workers = if cfg!(any(target_os = "ios", target_os = "android")) { 1 } else { 2 };
-        for _ in 0..workers {
-            let rx = rx.clone();
-            std::thread::spawn(move || loop {
-                let job = { rx.lock().unwrap().recv() };
-                let Ok(job) = job else { break };
-                let probed = match sound_len_cached(&job.id) {
-                    Some(secs) => Ok(secs),
-                    None => crate::audio::probe_duration_secs(&job.bytes).map(|secs| {
-                        sound_len_store(&job.id, secs);
-                        secs
-                    }),
-                };
-                let _ = job.result.send(probed);
-            });
-        }
-        tx
-    })
-}
-
 fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (id, bytes, eager);
-        return Got::Failed("audio decoding not yet enabled on wasm32".into());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-    // An AudioPlayer's cached asset is ready in the frame it is parented
-    // while this frame's decoding on the game thread stays within
-    // AUDIO_SYNC_DECODE_BYTES; the rest decode on the workers and arrive a
-    // few frames later (a streamed AudioPlayer's 1-2 MB mp3 took 150-200 ms
-    // to decode on the game thread, in one frame). Roblox doesn't decode
-    // there either: an AudioPlayer's load is handed off and the call
-    // returns [verified: matches Roblox]. Legacy Sound readiness is polled
-    // by the frame loop.
-    // --fixed-dt decodes here so a run repeats frame for frame.
-    let sync = if rustudio_core::sim_clock::on() { bytes.len() < 1 << 21 } else { eager && take_sync_decode(bytes.len()) };
+    // An AudioPlayer's cached asset is ready in the frame it is parented while
+    // this frame's game-thread decoding stays within AUDIO_SYNC_DECODE_BYTES;
+    // larger or later ones decode on the worker pool to avoid 150-200 ms stalls.
+    let sync = if rustudio_core::sim_clock::on() {
+        bytes.len() < 1 << 21
+    } else {
+        eager && take_sync_decode(bytes.len())
+    };
     if sync {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
@@ -746,7 +580,6 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     match decode_jobs().send(job) {
         Ok(()) => Got::Pending(Load::Decode(rx)),
         Err(_) => Got::Failed("decoder stopped".into()),
-    }
     }
 }
 
@@ -765,29 +598,16 @@ fn start_load(id: &str, eager: bool) -> Got {
     if let Some(p) = pcm_cached(id) {
         return Got::Ready(p);
     }
-    if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
-        return decode(id, b, eager);
-    }
-    if let Some(a) = rustudio_core::assets::asset_ref(id) {
-        return poll_fetch(id, a.id, eager);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
-            return Got::Pending(Load::Vfs(eager));
-        }
-        if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
-            return Got::Pending(Load::Vfs(eager));
-        }
-        return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
-    }
     if let Some(path) = rustudio_core::assets::resolve(id, None) {
         return match std::fs::read(&path) {
             Ok(b) => decode(id, Arc::new(b), eager),
             Err(e) => Got::Failed(format!("{}: {e}", path.display())),
         };
     }
-    Got::Failed("Invalid Asset identifier or not found".into())
+    match rustudio_core::assets::asset_ref(id) {
+        Some(a) => poll_fetch(id, a.id, eager),
+        None => Got::Failed("Invalid Asset identifier or not found".into()),
+    }
 }
 
 fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
@@ -807,110 +627,6 @@ fn poll_load(id: &str, l: Load) -> Got {
             Err(std::sync::mpsc::TryRecvError::Empty) => Got::Pending(Load::Decode(rx)),
             Err(_) => Got::Failed("decoder stopped".into()),
         },
-        #[cfg(target_arch = "wasm32")]
-        Load::Vfs(eager) => {
-            if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
-                decode(id, b, eager)
-            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
-                Got::Pending(Load::Vfs(eager))
-            } else {
-                Got::Failed(format!("{id}: not in loaded web Studio bundle"))
-            }
-        }
-    }
-}
-
-fn probe_len(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> GotLen {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = eager;
-        return match crate::audio::probe_duration_secs(&bytes) {
-            Ok(secs) => {
-                sound_len_store(id, secs);
-                GotLen::Ready(secs)
-            }
-            Err(_) => GotLen::Failed,
-        };
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
-            return match crate::audio::probe_duration_secs(&bytes) {
-                Ok(secs) => {
-                    sound_len_store(id, secs);
-                    GotLen::Ready(secs)
-                }
-                Err(_) => GotLen::Failed,
-            };
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let job = ProbeJob { id: id.to_owned(), bytes, result: tx };
-        match probe_jobs().send(job) {
-            Ok(()) => GotLen::Pending(SoundLoad::Probe(rx)),
-            Err(_) => GotLen::Failed,
-        }
-    }
-}
-
-fn start_sound_len(id: &str, eager: bool) -> GotLen {
-    if !audio_allowed(id) {
-        return GotLen::Failed;
-    }
-    if let Some(secs) = sound_len_cached(id) {
-        return GotLen::Ready(secs);
-    }
-    if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
-        return probe_len(id, b, eager);
-    }
-    if let Some(a) = rustudio_core::assets::asset_ref(id) {
-        return poll_sound_fetch(id, a.id, eager);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
-            return GotLen::Pending(SoundLoad::Vfs(eager));
-        }
-        if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
-            return GotLen::Pending(SoundLoad::Vfs(eager));
-        }
-        return GotLen::Failed;
-    }
-    if let Some(path) = rustudio_core::assets::resolve(id, None) {
-        return match std::fs::read(&path) {
-            Ok(b) => probe_len(id, Arc::new(b), eager),
-            Err(_) => GotLen::Failed,
-        };
-    }
-    GotLen::Failed
-}
-
-fn poll_sound_fetch(id: &str, asset: u64, eager: bool) -> GotLen {
-    match rustudio_core::assets::public_prefetch(asset) {
-        rustudio_core::assets::Fetch::Ready(b) => probe_len(id, b, eager),
-        rustudio_core::assets::Fetch::Pending => GotLen::Pending(SoundLoad::Fetch(asset, eager)),
-        rustudio_core::assets::Fetch::Unavailable(_) => GotLen::Failed,
-    }
-}
-
-fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
-    match l {
-        SoundLoad::Fetch(a, eager) => poll_sound_fetch(id, a, eager),
-        SoundLoad::Probe(rx) => match rx.try_recv() {
-            Ok(Ok(secs)) => GotLen::Ready(secs),
-            Ok(Err(_)) => GotLen::Failed,
-            Err(std::sync::mpsc::TryRecvError::Empty) => GotLen::Pending(SoundLoad::Probe(rx)),
-            Err(_) => GotLen::Failed,
-        },
-        #[cfg(target_arch = "wasm32")]
-        SoundLoad::Vfs(eager) => {
-            if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
-                probe_len(id, b, eager)
-            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
-                GotLen::Pending(SoundLoad::Vfs(eager))
-            } else {
-                GotLen::Failed
-            }
-        }
     }
 }
 
@@ -1069,8 +785,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         ("Sound", "TimeLength") => Some(Value::Number(sound_length(lua, r)?.unwrap_or(0.0))),
         ("AudioSearchParams", "MaxPageSize") => {
             let w = world(lua)?;
-            Some(crate::lua_int(match w.d().prop(r, "MaxPageSize") {
-                Some(Variant::Int32(i)) => i as i64,
+            Some(Value::Integer(match w.d().prop(r, "MaxPageSize") {
+                Some(Variant::Int32(i)) => i as mlua::Integer,
                 _ => 0,
             }))
         }
@@ -1171,7 +887,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let new = lua_to_variant(key, value, ty, None, old.as_ref())?;
             if old.as_ref() != Some(&new) {
                 store_prop(lua, r, canon, new)?;
-                let (inside, id) = {
+                let (edit, inside, id) = {
                     let w = world(lua)?;
                     let a = pstr(w.d(), r, canon);
                     let id = if a.is_empty() {
@@ -1179,17 +895,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     } else {
                         a
                     };
-                    (in_dm(w.d(), r), id)
+                    (w.mode == RunMode::Edit, in_dm(w.d(), r), id)
                 };
-                // Studio (Edit and Play): a Sound outside the DataModel
-                // doesn't load; it does once parented (touch_sound).
-                if !inside {
+                if edit && !inside {
                     clear_sound_asset(lua, r)?;
                 } else {
                     let got = if id.starts_with("rbxasset://") {
-                        Some(start_sound_len(&id, true))
+                        Some(start_load(&id, true))
                     } else {
-                        sound_len_cached(&id).map(GotLen::Ready)
+                        pcm_cached(&id).map(Got::Ready)
                     };
                     update_sound_asset(lua, r, id, got)?;
                 }
@@ -1296,41 +1010,11 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
 }
 
 fn wire_ends(d: &Document, w: Ref) -> (Option<Ref>, String, Option<Ref>, String) {
-    let (s, t) = wire_refs(d, w);
-    (s, wire_pin(d, w, rustudio_core::ukey!("SourceName"), "Output").into_owned(), t, wire_pin(d, w, rustudio_core::ukey!("TargetName"), "Input").into_owned())
-}
-
-// `wire_ends` without copies: every wire is looked at several times a frame
-// (a large game's audio graph: 2 % of its gameplay thread copying names).
-
-/// A wire's SourceInstance and TargetInstance (`pref`).
-fn wire_refs(d: &Document, w: Ref) -> (Option<Ref>, Option<Ref>) {
-    let end = |k: rbx_dom_weak::Ustr| match d.prop_key(w, k) {
-        Some(Variant::Ref(x)) if !x.is_none() && d.exists(x) => Some(x),
-        _ => None,
+    let name = |k: &str, def: &str| match d.prop(w, k) {
+        Some(Variant::String(s)) => s,
+        _ => def.to_string(),
     };
-    (end(rustudio_core::ukey!("SourceInstance")), end(rustudio_core::ukey!("TargetInstance")))
-}
-
-/// A wire's SourceName / TargetName (`def` unless a string), borrowed when stored.
-fn wire_pin<'a>(d: &'a Document, w: Ref, key: rbx_dom_weak::Ustr, def: &'static str) -> std::borrow::Cow<'a, str> {
-    match d.dom.get_by_ref(w).and_then(|i| i.properties.get(&key)) {
-        Some(Variant::String(s)) => std::borrow::Cow::Borrowed(s.as_str()),
-        Some(_) => std::borrow::Cow::Borrowed(def),
-        None => match d.prop_key(w, key) {
-            Some(Variant::String(s)) => std::borrow::Cow::Owned(s),
-            _ => std::borrow::Cow::Borrowed(def),
-        },
-    }
-}
-
-/// Whether the wire's four properties are still `seen`.
-fn ends_are(d: &Document, w: Ref, seen: &(Option<Ref>, String, Option<Ref>, String)) -> bool {
-    let (s, t) = wire_refs(d, w);
-    s == seen.0
-        && t == seen.2
-        && wire_pin(d, w, rustudio_core::ukey!("SourceName"), "Output") == seen.1.as_str()
-        && wire_pin(d, w, rustudio_core::ukey!("TargetName"), "Input") == seen.3.as_str()
+    (pref(d, w, "SourceInstance"), name("SourceName", "Output"), pref(d, w, "TargetInstance"), name("TargetName", "Input"))
 }
 
 /// Decides whether a wire may connect (Studio checks this when one of its
@@ -1392,7 +1076,6 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     let rec = m.wires.entry(wire).or_default();
     rec.valid = valid;
     rec.seen = Some(seen);
-    m.graph_rev += 1;
     Ok(())
 }
 
@@ -1462,7 +1145,7 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
     }
     let w = world(lua)?;
     let d = w.d();
-    let (s, t) = wire_refs(d, wire);
+    let (s, _, t, _) = wire_ends(d, wire);
     Ok(match (s, t) {
         (Some(s), Some(t)) => in_dm(d, wire) && in_dm(d, s) && in_dm(d, t),
         _ => false,
@@ -1472,11 +1155,6 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
 /// Brings a wire's Connected up to date, firing WiringChanged on a change.
 fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
     let now = connected_now(lua, wire)?;
-    // (The ends are read only when Connected changes.)
-    let same = media(lua)?.wires.entry(wire).or_default().connected == now;
-    if same {
-        return Ok(());
-    }
     let ends = {
         let w = world(lua)?;
         let (s, sn, t, tn) = wire_ends(w.d(), wire);
@@ -1488,8 +1166,6 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
         if rec.connected == now {
             None
         } else {
-            m.graph_rev += 1;
-            let rec = m.wires.get_mut(&wire).expect("entry made above");
             rec.connected = now;
             let e = if now { ends.clone() } else { rec.ends.clone() };
             rec.ends = if now { ends } else { None };
@@ -1525,83 +1201,40 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         .index
         .take()
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Media));
-    // (the same membership as at the last scan: the same lists, kept)
-    let (wires, nodes, sounds) = {
+    let (wires, nodes): (Vec<Ref>, Vec<(Ref, String)>) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        let changed = index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
-        let mut m = media(lua)?;
-        let mut sounds = std::mem::take(&mut m.sounds);
-        if changed {
-            let mut wires = Vec::new();
-            let mut nodes = Vec::new();
-            sounds.clear();
-            for r in index.list() {
-                let Some(i) = d.dom.get_by_ref(*r) else { continue };
-                let c = i.class.as_str();
-                if c == "Wire" {
-                    wires.push(*r);
-                } else if c == "Sound" {
-                    sounds.push(*r);
-                } else {
-                    nodes.push((*r, c.to_string()));
-                }
+        index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
+        let mut wires = Vec::new();
+        let mut nodes = Vec::new();
+        for r in index.list() {
+            let Some(i) = d.dom.get_by_ref(*r) else { continue };
+            let c = i.class.as_str();
+            if c == "Wire" {
+                wires.push(*r);
+            } else {
+                nodes.push((*r, c.to_string()));
             }
-            (Some(wires), Some(nodes), sounds)
-        } else {
-            (None, None, sounds)
         }
+        (wires, nodes)
     };
     {
         let w = world(lua)?;
         let d = w.d();
         media(lua)?.sound_assets.retain(|r, _| d.exists(*r));
     }
-    // Sounds whose SoundId differs from the one last seen (most don't: the
-    // stored id is compared in place, without a copy).
-    let changed: Vec<(Ref, String)> = {
-        let w = world(lua)?;
-        let d = w.d();
-        let m = media(lua)?;
-        let key = rustudio_core::ukey!("SoundId");
-        sounds
-            .iter()
-            .filter(|r| in_dm(d, **r))
-            .filter_map(|&r| {
-                let seen = m.sound_assets.get(&r).map(String::as_str);
-                let stored = d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&key)? {
-                    Variant::String(s) => Some(s.as_str()),
-                    Variant::ContentId(c) => Some(c.as_str()),
-                    Variant::Content(c) => Some(c.as_uri().unwrap_or("")),
-                    _ => None,
-                });
-                match stored {
-                    Some(id) if seen == Some(id) => None,
-                    Some(id) => Some((r, id.to_string())),
-                    None => {
-                        let id = pstr(d, r, "SoundId");
-                        (seen != Some(id.as_str())).then_some((r, id))
-                    }
-                }
-            })
-            .collect()
-    };
-    for (r, id) in changed {
-        update_sound_asset(lua, r, id, None)?;
+    for (r, class) in &nodes {
+        if class == "Sound" && in_dm(world(lua)?.d(), *r) {
+            let id = sound_id(world(lua)?.d(), *r);
+            update_sound_asset(lua, *r, id, None)?;
+        }
     }
     let fresh: Vec<Ref> = {
         let mut m = media(lua)?;
         m.index = Some(index);
         m.scanned_at = now;
-        if let Some(nodes) = nodes {
-            m.lists = Arc::new(NodeLists::of(&nodes));
-            m.nodes = nodes.into();
-        }
-        if let Some(wires) = wires {
-            m.indexed_wires = wires;
-        }
-        m.sounds = sounds;
-        m.indexed_wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
+        m.nodes = nodes;
+        wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
     };
     for w in fresh {
         validate(lua, w, false)?;
@@ -1629,7 +1262,6 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
     let pin = match arg(args, 1) {
         Value::String(s) => s.to_str()?.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::Integer(n) => n.to_string(),
         v => {
             return Err(rt_err(format!(
                 "Argument 1 missing or nil"
@@ -1700,7 +1332,11 @@ fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
     // Studio loads an AudioPlayer's asset once it's in the DataModel: a
     // Clone() not yet parented reads IsReady false, TimeLength 0 (Laser
     // Tag's playSoundFromSource clones, measured 2026-11-12).
-    if id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
+    let auto_load = world(lua)?.d().prop(r, "AutoLoad").and_then(|v| match v {
+        Variant::Bool(b) => Some(b),
+        _ => None,
+    }).unwrap_or(true);
+    if !auto_load || id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
         return Ok(());
     }
     let got = start_load(&id, true);
@@ -1799,7 +1435,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         let id = m.next_action;
         m.next_action += 1;
         m.actions.push(Action { id, target: r, play, at });
-        return Ok(one(crate::lua_int(id)));
+        return Ok(one(Value::Integer(id as mlua::Integer)));
     }
     set_playing(lua, r, play)?;
     Ok(MultiValue::new())
@@ -1911,7 +1547,7 @@ fn sound_loudness(lua: &Lua, r: Ref) -> mlua::Result<f64> {
         (
             w.input.sound_playing.contains(&r),
             w.input.sound_pos.get(&r).copied().unwrap_or(0.0),
-            pstr(w.d(), r, "SoundId"),
+            sound_id(w.d(), r),
         )
     };
     if !playing {
@@ -1920,9 +1556,7 @@ fn sound_loudness(lua: &Lua, r: Ref) -> mlua::Result<f64> {
     let pcm = match pcm_cached(&id) {
         Some(p) => p,
         None => {
-            if !id.trim().is_empty() {
-                media(lua)?.loudness_loads.entry(id).or_insert(None);
-            }
+            media(lua)?.sound_loads.entry(r).or_insert((id, None));
             return Ok(0.0);
         }
     };
@@ -2044,7 +1678,10 @@ fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     let is = |b: &str| rustudio_core::doc::is_a(&class, b);
     Ok(if is("BasePart") {
         Some(part_xform(lua, t)?)
-    } else if class == "Attachment" {
+    } else if class == "Bone" {
+        let w = world(lua)?;
+        Some(rustudio_core::attachment::world(w.d(), t, true).unwrap_or_else(|| rustudio_core::attachment::local(w.d(), t, true)))
+    } else if is("Attachment") {
         let (local, part) = attachment_frames(lua, t)?;
         Some(compose(&part, &local))
     } else if class == "Camera" {
@@ -2193,7 +1830,7 @@ fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> 
     for v in t.sequence_values::<Value>() {
         if let Some(n) = match v? {
             Value::Number(n) => Some(n.round() as i64),
-            Value::Integer(i) => Some(i as i64),
+            Value::Integer(i) => Some(i.into()),
             _ => None,
         } {
             if !ids.contains(&n) {
@@ -2222,9 +1859,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 && m.wire_order.is_empty()
                 && m.players.is_empty()
                 && m.sound_loads.is_empty()
-                && m.loudness_loads.is_empty()
                 && m.nodes.is_empty()
-                && m.sounds.is_empty()
         };
         if idle {
             return Ok(());
@@ -2253,81 +1888,38 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     for a in due {
         set_playing(lua, a.target, a.play)?;
     }
-    // Wires: Connected may change with ancestry. One pass over the document
-    // finds the wires whose four properties moved since `validate` last
-    // saw them and those whose Connected no longer holds (or that have no
-    // record yet); only those go through `validate` / `sync_wire`, in wire
-    // order, as every wire did. (Neither changes the document or another
-    // wire's record, so reading them all first reads what each would have.)
+    // Wires: Connected may change with ancestry.
     let wires = media(lua)?.wire_order.clone();
-    let (exists, todo) = {
+    let exists: Vec<Ref> = {
         let w = world(lua)?;
-        let d = w.d();
-        let m = media(lua)?;
-        let mut dm: rustc_hash::FxHashMap<Ref, bool> = Default::default();
-        let mut in_dm_once = |r: Ref| *dm.entry(r).or_insert_with(|| in_dm(d, r));
-        let mut exists = Vec::with_capacity(wires.len());
-        let mut todo: Vec<(Ref, bool)> = Vec::new();
-        for wr in wires {
-            if !d.exists(wr) {
-                continue;
-            }
-            exists.push(wr);
-            let Some(rec) = m.wires.get(&wr) else {
-                todo.push((wr, false));
-                continue;
-            };
-            if rec.seen.as_ref().is_none_or(|seen| !ends_are(d, wr, seen)) {
-                todo.push((wr, true));
-                continue;
-            }
-            // (`connected_now`)
-            let now = rec.valid
-                && match wire_refs(d, wr) {
-                    (Some(s), Some(t)) => in_dm_once(wr) && in_dm_once(s) && in_dm_once(t),
-                    _ => false,
-                };
-            if now != rec.connected {
-                todo.push((wr, false));
-            }
-        }
-        (exists, todo)
+        wires.into_iter().filter(|r| w.d().exists(*r)).collect()
     };
-    for (wr, stale) in todo {
+    for wr in &exists {
+        let stale = {
+            let now = wire_ends(world(lua)?.d(), *wr);
+            media(lua)?.wires.get(wr).is_some_and(|r| r.seen.as_ref() != Some(&now))
+        };
         if stale {
-            validate(lua, wr, false)?;
+            validate(lua, *wr, false)?;
         }
-        sync_wire(lua, wr)?;
+        sync_wire(lua, *wr)?;
     }
     {
         // Forget destroyed wires (after their last WiringChanged).
         let mut m = media(lua)?;
-        if exists.len() != m.wire_count {
-            // (one left the document: `render`'s map drops it)
-            m.wire_count = exists.len();
-            m.graph_rev += 1;
-        }
-        if exists.len() != m.wire_order.len() {
-            let keep: HashSet<Ref> = exists.iter().copied().collect();
-            let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
-            for g in gone {
-                if m.wires.get(&g).is_some_and(|w| !w.connected) {
-                    m.wires.remove(&g);
-                    m.wire_order.retain(|w| *w != g);
-                    m.graph_rev += 1;
-                }
+        let keep: HashSet<Ref> = exists.iter().copied().collect();
+        let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
+        for g in gone {
+            if m.wires.get(&g).is_some_and(|w| !w.connected) {
+                m.wires.remove(&g);
+                m.wire_order.retain(|w| *w != g);
             }
         }
     }
-    let (nodes, lists) = {
-        let m = media(lua)?;
-        (m.nodes.clone(), m.lists.clone())
-    };
+    let nodes = media(lua)?.nodes.clone();
     // Players found in the DataModel load their assets; pending loads poll.
-    {
-        let _scope = rustudio_core::bench::scope("media_ensure_players");
-        rustudio_core::bench::add("count: media_players", lists.players.len() as f64, 1);
-        for r in &lists.players {
+    for (r, c) in &nodes {
+        if c == "AudioPlayer" {
             ensure_player(lua, *r)?;
         }
     }
@@ -2338,28 +1930,22 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             .filter_map(|(r, p)| p.loading.take().map(|l| (*r, p.asset.clone(), l)))
             .collect()
     };
-    {
-        let _scope = rustudio_core::bench::scope("media_player_loads");
-        for (r, id, l) in pending {
-            let got = poll_load(&id, l);
-            finish_load(lua, r, got)?;
-        }
+    for (r, id, l) in pending {
+        let got = poll_load(&id, l);
+        finish_load(lua, r, got)?;
     }
     {
         let _scope = rustudio_core::bench::scope("media_sound_loads");
         sound_loads(lua)?;
     }
-    {
-        let _scope = rustudio_core::bench::scope("media_misc");
-        misc::step(lua, dt)?;
-    }
+    misc::step(lua, dt)?;
 
     // Render the graph for this frame. The side that plays it (a client, or
     // a session with no peer) runs on the device's clock like Studio's mixer
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && lists.has_output()
+        (w.side == Side::Client || !w.has_peer) && nodes.iter().any(|(_, c)| c == "AudioDeviceOutput")
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -2373,8 +1959,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     };
     if n > 0 {
-        let _scope = rustudio_core::bench::scope("media_render");
-        render(lua, &nodes, &lists, n, drop, demand.is_some())?;
+        render(lua, &nodes, n, drop, demand.is_some())?;
     }
     // Players advance by exactly what was rendered, so TimePosition, Ended
     // and the audio agree.
@@ -2391,16 +1976,9 @@ pub fn sound_length(lua: &Lua, r: Ref) -> mlua::Result<Option<f64>> {
     Ok(world(lua)?.input.sound_len.get(&r).copied())
 }
 
-/// Register a single `Sound` with media on demand: in `RunMode::Edit` when a
-/// Sound is created, reparented, edited, or played (Edit loads only touched
-/// Sounds, no scan of the whole place), and in Play when a Sound enters or
-/// leaves the DataModel. Studio (0.748, Edit, Client and Server alike):
-/// `template:Clone()` reads IsLoaded false / TimeLength 0 until parented, then
-/// true and its length on the very next line when the asset is already
-/// loaded; a Sound under a Model that gets parented too; unparented again it
-/// reads false / 0. In Play this used to wait for the 4 Hz media scan, so the
-/// common one-shot `s.Parent = part; s:Play(); task.delay(s.TimeLength,
-/// s.Destroy)` read 0 and destroyed the sound the next frame, never heard.
+/// Register a single `Sound` with media on demand (used in `RunMode::Edit`
+/// when a Sound is created, reparented, edited, or played, so Edit mode loads
+/// only touched Sounds without scanning the whole place).
 pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if lua.app_data_ref::<Media>().is_none() {
         return Ok(());
@@ -2411,39 +1989,26 @@ pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if d.class_of(r).as_deref() != Some("Sound") {
             return Ok(());
         }
-        let sid = pstr(d, r, "SoundId");
-        let id = if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid };
+        let id = sound_id(d, r);
         (in_dm(d, r), id)
     };
     if !inside {
         return clear_sound_asset(lua, r);
     }
-    let (same, ready, queued) = {
+    let already_loaded = {
         let m = media(lua)?;
-        (
-            m.sound_assets.get(&r) == Some(&id),
-            world(lua)?.input.sound_len.contains_key(&r),
-            m.sound_loads.contains_key(&r),
-        )
+        m.sound_assets.get(&r) == Some(&id)
+            && (world(lua)?.input.sound_len.contains_key(&r) || m.sound_loads.contains_key(&r))
     };
-    if same && ready {
-        return Ok(());
-    }
-    if same && queued {
-        // Queued by a scan (or still fetching / probing) while another
-        // Sound already has the asset duration cached: ready now.
-        if let Some(secs) = sound_len_cached(&id) {
-            media(lua)?.sound_loads.remove(&r);
-            return finish_sound_load(lua, r, id, GotLen::Ready(secs));
-        }
+    if already_loaded {
         return Ok(());
     }
     let got = if id.trim().is_empty() {
         None
     } else if id.starts_with("rbxasset://") {
-        Some(start_sound_len(&id, true))
+        Some(start_load(&id, true))
     } else {
-        sound_len_cached(&id).map(GotLen::Ready)
+        pcm_cached(&id).map(Got::Ready)
     };
     update_sound_asset(lua, r, id, got)
 }
@@ -2458,7 +2023,7 @@ pub fn clear_sound_asset(lua: &Lua, r: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<GotLen>) -> mlua::Result<()> {
+fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::Result<()> {
     {
         let mut m = media(lua)?;
         if m.sound_assets.get(&r) == Some(&id) {
@@ -2478,49 +2043,41 @@ fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<GotLen>) -> mlu
     Ok(())
 }
 
+fn sound_id(d: &Document, r: Ref) -> String {
+    let sid = pstr(d, r, "SoundId");
+    if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid }
+}
+
 fn sound_loads(lua: &Lua) -> mlua::Result<()> {
-    let items: Vec<(Ref, String, Option<SoundLoad>)> = {
+    let items: Vec<(Ref, String, Option<Load>)> = {
         let mut m = media(lua)?;
         m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
     };
     for (r, id, l) in items {
-        if pstr(world(lua)?.d(), r, "SoundId") != id {
+        if sound_id(world(lua)?.d(), r) != id {
             continue;
         }
-        let got = match l {
-            Some(l) => poll_sound_len(&id, l),
-            None => start_sound_len(&id, false),
-        };
-        finish_sound_load(lua, r, id, got)?;
-    }
-    let loud_items: Vec<(String, Option<Load>)> = {
-        let mut m = media(lua)?;
-        m.loudness_loads.drain().collect()
-    };
-    for (id, l) in loud_items {
         let got = match l {
             Some(l) => poll_load(&id, l),
             None => start_load(&id, false),
         };
-        if let Got::Pending(load) = got {
-            media(lua)?.loudness_loads.insert(id, Some(load));
-        }
+        finish_sound_load(lua, r, id, got)?;
     }
     Ok(())
 }
 
-fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: GotLen) -> mlua::Result<()> {
+fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: Got) -> mlua::Result<()> {
     match got {
-        GotLen::Ready(secs) => {
+        Got::Ready(pcm) => {
             let v = Value::String(lua.create_string(&id)?);
             let mut w = world(lua)?;
-            w.input.sound_len.insert(r, secs);
+            w.input.sound_len.insert(r, pcm.len_secs());
             w.fire(r, "Loaded", vec![v]);
         }
-        GotLen::Pending(load) => {
+        Got::Pending(load) => {
             media(lua)?.sound_loads.insert(r, (id, Some(load)));
         }
-        GotLen::Failed => {
+        Got::Failed(_) => {
             world(lua)?.input.sound_len.remove(&r);
         }
     }
@@ -2587,56 +2144,38 @@ struct Ctx<'a> {
     lua: &'a Lua,
     n: usize,
     /// (target, pin) → [(source, source pin)] over connected wires.
-    inputs: Arc<Inputs>,
-    /// Each node's class (`NodeLists::at` into the frame's node list).
-    nodes: &'a [(Ref, String)],
-    at: &'a rustc_hash::FxHashMap<Ref, usize>,
+    inputs: HashMap<(Ref, String), Vec<(Ref, String)>>,
+    class: HashMap<Ref, String>,
     memo: HashMap<(Ref, String), Option<Buf>>,
     visiting: HashSet<Ref>,
-    emitters: &'a [Ref],
+    emitters: Vec<Ref>,
     frames: HashMap<Ref, Option<Xform>>,
 }
 
 /// Renders `n` frames of the graph. With `device`, the AudioDeviceOutputs'
 /// sum (silence when nothing plays) goes to the device minus the first `drop`
 /// frames (time it already played as silence, see audio::graph_demand).
-fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n: usize, drop: usize, device: bool) -> mlua::Result<()> {
+fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: bool) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
-    let sinks: Vec<(Ref, &str)> = lists
-        .sinks
+    let sinks: Vec<(Ref, String)> = nodes
         .iter()
-        .filter(|(_, analyzer)| !analyzer || client)
-        .map(|&(r, analyzer)| (r, if analyzer { "AudioAnalyzer" } else { "AudioDeviceOutput" }))
+        .filter(|(_, c)| c == "AudioDeviceOutput" || (client && c == "AudioAnalyzer"))
+        .cloned()
         .collect();
     if sinks.is_empty() {
         return Ok(());
     }
-    // (the map made from the wires is kept until one of them changes:
-    // `Media::graph_rev`)
-    let kept = {
-        let m = media(lua)?;
-        m.inputs.as_ref().filter(|(rev, _)| *rev == m.graph_rev).map(|(_, i)| i.clone())
-    };
-    let inputs = match kept {
-        Some(i) => i,
-        None => {
-            let mut inputs: Inputs = HashMap::new();
-            let order = media(lua)?.wire_order.clone();
-            for wr in order {
-                if !media(lua)?.wires.get(&wr).is_some_and(|w| w.connected) {
-                    continue;
-                }
-                let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wr);
-                if let (Some(s), Some(t)) = (s, t) {
-                    inputs.entry((t, tn)).or_default().push((s, sn));
-                }
-            }
-            let inputs = Arc::new(inputs);
-            let mut m = media(lua)?;
-            m.inputs = Some((m.graph_rev, inputs.clone()));
-            inputs
+    let mut inputs: HashMap<(Ref, String), Vec<(Ref, String)>> = HashMap::new();
+    let order = media(lua)?.wire_order.clone();
+    for wr in order {
+        if !media(lua)?.wires.get(&wr).is_some_and(|w| w.connected) {
+            continue;
         }
-    };
+        let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wr);
+        if let (Some(s), Some(t)) = (s, t) {
+            inputs.entry((t, tn)).or_default().push((s, sn));
+        }
+    }
     {
         // Forget pans of emitters / listeners that are gone.
         let w = world(lua)?;
@@ -2647,11 +2186,10 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
         lua,
         n,
         inputs,
-        nodes,
-        at: &lists.at,
+        class: nodes.iter().cloned().collect(),
         memo: HashMap::new(),
         visiting: HashSet::new(),
-        emitters: &lists.emitters,
+        emitters: nodes.iter().filter(|(_, c)| c == "AudioEmitter").map(|(r, _)| *r).collect(),
         frames: HashMap::new(),
     };
     let (side_out, me) = {
@@ -2724,15 +2262,8 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
 
 fn local_player(w: &World) -> Option<Ref> {
     let d = w.d();
-    // The first Players in tree order: normally a child of the DataModel
-    // (its service), looked for there before walking everything else.
-    let is_players = |r: &Ref| d.dom.get_by_ref(*r).is_some_and(|i| i.class.as_str() == "Players");
-    let root = d.dom.root_ref();
-    let players = Some(root)
-        .filter(is_players)
-        .or_else(|| d.dom.get_by_ref(root).and_then(|i| i.children().iter().copied().find(is_players)))
-        .or_else(|| d.dom.descendants().find(|i| i.class.as_str() == "Players").map(|i| i.referent()))?;
-    match d.prop(players, "LocalPlayer") {
+    let players = d.dom.descendants().find(|i| i.class.as_str() == "Players")?;
+    match d.prop(players.referent(), "LocalPlayer") {
         Some(Variant::Ref(r)) if !r.is_none() => Some(r),
         _ => None,
     }
@@ -2759,12 +2290,11 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
     }
     let lua = ctx.lua;
     let n = ctx.n;
-    let (nodes, at) = (ctx.nodes, ctx.at);
-    let class: std::borrow::Cow<str> = match at.get(&node) {
-        Some(&i) => std::borrow::Cow::Borrowed(nodes[i].1.as_str()),
-        None => std::borrow::Cow::Owned(class_of(world(lua)?.d(), node)),
+    let class = match ctx.class.get(&node) {
+        Some(c) => c.clone(),
+        None => class_of(world(lua)?.d(), node),
     };
-    let out = match class.as_ref() {
+    let out = match class.as_str() {
         "AudioPlayer" => {
             let w = world(lua)?;
             let m = media(lua)?;
@@ -2887,8 +2417,7 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let lua = ctx.lua;
     let Some(fl) = frame_cached(ctx, li)? else { return Ok(None) };
     let mut out: Option<Buf> = None;
-    let emitters = ctx.emitters;
-    for &em in emitters {
+    for em in ctx.emitters.clone() {
         let a = audibility(lua, em, li)?;
         let target = match frame_cached(ctx, em)? {
             Some(fe) if a > 0.0 => {
@@ -2925,31 +2454,6 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
 #[cfg(test)]
 mod curve_tests {
     use super::*;
-
-    /// A streamed AudioPlayer's 1-2 MB mp3 decoded on the game thread for
-    /// 150-200 ms in one frame. A frame decodes there only up to
-    /// AUDIO_SYNC_DECODE_BYTES; a file over it, or past it, goes to the
-    /// decode workers.
-    #[test]
-    fn game_thread_audio_decoding_stops_at_the_frame_budget() {
-        let budget = rustudio_core::mech::AUDIO_SYNC_DECODE_BYTES;
-        let small = crate::audio::tests::wav(0.5, 8000);
-        let large = crate::audio::tests::wav(budget as f64 / 16000.0 + 0.1, 8000);
-        assert!(large.len() > budget && small.len() * 2 < budget);
-        let pending = |g: Got| matches!(g, Got::Pending(_));
-        let ready = |g: Got| matches!(g, Got::Ready(_));
-        begin_frame_decodes();
-        assert!(pending(decode("rbxassetid://9900012100", large.clone(), true)), "a file over the budget");
-        let fit = budget / small.len();
-        for i in 0..fit {
-            assert!(ready(decode(&format!("rbxassetid://99000122{i:02}"), small.clone(), true)), "file {i} fits");
-        }
-        assert!(pending(decode("rbxassetid://9900012300", small.clone(), true)), "the frame's budget is spent");
-        // (a legacy Sound never decodes on the game thread)
-        begin_frame_decodes();
-        assert!(pending(decode("rbxassetid://9900012301", small.clone(), false)));
-        assert!(ready(decode("rbxassetid://9900012302", small.clone(), true)), "a new frame decodes at once again");
-    }
 
     /// #16: a running place's audio (Sound.SoundId, AudioPlayer.Asset) is
     /// readable through GetWaveformAsync / AudioAnalyzer, so local files
@@ -3099,73 +2603,6 @@ mod asset_tests {
         assert!(!out.iter().any(|l| l.starts_with("ended 2")), "{out:?}");
     }
 
-    /// TECHDEV's SoundSet:Play (sword draw / sheathe / hit): Clone a loaded
-    /// template Sound, parent it to a part, Play, `task.delay(TimeLength,
-    /// Destroy)`. Studio 0.748, measured on Client and Server in Play and in
-    /// Edit (checks/sound-clone-load): the unparented clone reads IsLoaded
-    /// false / TimeLength 0; parented, it reads true and the asset's length on
-    /// the next line; a clone under a Model is loaded once the Model is
-    /// parented; unparented again it reads false / 0. rustudio waited for the
-    /// 4 Hz media scan, so TimeLength read 0 and the sound was destroyed the
-    /// next frame, silent.
-    #[test]
-    fn cloned_sound_is_loaded_once_parented_in_play() {
-        let id = "rbxassetid://9900012031";
-        super::pcm_store(id, std::sync::Arc::new(crate::audio::Pcm { rate: 48000, chans: vec![vec![0.25; 4800]; 2] }));
-        let out = run_for(
-            r#"
-            task.spawn(function()
-            local folder = Instance.new("Folder")
-            folder.Parent = game:GetService("ReplicatedStorage")
-            local t = Instance.new("Sound")
-            t.SoundId = "rbxassetid://9900012031"
-            t.Parent = folder
-            print("template", t.IsLoaded, t.TimeLength)
-            local part = Instance.new("Part")
-            part.Parent = workspace
-            local c = t:Clone()
-            print("clone", c.IsLoaded, c.TimeLength)
-            c.Parent = part
-            print("parented", c.IsLoaded, c.TimeLength)
-            c:Play()
-            local gone = false
-            task.delay(c.TimeLength, function() gone = true; c:Destroy() end)
-            task.wait()
-            print("next frame", c.Parent ~= nil, gone, c.IsPlaying)
-            local m = Instance.new("Model")
-            local mp = Instance.new("Part")
-            mp.Parent = m
-            local c2 = t:Clone()
-            c2.Parent = mp
-            print("in model", c2.IsLoaded, c2.TimeLength)
-            m.Parent = workspace
-            print("model parented", c2.IsLoaded, c2.TimeLength)
-            c2.Parent = nil
-            print("unparented", c2.IsLoaded, c2.TimeLength)
-            local n = Instance.new("Sound")
-            n.SoundId = "rbxassetid://9900012031"
-            print("new", n.IsLoaded, n.TimeLength)
-            n.Parent = part
-            print("new parented", n.IsLoaded, n.TimeLength)
-            end)
-        "#,
-            3,
-        );
-        for want in [
-            "template true 0.1",
-            "clone false 0",
-            "parented true 0.1",
-            "next frame true false true",
-            "in model false 0",
-            "model parented true 0.1",
-            "unparented false 0",
-            "new false 0",
-            "new parented true 0.1",
-        ] {
-            assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
-        }
-    }
-
     /// Laser Tag's AudioPlayers load with the id in AudioContent (Studio
     /// saves Asset there); `Asset` reads it back like Studio, and setting
     /// either keeps the other in step (2026-11-12: Asset read "").
@@ -3261,122 +2698,5 @@ mod asset_tests {
             !w.requests.sounds.iter().any(|(r, c)| *r == pre && *c != crate::runtime::ext::SoundCmd::PlayLocal),
             "Play/Pause/Resume/Stop in Edit must not queue audible playback"
         );
-    }
-}
-
-#[cfg(test)]
-mod graph_tests {
-    use super::*;
-    use crate::runtime::{RunMode, Runtime, Side, World};
-
-    /// The wire map `render` keeps (`Media::inputs`) is, after every frame,
-    /// the one made fresh from the wires, while wires connect, change pins
-    /// and ends, leave, and their ends leave and come back.
-    #[test]
-    fn kept_wire_map_is_the_one_made_fresh() {
-        let rt = Runtime::new().unwrap();
-        let mut w = World::new(Document::new_place(), RunMode::Run);
-        w.side = Side::Client;
-        rt.enter(w);
-        rt.bind_globals().unwrap();
-        rt.lua
-            .load(
-                r#"
-            local f = Instance.new("Folder", workspace)
-            out = Instance.new("AudioDeviceOutput", f)
-            fader = Instance.new("AudioFader", f)
-            eq = Instance.new("AudioEqualizer", f)
-            p1 = Instance.new("AudioPlayer", f)
-            p2 = Instance.new("AudioPlayer", f)
-            function wire(a, b)
-                local w = Instance.new("Wire")
-                w.SourceInstance = a
-                w.TargetInstance = b
-                w.Parent = f
-                return w
-            end
-            w1 = wire(p1, fader); w2 = wire(fader, out); w3 = wire(p2, eq); w4 = wire(eq, out)
-        "#,
-            )
-            .exec()
-            .unwrap();
-        let fresh = |lua: &Lua| -> Inputs {
-            let m = media(lua).unwrap();
-            let w = world(lua).unwrap();
-            let mut inputs: Inputs = HashMap::new();
-            for wr in &m.wire_order {
-                if !m.wires.get(wr).is_some_and(|w| w.connected) {
-                    continue;
-                }
-                if let (Some(s), sn, Some(t), tn) = wire_ends(w.d(), *wr) {
-                    inputs.entry((t, tn)).or_default().push((s, sn));
-                }
-            }
-            inputs
-        };
-        let mut most = 0;
-        for (i, change) in [
-            "",
-            "w3.TargetInstance = fader",
-            "w4:Destroy()",
-            "eq.Parent = nil",
-            "w5 = wire(p2, out)",
-            "fader.Parent = nil",
-            "fader.Parent = workspace",
-            "w1.SourceName = 'Nope'",
-            "w1.SourceName = 'Output'",
-            "w2.Parent = nil",
-            "",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            rt.lua.load(change).exec().unwrap();
-            rt.step(1.0 / 60.0);
-            let want = fresh(&rt.lua);
-            let m = media(&rt.lua).unwrap();
-            let (rev, kept) = m.inputs.as_ref().expect("rendered");
-            assert_eq!(*rev, m.graph_rev, "frame {i} ({change}): kept map out of date");
-            assert_eq!(**kept, want, "frame {i} ({change})");
-            most = most.max(want.values().map(Vec::len).sum::<usize>());
-        }
-        assert!(most >= 3, "wires connected: {most}");
-    }
-
-    #[test]
-    fn pcm_cache_lru_evicts_unused_oldest_before_active_and_recent() {
-        let make = |samples: usize| {
-            Arc::new(Pcm {
-                rate: 8000,
-                chans: vec![vec![0.0; samples]],
-            })
-        };
-        let mut cache = PcmCache::new();
-        // Each entry is 1000 samples * 4 bytes = 4000 bytes; budget = 10000 bytes (fits 2).
-        let a = make(1000);
-        let b = make(1000);
-        let c = make(1000);
-        let d = make(1000);
-        // Keep an external Arc to `a` (simulating an actively playing cutscene sound).
-        let _active_a = a.clone();
-        cache.insert_bounded("a", a, 8000, 10000);
-        cache.insert_bounded("b", b, 8000, 10000);
-        assert_eq!(cache.len(), 2);
-
-        // Inserting `c` must evict unused `b` rather than active `a`, without wiping the cache!
-        cache.insert_bounded("c", c, 8000, 10000);
-        assert!(cache.get("a").is_some(), "active sound should stay cached");
-        assert!(cache.get("c").is_some(), "newly inserted sound should stay cached");
-        assert!(cache.get("b").is_none(), "unused sound should be evicted first");
-
-        // Drop active ref on `a`, touch `a` so `c` is now older, then insert `d`:
-        // `c` (least recently used) should be evicted while `a` stays intact.
-        drop(_active_a);
-        assert!(cache.get("a").is_some());
-        cache.insert_bounded("d", d, 8000, 10000);
-        assert!(cache.get("a").is_some(), "recently used sound should stay cached");
-        assert!(cache.get("d").is_some(), "newly inserted sound should stay cached");
-        assert!(cache.get("c").is_none(), "least recently used sound should be evicted");
-        assert!(cache.total_bytes() <= 10000);
     }
 }

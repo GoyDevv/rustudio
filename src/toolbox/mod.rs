@@ -16,7 +16,6 @@
 
 pub mod api;
 pub mod categories;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod glue;
 pub mod insert;
@@ -25,23 +24,15 @@ pub mod preview;
 pub mod thumbs;
 pub mod ui;
 
-use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
-#[cfg(target_arch = "wasm32")]
-use std::sync::{Arc, Mutex};
-use rustudio_core::time::Instant;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
 use api::{Failure, Filters, Http, ListReq, Source};
-#[cfg(target_arch = "wasm32")]
-use api::{Failure, Filters, ListReq, Source, WebHttp};
 use categories::{Kind, Tab};
 use model::{Asset, Page};
 
@@ -54,6 +45,8 @@ pub enum Nav {
     /// Results: a category key ("models" from Home), the query, and the
     /// audio tile it came from if any.
     Results { cat: String, query: String, tile: Option<String> },
+    /// Results filtered to a specific creator ("More From <creator>" See All).
+    Creator { cat: String, id: u64, group: bool, name: String },
     /// The asset detail page.
     Asset(u64),
 }
@@ -72,6 +65,8 @@ pub struct Persist {
     pub creations_cat: usize,
     pub group: Option<u64>,
     pub inv_query: String,
+    pub catalog_subcat: usize,
+    pub catalog_query: String,
     /// Scroll offset per view key.
     pub scroll: HashMap<String, f32>,
     pub banner_closed: bool,
@@ -93,6 +88,8 @@ impl Default for Persist {
             creations_cat: 0,
             group: None,
             inv_query: String::new(),
+            catalog_subcat: 0,
+            catalog_query: String::new(),
             scroll: HashMap::new(),
             banner_closed: false,
             recent_local: Vec::new(),
@@ -130,22 +127,26 @@ pub enum Msg {
     /// category's, then each other category's.
     Suggest { key: (String, String), current: Vec<String>, others: Vec<(&'static str, Vec<String>)> },
     Groups(Result<Vec<(u64, String)>, Failure>),
-    Details(Vec<u64>, Vec<Asset>),
+    Details(Vec<u64>, Result<Vec<Asset>, Failure>),
     Favorites { id: u64, count: Option<u64>, mine: Option<bool> },
     Owned { id: u64, owned: bool },
     Acquired { id: u64, result: Result<bool, Failure> },
     Insert(Result<insert::Ready, (u64, u64, Failure)>),
     PreviewModel { id: u64, result: Result<rbx_dom_weak::WeakDom, Failure> },
     AudioBytes { id: u64, result: Result<Arc<Vec<u8>>, Failure> },
-    Sent { what: String, result: Result<(), Failure> },
+    Sent { what: String, result: Result<(), Failure>, rollback: MutationRollback },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Previous state to restore if an optimistic vote/favorite mutation fails.
+pub enum MutationRollback {
+    None,
+    Vote { id: u64, prev: model::Votes },
+    Favorite { id: u64, prev: Option<(Option<u64>, Option<bool>)> },
+}
+
 type Task = Box<dyn FnOnce(&dyn Http) -> Option<Msg> + Send>;
 
-/// A fixed pool of worker threads running tasks against the current Http
-/// (or browser async tasks over `wasm_bindgen_futures::spawn_local` on wasm32).
-#[cfg(not(target_arch = "wasm32"))]
+/// A fixed pool of worker threads running tasks against the current Http.
 pub struct Pool {
     queue: Arc<(Mutex<VecDeque<Task>>, Condvar)>,
     http: Arc<Mutex<Arc<dyn Http>>>,
@@ -155,7 +156,6 @@ pub struct Pool {
     pub busy: Arc<AtomicUsize>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for Pool {
     fn default() -> Self {
         let (tx, rx) = channel();
@@ -170,7 +170,6 @@ impl Default for Pool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Pool {
     const WORKERS: usize = 4;
 
@@ -231,77 +230,7 @@ impl Pool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn busy_hint(_b: &AtomicUsize) {}
-
-#[cfg(target_arch = "wasm32")]
-pub struct Pool {
-    http: Arc<Mutex<Arc<WebHttp>>>,
-    tx: Sender<Msg>,
-    pub rx: Receiver<Msg>,
-    pub busy: Arc<AtomicUsize>,
-    ctx: Arc<Mutex<Option<egui::Context>>>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Default for Pool {
-    fn default() -> Self {
-        let (tx, rx) = channel();
-        Pool {
-            http: Arc::new(Mutex::new(Arc::new(WebHttp::anon()))),
-            tx,
-            rx,
-            busy: Arc::new(AtomicUsize::new(0)),
-            ctx: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Pool {
-    pub fn set_http(&self, h: Arc<WebHttp>) {
-        if let Ok(mut g) = self.http.lock() {
-            *g = h;
-        }
-    }
-
-    pub fn http(&self) -> Arc<WebHttp> {
-        self.http.lock().map(|g| g.clone()).unwrap_or_else(|_| Arc::new(WebHttp::anon()))
-    }
-
-    pub fn set_ctx(&self, ctx: &egui::Context) {
-        if let Ok(mut g) = self.ctx.lock() {
-            if g.is_none() {
-                *g = Some(ctx.clone());
-            }
-        }
-    }
-
-    pub fn spawn_web<F>(&self, f: impl FnOnce(Arc<WebHttp>) -> F + 'static)
-    where
-        F: std::future::Future<Output = Option<Msg>> + 'static,
-    {
-        let h = self.http();
-        let tx = self.tx.clone();
-        let busy = self.busy.clone();
-        let ctx = self.ctx.lock().ok().and_then(|g| g.clone());
-        busy.fetch_add(1, Ordering::SeqCst);
-        wasm_bindgen_futures::spawn_local(async move {
-            let out = f(h).await;
-            busy.fetch_sub(1, Ordering::SeqCst);
-            if let Some(m) = out {
-                let _ = tx.send(m);
-            }
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-        });
-    }
-
-    pub fn queued(&self) -> usize {
-        self.busy.load(Ordering::Relaxed)
-    }
-}
 
 /// An insert in progress (the line under the search bar).
 #[derive(Debug)]
@@ -338,16 +267,35 @@ pub struct Player {
 }
 
 impl Player {
+    pub const MAX_CACHED_AUDIO: usize = 12;
+
     pub fn position(&self, id: u64) -> f64 {
         match (&self.audio, self.playing) {
             (Some(a), Some(p)) if p == id => a.position(id),
             _ => 0.0,
         }
     }
+    pub fn cache_bytes(&mut self, id: u64, b: Arc<Vec<u8>>) {
+        self.bytes.insert(id, b);
+        while self.bytes.len() > Self::MAX_CACHED_AUDIO {
+            let victim = self
+                .bytes
+                .keys()
+                .copied()
+                .find(|&k| k != id && self.playing != Some(k) && self.loading != Some(k));
+            match victim {
+                Some(k) => {
+                    self.bytes.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
     pub fn stop(&mut self) {
         if let (Some(a), Some(p)) = (self.audio.as_mut(), self.playing.take()) {
             a.stop(p);
         }
+        self.loading = None;
         self.paused = false;
     }
 }
@@ -375,12 +323,10 @@ pub struct Toolbox {
     pub inserts: Vec<InsertJob>,
     next_job: u64,
     pub ask: Option<Ask>,
+    pub ask_queue: VecDeque<Ask>,
     /// A card dragged into the 3D view while a plugin holds the mouse
     /// (inserted as it enters: PluginMouse.DragEnter).
     pub drag_in: Option<insert::DragIn>,
-    /// Final viewport drop target recorded when the user releases a drag
-    /// before its async download completes (job id -> release target).
-    pub pending_drop_targets: HashMap<u64, insert::Target>,
     pub player: Player,
     /// Detail pages' 3D previews.
     pub preview: preview::Previews,
@@ -422,16 +368,13 @@ impl Default for Toolbox {
             inserts: Vec::new(),
             next_job: 1,
             ask: None,
+            ask_queue: VecDeque::new(),
             drag_in: None,
-            pending_drop_targets: HashMap::new(),
             player: Player::default(),
             preview: preview::Previews::default(),
             log: Vec::new(),
             ui: ui::UiState::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             dry_run: std::env::var_os("RUSTUDIO_TOOLBOX_DRY_RUN").is_some_and(|v| v != "0"),
-            #[cfg(target_arch = "wasm32")]
-            dry_run: false,
             sent: Vec::new(),
             harness: serde_json::Map::new(),
             frame_ms: Vec::new(),
@@ -440,7 +383,6 @@ impl Default for Toolbox {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn persist_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("RUSTUDIO_TOOLBOX_STATE") {
         return p.into();
@@ -448,18 +390,8 @@ fn persist_path() -> std::path::PathBuf {
     rustudio_core::paths::config().join("rustudio").join("toolbox.json")
 }
 
-#[cfg(target_arch = "wasm32")]
-const WEB_PERSIST_KEY: &str = "rustudio_toolbox_state";
-
 fn load_persist() -> Persist {
-    #[cfg(not(target_arch = "wasm32"))]
     let mut p: Persist = std::fs::read_to_string(persist_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    #[cfg(target_arch = "wasm32")]
-    let mut p: Persist = web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item(WEB_PERSIST_KEY).ok().flatten())
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
     if p.nav.is_empty() {
         p.nav.push(Nav::Home);
     }
@@ -480,16 +412,10 @@ impl Toolbox {
         if now_in == self.signed_in && uid == self.user_id {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let h: Arc<dyn Http> = match s {
             Some((_, uid)) if std::env::var_os("RUSTUDIO_TOOLBOX_OFFLINE").is_some() => Arc::new(api::OfflineHttp(uid)),
             Some((s, _)) => Arc::new(api::SessionHttp(s)),
             None => Arc::new(api::AnonHttp),
-        };
-        #[cfg(target_arch = "wasm32")]
-        let h: Arc<WebHttp> = match s {
-            Some((s, _)) => Arc::new(WebHttp::from_session(s)),
-            None => Arc::new(WebHttp::anon()),
         };
         self.pool.set_http(h.clone());
         self.thumbs.set_http(h);
@@ -499,6 +425,7 @@ impl Toolbox {
         self.lists.clear();
         self.groups = None;
         self.owned.clear();
+        self.missing.clear();
         self.reask_suggestions();
     }
 
@@ -513,7 +440,6 @@ impl Toolbox {
     }
 
     /// Test seam: a fixed Http (fixtures).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_http(&mut self, h: Arc<dyn Http>) {
         self.signed_in = h.signed_in();
         self.user_id = h.user_id();
@@ -550,15 +476,8 @@ impl Toolbox {
             return;
         }
         let req = r.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let result = api::fetch_page(h, &req, cursor.as_deref(), &|| false);
-            Some(Msg::Page { req, cursor, result })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let never = AtomicBool::new(false);
-            let result = api::fetch_page_async(&h, &req, cursor.as_deref(), &never).await;
             Some(Msg::Page { req, cursor, result })
         });
     }
@@ -595,16 +514,9 @@ impl Toolbox {
         for &i in &ids {
             self.assets.entry(i).or_insert_with(|| Asset { id: i, ..Default::default() });
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
-            let found = api::fetch_details(h, &ids, &|| false).unwrap_or_default();
-            Some(Msg::Details(ids, found))
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let never = AtomicBool::new(false);
-            let found = api::fetch_details_async(&h, &ids, &never).await.unwrap_or_default();
-            Some(Msg::Details(ids, found))
+            let result = api::fetch_details(h, &ids, &|| false);
+            Some(Msg::Details(ids, result))
         });
     }
 
@@ -627,20 +539,10 @@ impl Toolbox {
         let kind = categories::find(&cat).map(|c| c.kind).unwrap_or(Kind::Model);
         let others: Vec<(&'static str, Kind)> = SUGGEST_OTHERS.iter().filter(|o| categories::top_of(&cat).key != **o && !(cat == "models" && **o == "3d")).filter_map(|o| Some((*o, categories::find(o)?.kind))).collect();
         let t = text.to_string();
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let current = api::fetch_suggestions(h, kind, &t);
             let others = others.into_iter().map(|(k, kind)| (k, api::fetch_suggestions(h, kind, &t))).collect();
             Some(Msg::Suggest { key, current, others })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let current = api::fetch_suggestions_async(&h, kind, &t).await;
-            let mut other_res = Vec::with_capacity(others.len());
-            for (k, kind) in others {
-                other_res.push((k, api::fetch_suggestions_async(&h, kind, &t).await));
-            }
-            Some(Msg::Suggest { key, current, others: other_res })
         });
     }
 
@@ -685,10 +587,7 @@ impl Toolbox {
             return;
         }
         self.groups = Some(Ok(Vec::new()));
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(|h| Some(Msg::Groups(api::fetch_groups(h))));
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(|h| async move { Some(Msg::Groups(api::fetch_groups_async(&h).await)) });
     }
 
     pub fn want_favorites(&mut self, id: u64) {
@@ -696,14 +595,7 @@ impl Toolbox {
             return;
         }
         self.favorites.insert(id, (None, None));
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| Some(Msg::Favorites { id, count: api::favorite_count(h, id), mine: api::is_favorited(h, id) }));
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let count = api::favorite_count_async(&h, id).await;
-            let mine = api::is_favorited_async(&h, id).await;
-            Some(Msg::Favorites { id, count, mine })
-        });
     }
 
     pub fn want_owned(&mut self, id: u64) {
@@ -711,24 +603,22 @@ impl Toolbox {
             return;
         }
         self.owned.insert(id, false);
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| api::owns(h, id).ok().map(|owned| Msg::Owned { id, owned }));
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            api::owns_async(&h, id).await.ok().map(|owned| Msg::Owned { id, owned })
-        });
     }
 
     /// Account-changing buttons (vote, favorite): built exactly; sent only
     /// when not a dry run.
     pub fn mutate(&mut self, m: api::Mutation, what: &str) {
+        self.mutate_with_rollback(m, what, MutationRollback::None);
+    }
+
+    pub fn mutate_with_rollback(&mut self, m: api::Mutation, what: &str, rollback: MutationRollback) {
         self.sent.push(m.clone());
         if self.dry_run {
             self.log.push((false, format!("Toolbox: {what} not sent (dry run): {} {}", m.method, m.url)));
             return;
         }
         let what = what.to_string();
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let r = h.send(m.method, &m.url, "application/json", m.body.as_bytes());
             let result = match r {
@@ -736,55 +626,54 @@ impl Toolbox {
                 Ok((st, t)) => Err(Failure::from_status(st, &t)),
                 Err(e) => Err(Failure::Offline(e)),
             };
-            Some(Msg::Sent { what, result })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let r = h.send(m.method, &m.url, "application/json", m.body.as_bytes()).await;
-            let result = match r {
-                Ok((st, _)) if (200..300).contains(&st) => Ok(()),
-                Ok((st, t)) => Err(Failure::from_status(st, &t)),
-                Err(e) => Err(Failure::Offline(e)),
-            };
-            Some(Msg::Sent { what, result })
+            Some(Msg::Sent { what, result, rollback })
         });
     }
 
-    /// Downloads and decodes the 3D preview model for a detail page.
-    pub fn load_preview(&mut self, id: u64) {
-        self.preview.start(id);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.pool.run(move |h| {
-            let r = insert::download(h, id, &|| false)
-                .and_then(|b| rustudio_core::doc::Document::decode(&b).map_err(api::Failure::Other));
-            Some(Msg::PreviewModel { id, result: r })
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let never = AtomicBool::new(false);
-            let r = insert::download_async(&h, id, &never)
-                .await
-                .and_then(|b| rustudio_core::doc::Document::decode(&b).map_err(api::Failure::Other));
-            Some(Msg::PreviewModel { id, result: r })
-        });
-    }
-
-    /// Reports an insert to Roblox's insert-tracking endpoint (updates Recent).
-    pub fn track_insert(&mut self, id: u64) {
-        if self.dry_run {
-            return;
+    /// Optimistically applies a vote/unvote to `assets[id].votes` and rolls back if the request fails.
+    pub fn vote(&mut self, id: u64, up: Option<bool>) {
+        let entry = self.assets.entry(id).or_insert_with(|| Asset { id, ..Default::default() });
+        let prev = entry.votes.clone();
+        let v = &mut entry.votes;
+        match up {
+            Some(true) => {
+                v.show = true;
+                if !v.has_voted {
+                    v.up = v.up.saturating_add(1);
+                    v.count = v.count.saturating_add(1);
+                }
+                v.has_voted = true;
+            }
+            None => {
+                if v.has_voted {
+                    v.up = v.up.saturating_sub(1);
+                    v.count = v.count.saturating_sub(1);
+                }
+                v.has_voted = false;
+            }
+            Some(false) => {
+                v.show = true;
+                if v.has_voted {
+                    v.up = v.up.saturating_sub(1);
+                    v.has_voted = false;
+                } else {
+                    v.count = v.count.saturating_add(1);
+                }
+                v.down = v.down.saturating_add(1);
+            }
         }
-        let m = api::insert_tracking_request(id);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.pool.run(move |h| {
-            let _ = h.post(&m.url, "application/json", b"");
-            None::<Msg>
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let _ = h.post(&m.url, "application/json", b"").await;
-            None::<Msg>
-        });
+        v.percent = (v.count > 0).then(|| (v.up * 100 + v.count / 2) / v.count);
+        self.mutate_with_rollback(api::vote_request(id, up), "vote", MutationRollback::Vote { id, prev });
+    }
+
+    /// Optimistically applies a favorite toggle to `favorites[id]` and rolls back if the request fails.
+    pub fn favorite(&mut self, id: u64, on: bool) {
+        let prev = self.favorites.get(&id).copied();
+        let (prev_count, _) = prev.unwrap_or((None, None));
+        let new_count = prev_count.map(|c| if on { c.saturating_add(1) } else { c.saturating_sub(1) });
+        self.favorites.insert(id, (new_count, Some(on)));
+        let uid = self.user_id;
+        self.mutate_with_rollback(api::favorite_request(uid, id, on), "save", MutationRollback::Favorite { id, prev });
     }
 
     /// Starts an insert: details + download + decode on a worker.
@@ -795,15 +684,9 @@ impl Toolbox {
         let stage = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.inserts.push(InsertJob { job, id, name: asset.name.clone(), stage: stage.clone(), cancel: cancel.clone(), started: Instant::now() });
-        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let c = cancel.clone();
             let r = insert::prepare(h, job, asset, target, &move || c.load(Ordering::Relaxed), &|s| stage.store(s, Ordering::Relaxed));
-            Some(Msg::Insert(r.map_err(|e| (job, id, e))))
-        });
-        #[cfg(target_arch = "wasm32")]
-        self.pool.spawn_web(move |h| async move {
-            let r = insert::prepare_async(&h, job, asset, target, cancel, stage).await;
             Some(Msg::Insert(r.map_err(|e| (job, id, e))))
         });
         job
@@ -813,14 +696,29 @@ impl Toolbox {
         if let Some(j) = self.inserts.iter().find(|j| j.job == job) {
             j.cancel.store(true, Ordering::Relaxed);
         }
-        self.inserts.retain(|j| j.job != job);
-        self.pending_drop_targets.remove(&job);
-        if matches!(
-            &self.ask,
-            Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
-        ) {
-            self.ask = None;
+    }
+
+    pub fn push_ask(&mut self, ask: Ask) {
+        if self.ask.is_none() {
+            self.ask = Some(ask);
+        } else {
+            self.ask_queue.push_back(ask);
         }
+    }
+
+    pub fn pop_next_ask(&mut self) {
+        if self.ask.is_none() {
+            self.ask = self.ask_queue.pop_front();
+        }
+    }
+
+    pub fn cancel_ask_job(&mut self, job: u64) {
+        if matches!(&self.ask, Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job) {
+            self.ask = None;
+            self.pop_next_ask();
+        }
+        self.ask_queue
+            .retain(|a| !matches!(a, Ask::Scripts { ready, .. } | Ask::ToolHome { ready } if ready.job == job));
     }
 
     pub fn note_recent(&mut self, id: u64, type_id: u32) {
@@ -885,18 +783,21 @@ impl Toolbox {
                 }
                 Msg::Suggest { key, current, others } => self.accept_suggestions(key, &current, &others),
                 Msg::Groups(g) => self.groups = Some(g),
-                Msg::Details(asked, list) => {
-                    // Asked for and not in the reply: removed, private or never existed.
-                    for id in asked {
-                        if !list.iter().any(|a| a.id == id) {
-                            self.missing.insert(id);
+                Msg::Details(asked, result) => {
+                    if let Ok(list) = result {
+                        // Asked for and not in the reply: removed, private or never existed.
+                        for id in asked {
+                            if !list.iter().any(|a| a.id == id) {
+                                self.missing.insert(id);
+                            }
                         }
-                    }
-                    for a in list {
-                        let e = self.assets.entry(a.id).or_default();
-                        let mut n = a.clone();
-                        n.merge(e);
-                        *e = n;
+                        for a in list {
+                            self.missing.remove(&a.id);
+                            let e = self.assets.entry(a.id).or_default();
+                            let mut n = a.clone();
+                            n.merge(e);
+                            *e = n;
+                        }
                     }
                 }
                 Msg::Favorites { id, count, mine } => {
@@ -914,20 +815,43 @@ impl Toolbox {
                 Msg::Insert(r) => ready.push(r),
                 Msg::PreviewModel { id, result } => self.preview.loaded(id, result),
                 Msg::AudioBytes { id, result } => {
-                    if self.player.loading == Some(id) {
+                    let was_loading = self.player.loading == Some(id);
+                    if was_loading {
                         self.player.loading = None;
                     }
                     match result {
                         Ok(b) => {
-                            self.player.bytes.insert(id, b);
-                            self.play(id);
+                            self.player.cache_bytes(id, b);
+                            if was_loading {
+                                self.play(id);
+                            }
                         }
-                        Err(e) => self.player.error = Some((id, e.describe())),
+                        Err(e) => {
+                            if was_loading {
+                                self.player.error = Some((id, e.describe()));
+                            }
+                        }
                     }
                 }
-                Msg::Sent { what, result } => {
+                Msg::Sent { what, result, rollback } => {
                     if let Err(e) = result {
                         self.log.push((true, format!("Toolbox: {what} failed: {}", e.describe())));
+                        match rollback {
+                            MutationRollback::None => {}
+                            MutationRollback::Vote { id, prev } => {
+                                if let Some(a) = self.assets.get_mut(&id) {
+                                    a.votes = prev;
+                                }
+                            }
+                            MutationRollback::Favorite { id, prev } => match prev {
+                                Some(v) => {
+                                    self.favorites.insert(id, v);
+                                }
+                                None => {
+                                    self.favorites.remove(&id);
+                                }
+                            },
+                        }
                     }
                 }
             }
@@ -944,12 +868,14 @@ impl Toolbox {
             self.player.paused = false;
             return;
         }
+        if self.player.loading == Some(id) && !self.player.bytes.contains_key(&id) {
+            return;
+        }
         self.player.stop();
         let Some(b) = self.player.bytes.get(&id).cloned() else {
             if self.player.loading != Some(id) {
                 self.player.loading = Some(id);
                 self.player.error = None;
-                #[cfg(not(target_arch = "wasm32"))]
                 self.pool.run(move |h| {
                     let r = (|| {
                         let a = api::fetch_details(h, &[id], &|| false).ok().and_then(|d| d.into_iter().next());
@@ -958,17 +884,6 @@ impl Toolbox {
                         }
                         insert::download(h, id, &|| false).map(Arc::new)
                     })();
-                    Some(Msg::AudioBytes { id, result: r })
-                });
-                #[cfg(target_arch = "wasm32")]
-                self.pool.spawn_web(move |h| async move {
-                    let never = AtomicBool::new(false);
-                    let a = api::fetch_details_async(&h, &[id], &never).await.ok().and_then(|d| d.into_iter().next());
-                    let r = if a.as_ref().is_some_and(|a| a.type_id != 0 && a.type_id != 3) {
-                        Err(Failure::Other("Not an audio asset.".into()))
-                    } else {
-                        insert::download_async(&h, id, &never).await.map(Arc::new)
-                    };
                     Some(Msg::AudioBytes { id, result: r })
                 });
             }
@@ -1003,24 +918,13 @@ impl Toolbox {
         if self.saved.as_deref() == Some(t.as_str()) {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let p = persist_path();
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-                self.saved = Some(t);
-            }
+        let p = persist_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-                if s.set_item(WEB_PERSIST_KEY, &t).is_ok() {
-                    self.saved = Some(t);
-                }
-            }
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+            self.saved = Some(t);
         }
     }
 
@@ -1044,7 +948,11 @@ impl Toolbox {
             r.filters.artist.clear();
             r.filters.album.clear();
         }
-        if let Some(t) = tile.and_then(audio_tile) {
+        if let Some(sec_type) = tile.and_then(|k| k.strip_prefix("section:")) {
+            if r.filters.audio_type.is_none() {
+                r.filters.audio_type = Some(sec_type.to_string());
+            }
+        } else if let Some(t) = tile.and_then(audio_tile) {
             if r.query.is_empty() {
                 r.query = t.keyword.to_string();
             }
@@ -1058,18 +966,36 @@ impl Toolbox {
         r
     }
 
+    /// Results filtered to a specific creator ("More From <creator>" See All).
+    pub fn creator_req(&self, cat_key: &str, id: u64, group: bool) -> ListReq {
+        let mut r = self.store_req(cat_key, "", None);
+        r.source = Source::Creator { id, group };
+        r
+    }
+
     pub fn home_req(section: &str) -> ListReq {
         ListReq { source: Source::Home(section.to_string()), ..ListReq::store(Kind::Model, "") }
     }
 
+    /// The Catalog (Marketplace Accessories) tab's list.
+    pub fn catalog_req(&self) -> ListReq {
+        let sub = categories::CATALOG_SUBCATS
+            .get(self.st.catalog_subcat)
+            .and_then(|c| c.id);
+        ListReq::catalog(sub, &self.st.catalog_query)
+    }
+
     /// The Inventory / Recent / Creations tab's list.
     pub fn tab_req(&self, tab: Tab) -> Option<ListReq> {
+        if tab == Tab::Catalog {
+            return Some(self.catalog_req());
+        }
         let cats = categories::list_cats(tab);
         let i = match tab {
             Tab::Inventory => self.st.inv_cat,
             Tab::Recent => self.st.recent_cat,
             Tab::Creations => self.st.creations_cat,
-            Tab::Store => return None,
+            Tab::Store | Tab::Catalog => return None,
         };
         let c = cats.get(i).copied().unwrap_or(cats[0]);
         let group = if c.group { Some(self.st.group?) } else { None };
@@ -1112,11 +1038,14 @@ impl Toolbox {
         self.st.query.clear();
     }
 
-    /// The category the store is in (for the search box: searching keeps it).
     pub fn current_cat(&self) -> Option<String> {
         for n in self.st.nav.iter().rev() {
             match n {
-                Nav::Results { cat, .. } => return Some(cat.clone()),
+                Nav::Results { cat, .. } | Nav::Creator { cat, .. } => {
+                    if !cat.starts_with("home:") {
+                        return Some(cat.clone());
+                    }
+                }
                 Nav::Category(c) => return Some(c.clone()),
                 _ => {}
             }
@@ -1124,10 +1053,37 @@ impl Toolbox {
         None
     }
 
-    /// Enter in the search box: results in the current category (Home: Models).
+    pub fn sync_inv_query(&mut self, now: Instant, force: bool) -> bool {
+        if !self.ui.inv_draft_synced {
+            self.ui.inv_draft = self.st.inv_query.clone();
+            self.ui.inv_draft_synced = true;
+            self.ui.inv_debounce_at = None;
+            return false;
+        }
+        if self.ui.inv_draft == self.st.inv_query {
+            self.ui.inv_debounce_at = None;
+            return false;
+        }
+        let ready = force
+            || self.ui.inv_debounce_at.is_some_and(|t| {
+                now.saturating_duration_since(t) >= std::time::Duration::from_millis(INV_SEARCH_DEBOUNCE_MS)
+            });
+        if ready {
+            self.st.inv_query = self.ui.inv_draft.clone();
+            self.ui.inv_debounce_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn search(&mut self, q: &str) {
         self.note_search(q);
-        let cat = self.current_cat().unwrap_or_else(|| "models".into());
+        let trimmed = q.trim();
+        let cat = match self.current_cat() {
+            Some(c) if !c.starts_with("home:") => c,
+            _ => "models".into(),
+        };
         self.st.query = q.to_string();
         self.st.filters.facets.clear();
         match self.st.nav.last() {
@@ -1144,12 +1100,26 @@ impl Toolbox {
             }
             _ => {}
         }
-        self.push(Nav::Results { cat, query: q.trim().to_string(), tile: None });
+        self.push(Nav::Results { cat: cat.clone(), query: trimmed.to_string(), tile: None });
+        if self.signed_in {
+            let req = self.store_req(&cat, trimmed, None);
+            self.ensure(&req);
+        }
     }
 
     /// `toolbox:search:<category>:<query>`.
     pub fn deep_search(&mut self, cat: &str, q: &str) -> Result<ListReq, String> {
         let c = categories::find(cat).ok_or_else(|| format!("unknown Toolbox category '{cat}'"))?;
+        if c.key == "catalog" {
+            self.st.tab = Tab::Catalog;
+            self.st.catalog_query = q.trim().to_string();
+            self.ui.catalog_draft = self.st.catalog_query.clone();
+            self.ui.catalog_draft_synced = true;
+            self.ui.catalog_detail = None;
+            let r = self.catalog_req();
+            self.ensure(&r);
+            return Ok(r);
+        }
         self.st.tab = Tab::Store;
         self.st.nav = vec![Nav::Home];
         if c.key != "models" {
@@ -1212,6 +1182,7 @@ pub const SUGGEST_OTHERS: [&str; 2] = ["3d", "plugins"];
 /// tree in 3D Assets, trees in 3D Assets, tre in Structures …" shows the
 /// typed text and then two of the category's suggestions.
 pub const SUGGEST_CURRENT: usize = 2;
+pub const INV_SEARCH_DEBOUNCE_MS: u64 = 250;
 
 /// "in <label>" for a category: Home's search (all Models) reads
 /// "3D Assets" in Studio; a category its own name.
@@ -1244,7 +1215,7 @@ pub fn suggestion_rows(cat: &str, text: &str, current: &[String], others: &[(&'s
     rows
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use api::tests::Mock;
@@ -1441,5 +1412,90 @@ mod tests {
         assert_eq!(r.filters.audio_type.as_deref(), Some("SoundEffect"));
         let r = tb.store_req("3d__vehicles", "tree", None);
         assert_eq!(r.category_path.as_deref(), Some("3d__vehicles"));
+        let r = tb.store_req("audio", "", Some("section:SoundEffect"));
+        assert_eq!(r.query, "");
+        assert_eq!(r.filters.audio_type.as_deref(), Some("SoundEffect"));
+        let r = tb.creator_req("models", 42, false);
+        assert_eq!(r.source, Source::Creator { id: 42, group: false });
+    }
+
+    #[test]
+    fn vote_and_favorite_optimistic_and_rollback() {
+        let mut tb = Toolbox::default();
+        tb.dry_run = false;
+        tb.set_http(Arc::new(api::OfflineHttp(7)));
+        tb.assets.insert(
+            99,
+            Asset {
+                id: 99,
+                votes: model::Votes { show: true, up: 10, down: 0, percent: Some(100), count: 10, has_voted: false, can_vote: true },
+                ..Default::default()
+            },
+        );
+        tb.favorites.insert(99, (Some(5), Some(false)));
+
+        // Optimistic vote up -> immediately reflected
+        tb.vote(99, Some(true));
+        assert!(tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 11);
+        assert_eq!(tb.assets[&99].votes.count, 11);
+
+        // Optimistic favorite -> immediately reflected
+        tb.favorite(99, true);
+        assert_eq!(tb.favorites[&99], (Some(6), Some(true)));
+
+        // OfflineHttp fails both -> poll() rolls both back
+        for _ in 0..200 {
+            tb.poll();
+            if !tb.assets[&99].votes.has_voted && tb.favorites[&99] == (Some(5), Some(false)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 10);
+        assert_eq!(tb.favorites[&99], (Some(5), Some(false)));
+
+        // Dry run unvote toggle
+        tb.dry_run = true;
+        tb.vote(99, Some(true));
+        assert!(tb.assets[&99].votes.has_voted);
+        tb.vote(99, None);
+        assert!(!tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 10);
+    }
+
+    #[test]
+    fn search_from_home_swimlane_preserves_query_and_switches_category() {
+        let mut tb = Toolbox::default();
+        tb.st = Persist::default();
+        let m = Arc::new(Mock::default().route("v2/assets:search", "v2_search_model_tree.json"));
+        tb.set_http(m.clone());
+        tb.push(Nav::Results { cat: "home:trending".into(), query: String::new(), tile: None });
+        assert_eq!(tb.current_cat(), None);
+        tb.search("tree");
+        assert_eq!(tb.nav(), &Nav::Results { cat: "models".into(), query: "tree".into(), tile: None });
+        assert_eq!(tb.st.query, "tree");
+        let req = tb.store_req("models", "tree", None);
+        wait(&mut tb, &req);
+        assert_eq!(tb.lists[&req].ids.len(), 30);
+    }
+
+    #[test]
+    fn inventory_search_debounce_waits_and_flushes() {
+        let mut tb = Toolbox::default();
+        tb.st = Persist::default();
+        let t0 = Instant::now();
+        assert!(!tb.sync_inv_query(t0, false));
+        tb.ui.inv_draft = "sword".into();
+        tb.ui.inv_debounce_at = Some(t0);
+        assert!(!tb.sync_inv_query(t0 + std::time::Duration::from_millis(100), false));
+        assert_eq!(tb.st.inv_query, "");
+        assert!(tb.sync_inv_query(t0 + std::time::Duration::from_millis(INV_SEARCH_DEBOUNCE_MS), false));
+        assert_eq!(tb.st.inv_query, "sword");
+        tb.ui.inv_draft = "shield".into();
+        tb.ui.inv_debounce_at = Some(t0 + std::time::Duration::from_millis(300));
+        assert!(tb.sync_inv_query(t0 + std::time::Duration::from_millis(310), true));
+        assert_eq!(tb.st.inv_query, "shield");
     }
 }

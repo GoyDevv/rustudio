@@ -61,7 +61,7 @@ fn vs_post(@builtin(vertex_index) vid: u32) -> PostOut {
         vec2<f32>(-1.0, 3.0),
     );
     var out: PostOut;
-    out.pos = vec4<f32>(p[vid], 0.0, 1.0);
+    out.pos = vec4<f32>(p[vid], 0.5, 1.0);
     out.uv = vec2<f32>(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
     return out;
 }
@@ -69,18 +69,29 @@ fn vs_post(@builtin(vertex_index) vid: u32) -> PostOut {
 // ------------------------------------------------------------------ Helpers
 
 // Studio's scene target is R10G10B10A2_UNORM storing sqrt(clamp(L * exp * 0.25, 0, 1)).
-// Hardware bilinear filtering directly on the encoded target prevents bright Neon
+// Bilinearly filtering the encoded target (before decoding 4 * e^2) prevents bright Neon
 // pixels (> 4.0) from bleeding uncapped energy across texel edges into Bloom / Blur.
 fn sample_scene_encoded(uv: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb;
+    let dim = vec2<i32>(textureDimensions(tex0));
+    let p = uv * vec2<f32>(dim) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(p));
+    let f = fract(p);
+    var taps: array<vec3<f32>, 4>;
+    for (var i = 0; i < 4; i++) {
+        let q = clamp(base + vec2<i32>(i & 1, i >> 1), vec2<i32>(0), dim - vec2<i32>(1));
+        taps[i] = sqrt(clamp(max(textureLoad(tex0, q, 0).rgb, vec3<f32>(0.0)) * u.p0.x * 0.25, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    return mix(mix(taps[0], taps[1], f.x), mix(taps[2], taps[3], f.x), f.y);
 }
 
 fn scene_post_exp_linear(rgb: vec3<f32>) -> vec3<f32> {
-    return 4.0 * rgb * rgb;
+    let safe_rgb = select(vec3<f32>(0.0), rgb, rgb > vec3<f32>(0.0));
+    return clamp(safe_rgb * u.p0.x, vec3<f32>(0.0), vec3<f32>(4.0));
 }
 
 fn scene_clamped_pre_exp(rgb: vec3<f32>) -> vec3<f32> {
-    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let cap = vec3<f32>(4.0 / max(u.p0.x, 1e-4));
+    return min(max(rgb, vec3<f32>(0.0)), cap);
 }
 
 fn uv_clamp(uv: vec2<f32>, dims: vec2<f32>) -> vec2<f32> {
@@ -106,16 +117,25 @@ const GJOEL_OFFSETS: array<vec2<f32>, 9> = array<vec2<f32>, 9>(
 @fragment
 fn fs_bloom_extract(in: PostOut) -> @location(0) vec4<f32> {
     let src_dims = vec2<f32>(textureDimensions(tex0));
-    // u.extra.xy = target texel size (1 / dst_w, 1 / dst_h).
-    // DownSampleGjoel8UVVS offsets in target texels (CB1[0].zw).
     let dst_texel = u.extra.xy;
-    var acc = vec3<f32>(0.0);
-    for (var k = 0; k < 9; k++) {
-        let uv = uv_clamp(in.uv + GJOEL_OFFSETS[k] * dst_texel, src_dims);
-        let enc = sample_scene_encoded(uv);
-        acc += 4.0 * enc * enc;
+    var avg: vec3<f32>;
+    if (POSTFX_MOBILE) {
+        let e0 = sample_scene_encoded(uv_clamp(in.uv, src_dims));
+        let e1 = sample_scene_encoded(uv_clamp(in.uv + vec2<f32>(0.5, 0.5) * dst_texel, src_dims));
+        let e2 = sample_scene_encoded(uv_clamp(in.uv + vec2<f32>(-0.5, 0.5) * dst_texel, src_dims));
+        let e3 = sample_scene_encoded(uv_clamp(in.uv + vec2<f32>(0.5, -0.5) * dst_texel, src_dims));
+        let e4 = sample_scene_encoded(uv_clamp(in.uv + vec2<f32>(-0.5, -0.5) * dst_texel, src_dims));
+        let acc = 4.0 * (e0 * e0 * 2.0 + e1 * e1 + e2 * e2 + e3 * e3 + e4 * e4);
+        avg = acc * (1.0 / 6.0);
+    } else {
+        var acc = vec3<f32>(0.0);
+        for (var k = 0; k < 9; k++) {
+            let uv = uv_clamp(in.uv + GJOEL_OFFSETS[k] * dst_texel, src_dims);
+            let enc = sample_scene_encoded(uv);
+            acc += 4.0 * enc * enc;
+        }
+        avg = acc * (1.0 / 9.0);
     }
-    let avg = acc * (1.0 / 9.0);
     let peak = max(max(avg.r, avg.g), avg.b);
     let bloom = avg * (max(peak - u.p1.y, 0.0) / (peak + 0.001) * u.p1.x);
     return vec4<f32>(bloom, 1.0);
@@ -125,6 +145,14 @@ fn fs_bloom_extract(in: PostOut) -> @location(0) vec4<f32> {
 fn fs_bloom_down(in: PostOut) -> @location(0) vec4<f32> {
     let src_dims = vec2<f32>(textureDimensions(tex0));
     let dst_texel = u.extra.xy;
+    if (POSTFX_MOBILE) {
+        let c = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, src_dims), 0.0).rgb * 2.0
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(0.5, 0.5) * dst_texel, src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(-0.5, 0.5) * dst_texel, src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(0.5, -0.5) * dst_texel, src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(-0.5, -0.5) * dst_texel, src_dims), 0.0).rgb;
+        return vec4<f32>(c * (1.0 / 6.0), 1.0);
+    }
     var acc = vec3<f32>(0.0);
     for (var k = 0; k < 9; k++) {
         let uv = uv_clamp(in.uv + GJOEL_OFFSETS[k] * dst_texel, src_dims);
@@ -138,6 +166,14 @@ fn fs_bloom_down(in: PostOut) -> @location(0) vec4<f32> {
 fn fs_bloom_up(in: PostOut) -> @location(0) vec4<f32> {
     let src_dims = vec2<f32>(textureDimensions(tex0));
     let step = u.extra.xy * 2.0;
+    if (POSTFX_MOBILE) {
+        let h = step * 0.5;
+        let acc = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(h.x, h.y), src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(-h.x, h.y), src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(h.x, -h.y), src_dims), 0.0).rgb
+            + textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv + vec2<f32>(-h.x, -h.y), src_dims), 0.0).rgb;
+        return vec4<f32>(acc * (0.25 * u.p1.z), 1.0);
+    }
     var acc = vec3<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -359,10 +395,14 @@ fn fs_dof_cheap(in: PostOut) -> @location(0) vec4<f32> {
     let c = center.a;
     let coc2 = c * c;
     let radius = coc2 * (1.4 * u.extra.x);
+    if (u.extra.x <= 0.0 || radius <= 1e-4) {
+        return vec4<f32>(center.rgb, 1.0);
+    }
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center * coc2;
     var weight = coc2;
-    for (var i = 0; i < 27; i++) {
+    let step_i = select(1, 2, POSTFX_MOBILE);
+    for (var i = 0; i < 27; i += step_i) {
         let uv = in.uv + (DOF_CHEAP_DISK[i] * radius) * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
             let tap = textureSampleLevel(tex0, samp_lin, uv_clamp(uv, dims), 0.0);
@@ -446,22 +486,24 @@ fn fs_dof_fixup_coc(in: PostOut) -> @location(0) vec4<f32> {
     let t = 1.0 / dims;
     let center = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0);
     let threshold = textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, dims), 0.0).r * 1.05;
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0,  1.0),
+    );
     var sum = center.rgb;
     var count = 1.0;
-    // Unrolled to avoid naga GLSL ES 3.00 `vec2[4]` array precision error (Mali S0032).
-    // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
-    let uv0 = uv_clamp(in.uv + vec2<f32>(-1.0, -1.0) * t, dims);
-    let col0 = textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb;
-    if (textureSampleLevel(tex1, samp_lin, uv0, 0.0).r <= threshold) { sum += col0; count += 1.0; }
-    let uv1 = uv_clamp(in.uv + vec2<f32>(1.0, -1.0) * t, dims);
-    let col1 = textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb;
-    if (col1.r <= threshold) { sum += col1; count += 1.0; }
-    let uv2 = uv_clamp(in.uv + vec2<f32>(-1.0, 1.0) * t, dims);
-    let col2 = textureSampleLevel(tex0, samp_lin, uv2, 0.0).rgb;
-    if (textureSampleLevel(tex1, samp_lin, uv2, 0.0).r <= threshold) { sum += col2; count += 1.0; }
-    let uv3 = uv_clamp(in.uv + vec2<f32>(1.0, 1.0) * t, dims);
-    let col3 = textureSampleLevel(tex0, samp_lin, uv3, 0.0).rgb;
-    if (textureSampleLevel(tex1, samp_lin, uv3, 0.0).r <= threshold) { sum += col3; count += 1.0; }
+    for (var i = 0; i < 4; i++) {
+        let uv = uv_clamp(in.uv + offsets[i] * t, dims);
+        let col = textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb;
+        let mask = textureSampleLevel(tex1, samp_lin, uv, 0.0).r;
+        // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
+        if (select(mask, col.r, i == 1) <= threshold) {
+            sum += col;
+            count += 1.0;
+        }
+    }
     return vec4<f32>(sum / count, center.a);
 }
 
@@ -473,10 +515,14 @@ fn fs_dof_bokeh_far(in: PostOut) -> @location(0) vec4<f32> {
     let center = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0);
     let coc2 = center.a * center.a;
     let radius = coc2 * u.extra.x;
+    if (radius <= 1e-4) {
+        return center;
+    }
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center * coc2;
     var weight = coc2;
-    for (var i = 0; i < 45; i++) {
+    let step_i = select(1, 3, POSTFX_MOBILE);
+    for (var i = 0; i < 45; i += step_i) {
         let off = DOF_DISK[i] * radius;
         let uv = in.uv + off * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
@@ -502,10 +548,14 @@ fn fs_dof_bokeh_near(in: PostOut) -> @location(0) vec4<f32> {
     let mask = textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, dims), 0.0).r;
     let mask2 = mask * mask;
     let radius = mask2 * u.extra.x;
+    if (radius <= 1e-4) {
+        return center;
+    }
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center;
     var weight = mask2;
-    for (var i = 0; i < 45; i++) {
+    let step_i = select(1, 3, POSTFX_MOBILE);
+    for (var i = 0; i < 45; i += step_i) {
         let uv = in.uv + (DOF_DISK[i] * radius) * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
             let tap = textureSampleLevel(tex0, samp_lin, uv_clamp(uv, dims), 0.0);
@@ -533,7 +583,7 @@ fn fs_dof_tent(in: PostOut) -> @location(0) vec4<f32> {
 // tex0 = scene (post-DOF linear HDR), tex1 = bloom, tex2 = sunrays, tex3 = blur (1/4-res encoded).
 
 fn apply_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let y = max(x, vec3<f32>(0.0));
+    let y = select(vec3<f32>(0.0), x, x > vec3<f32>(0.0));
     let mode = i32(u.p0.z + 0.5);
     if (mode == 2) {
         // Legacy no-tone / debug view: sqrt(clamp(y, 0, 1))
@@ -558,9 +608,8 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         return vec4<f32>(raw, 1.0);
     }
     if ((flags & 2u) != 0u) {
-        // Raw debug views: scene stores sqrt(clamp(raw * exposure * 0.25, 0, 1)),
-        // so multiplying by 2 recovers sqrt(clamp(raw * exposure, 0, 1)).
-        let dbg = clamp(raw * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Raw debug views: sqrt(clamp(raw * exposure, 0, 1))
+        let dbg = sqrt(clamp(max(raw, vec3<f32>(0.0)) * u.p0.x, vec3<f32>(0.0), vec3<f32>(1.0)));
         return vec4<f32>(dbg, 1.0);
     }
 
@@ -576,6 +625,26 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
     }
 
     let tm = apply_tonemap(x);
+    let cc = vec3<f32>(
+        dot(tm, u.cc_r.xyz) + u.cc_r.w,
+        dot(tm, u.cc_g.xyz) + u.cc_g.w,
+        dot(tm, u.cc_b.xyz) + u.cc_b.w,
+    );
+    return vec4<f32>(clamp(cc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+@fragment
+fn fs_image_process_plain(in: PostOut) -> @location(0) vec4<f32> {
+    let raw = textureSampleLevel(tex0, samp_lin, in.uv, 0.0).rgb;
+    let flags = u32(u.p0.w + 0.5);
+    if ((flags & 1u) != 0u) {
+        return vec4<f32>(raw, 1.0);
+    }
+    if ((flags & 2u) != 0u) {
+        let dbg = sqrt(clamp(max(raw, vec3<f32>(0.0)) * u.p0.x, vec3<f32>(0.0), vec3<f32>(1.0)));
+        return vec4<f32>(dbg, 1.0);
+    }
+    let tm = apply_tonemap(scene_post_exp_linear(raw));
     let cc = vec3<f32>(
         dot(tm, u.cc_r.xyz) + u.cc_r.w,
         dot(tm, u.cc_g.xyz) + u.cc_g.w,

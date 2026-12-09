@@ -2,11 +2,9 @@
 -- the public Roblox docs. Loaded once per runtime after the prelude.
 local create, fire = ...
 local M = __rs_lua_methods
--- The running thread's identity (src/security.rs; the globals go after load).
+-- The running thread's identity (src/security.rs; the global goes after load).
 local rs_identity = __rs_identity
 local rs_call_action = __rs_call_action
-local rs_get_script_owner = __rs_get_script_owner
-local rs_spawn_with_identity = __rs_spawn_with_identity
 
 -- Studio's micro-profiler markers (no profiler here). Their stack lives
 -- for one resumption of a thread (__rs_profile: +1 / -1, false when there
@@ -69,84 +67,62 @@ local function fake_signal()
     return { Connect = function() return { Disconnect = function() end, Connected = true } end, Wait = function() return task.wait() end }
 end
 -- A plain Luau signal for objects that aren't Instances.
-local LuaSignal = {}
-LuaSignal.__index = LuaSignal
-local lua_signal_by_owner = {}
-local lua_waiters_by_owner = {}
--- A userdata like the engine's signals (typeof "RBXScriptSignal").
-function LuaSignal.new() return __rs_make_signal({ handlers = {}, waiters = {} }, LuaSignal) end
-local function lua_signal_connect(self, fn, once)
-    local ident = rs_identity()
-    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    local c = { Connected = true, fn = fn, ident = ident, owner = owner, once = once == true }
-    local list = self.handlers
-    function c.Disconnect()
-        if not c.Connected then return end
-        c.Connected = false
-        local i = table.find(list, c)
+local function make_connection(list, fn)
+    local entry = { connected = true, fn = fn }
+    local function disconnect()
+        entry.connected = false
+        local i = table.find(list, entry)
         if i then table.remove(list, i) end
-        if owner ~= 0 then
-            local set = lua_signal_by_owner[owner]
-            if set then
-                set[c] = nil
-                if next(set) == nil then lua_signal_by_owner[owner] = nil end
-            end
-        end
     end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    if owner ~= 0 then
-        local set = lua_signal_by_owner[owner]
-        if not set then set = {}; lua_signal_by_owner[owner] = set end
-        set[c] = true
-    end
+    local c = setmetatable({}, {
+        __type = "RBXScriptConnection",
+        __metatable = "The metatable is locked",
+        __tostring = function() return "Connection" end,
+        __index = function(_, k)
+            if k == "Connected" then return entry.connected end
+            if k == "Disconnect" or k == "disconnect" then return disconnect end
+            error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
+        end,
+        __newindex = function(_, k)
+            error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
+        end,
+    })
+    table.insert(list, entry)
     return c
 end
+local function under_actor(level)
+    local ok, env = pcall(getfenv, level + 1)
+    local s = ok and type(env) == "table" and env.script
+    if typeof(s) ~= "Instance" then return false end
+    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
+    return ok2 and a ~= nil
+end
+local LuaSignal = {}
+LuaSignal.__index = LuaSignal
+-- A userdata like the engine's signals (typeof "RBXScriptSignal").
+function LuaSignal.new() return __rs_make_signal({ handlers = {} }, LuaSignal) end
 function LuaSignal:Connect(fn)
-    return lua_signal_connect(self, fn, false)
+    return make_connection(self.handlers, fn)
 end
 LuaSignal.connect = LuaSignal.Connect
+function LuaSignal:ConnectParallel(fn)
+    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    return self:Connect(fn)
+end
 function LuaSignal:Once(fn)
-    return lua_signal_connect(self, fn, true)
+    local c
+    c = self:Connect(function(...) c:Disconnect(); fn(...) end)
+    return c
 end
 function LuaSignal:Wait()
     local th = coroutine.running()
-    local owner = if rs_get_script_owner then rs_get_script_owner() else 0
-    local w = { th = th, list = self.waiters, owner = owner }
-    table.insert(self.waiters, w)
-    if owner ~= 0 then
-        local set = lua_waiters_by_owner[owner]
-        if not set then set = {}; lua_waiters_by_owner[owner] = set end
-        set[w] = true
-    end
+    self:Once(function(...) task.spawn(th, ...) end)
     return coroutine.yield()
 end
+LuaSignal.wait = LuaSignal.Wait
 function LuaSignal:Fire(...)
-    for _, c in table.clone(self.handlers) do
-        if c.Connected then
-            if c.once then c.Disconnect() end
-            if rs_spawn_with_identity then
-                rs_spawn_with_identity("LuaSignal", c.ident, c.owner, c.fn, ...)
-            else
-                task.spawn(c.fn, ...)
-            end
-        end
-    end
-    local waiters = self.waiters
-    if #waiters > 0 then
-        self.waiters = {}
-        for _, w in waiters do
-            if w.owner ~= 0 then
-                local set = lua_waiters_by_owner[w.owner]
-                if set then
-                    set[w] = nil
-                    if next(set) == nil then lua_waiters_by_owner[w.owner] = nil end
-                end
-            end
-            if coroutine.status(w.th) == "suspended" then
-                task.spawn(w.th, ...)
-            end
-        end
+    for _, entry in table.clone(self.handlers) do
+        if entry.connected then task.spawn(entry.fn, ...) end
     end
 end
 
@@ -165,7 +141,7 @@ local ugs_values = {
     TouchMovementMode = Enum.TouchMovementMode.Default,
     ControlMode = Enum.ControlMode.MouseLockSwitch,
     RotationType = Enum.RotationType.MovementRelative,
-    SavedQualityLevel = Enum.SavedQualitySetting.Automatic,
+    SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10,
     GraphicsQualityLevel = 0,
     QualityResetLevel = 0,
     FramerateCap = 0,
@@ -191,9 +167,9 @@ local ugs_values = {
     PlayerListVisible = true,
     PerformanceStatsVisible = false,
     BadgeVisible = true,
-    AllTutorialsDisabled = true,
-    ChatTranslationEnabled = false,
-    ChatTranslationFTUXShown = true,
+    AllTutorialsDisabled = false,
+    ChatTranslationEnabled = true,
+    ChatTranslationFTUXShown = false,
     ChatTranslationToggleEnabled = true,
     ChatTranslationLocale = "en-us",
     DefaultCameraID = "",
@@ -455,11 +431,7 @@ local function bind_message(actor, topic, fn)
     if not topics then topics = {}; actor_topics[actor] = topics end
     local list = topics[topic]
     if not list then list = {}; topics[topic] = list end
-    local c = { Connected = true, fn = fn }
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    return c
+    return make_connection(list, fn)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
@@ -469,8 +441,8 @@ function M.SendMessage(self, topic, ...)
     task.defer(function()
         local list = actor_topics[actor] and actor_topics[actor][topic]
         if not list then return end
-        for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
+        for _, entry in table.clone(list) do
+            if entry.connected then task.spawn(entry.fn, table.unpack(args, 1, args.n)) end
         end
     end)
 end
@@ -659,21 +631,17 @@ end
 local function load_sequence(id)
     if sequences[id] ~= nil then return sequences[id] or nil end
     local kfs = registered[id]
-    local owned_model = nil
     local temporary = string.find(id, "rbxtemp", 1, true)
-    local n = tonumber(string.match(id, "(%d+)%s*$"))
+    local n = tonumber(string.match(id, "://(%d+)") or string.match(id, "[?&][iI][dD]=(%d+)") or string.match(id, "(%d+)"))
     if not kfs and not temporary then
         if n then
             local state = __rs_asset_ready(n)
             if state == false then return nil, true end
             if state == true then
                 -- Decoded natively (anim domain): Studio's Animator loads its
-                -- clips on either side, without InsertService. The decode
-                -- runs on a worker: nil, true until it is done.
-                local ok, model, decoding = pcall(__rs_anim_asset, n)
-                if ok and decoding then return nil, true end
+                -- clips on either side, without InsertService.
+                local ok, model = pcall(__rs_anim_asset, n)
                 if ok and model then
-                    owned_model = model
                     kfs = model:FindFirstChildWhichIsA("KeyframeSequence", true)
                         or model:FindFirstChildWhichIsA("CurveAnimation", true)
                     if model:IsA("AnimationClip") then kfs = model end
@@ -684,21 +652,7 @@ local function load_sequence(id)
     local seq = kfs and parse_sequence(kfs) or false
     -- The clip's authoring rig, for retargeting (anim_retarget.rs).
     if seq then
-        local rig = kfs:FindFirstChildOfClass("AnimationRigData")
-        if rig and owned_model then rig.Parent = nil end
-        seq.rig = rig
-    end
-    if owned_model then
-        pcall(function() owned_model:Destroy() end)
-    end
-    -- KeyframeSequences are converted straight into Rust `Seq` by anim_tracks.rs
-    -- and never read back from Lua; only keep curves or registered entries.
-    -- Never permanently poison `sequences[id] = false` on network/download failure
-    -- so subsequent LoadAnimation calls can retry after transient errors.
-    if seq and not seq.curve and not registered[id] then
-        return seq
-    end
-    if seq then
+        seq.rig = kfs:FindFirstChildOfClass("AnimationRigData")
         sequences[id] = seq
     end
     -- Roblox's Output line for a clip that didn't come (not public, not
@@ -721,7 +675,6 @@ end
 -- (src/domains/anim_tracks.rs); it loads sequences through `__rs_anim_load`
 -- and samples CurveAnimation joints through `__rs_anim_sample`.
 __rs_anim_load = load_sequence
-function __rs_anim_is_registered(id) return registered[id] ~= nil end
 local function curve_pose(list, t)
     local position, rotation = Vector3.zero, CFrame.new()
     for name, c in list.curves do
@@ -824,12 +777,6 @@ function M.Emit(self, count)
 end
 function M.Clear(self)
     __rs_particles(self, -1)
-end
-function M.FastForward(self, numFrames)
-    local n = math.floor(tonumber(numFrames) or 0)
-    if n > 0 then
-        __rs_particles_ff(self, n)
-    end
 end
 
 ----------------------------------------------------- LocalizationService
@@ -961,58 +908,81 @@ local function action_matches(k, input)
     return false
 end
 local core_actions = {}
-local action_buttons = {}
-local function action_info_table(a)
-    if not a then return {} end
+-- An action's info table (GetBoundActionInfo; the touch-button CoreScript's
+-- functionInfoTable): its title / image / description / position too once
+-- SetTitle… gave them.
+local function action_info(a)
     return {
-        inputTypes = a.inputs,
-        priorityLevel = a.priority,
-        stackOrder = a.seq,
-        createTouchButton = a.touch == true,
-        title = a.title,
-        description = a.description,
-        image = a.image,
-        position = a.position,
+        inputTypes = a.inputs, priorityLevel = a.priority, stackOrder = a.seq, createTouchButton = a.touch == true,
+        title = a.title, image = a.image, description = a.description, position = a.position,
     }
 end
-local function fire_cas(self, ev, ...)
-    if self then
-        pcall(rs_fire, self, ev, ...)
+-- The touch-button CoreScript (ContextActionTouch, which StarterScript runs
+-- on a touch screen) draws a button in PlayerGui.ContextActionGui for each
+-- action bound with createTouchButton, from these RobloxScriptSecurity
+-- events: BoundActionAdded(name, createTouchButton, info, isCore),
+-- BoundActionRemoved(name, info, isCore), BoundActionChanged(name, field,
+-- { [field] = value }); GetButton asks it with GetActionButtonEvent(name)
+-- and it answers with FireActionButtonFoundSignal(name, button).
+local function cas_fire(...) fire(game:GetService("ContextActionService"), ...) end
+local action_buttons = {}
+local took = {} -- InputObject → the actions that took its Begin
+local new_input_object
+local function cancel_action(tbl, name, a)
+    for io, list in took do
+        for i = #list, 1, -1 do
+            if list[i].tbl == tbl and list[i].name == name and list[i].a == a then
+                table.remove(list, i)
+            end
+        end
+        if #list == 0 then
+            took[io] = nil
+        end
+    end
+    local cancel_io = new_input_object({
+        UserInputType = Enum.UserInputType.None,
+        UserInputState = Enum.UserInputState.Cancel,
+    })
+    local ok, err = rs_call_action(a.ident, a.fn, name, Enum.UserInputState.Cancel, cancel_io)
+    if not ok then
+        task.spawn(error, err, 0)
     end
 end
 local function bind_in(tbl, name, fn, touch, priority, ...)
+    local prev = tbl[name]
+    if prev then
+        tbl[name] = nil
+        action_buttons[name] = nil
+        cas_fire("BoundActionRemoved", name, action_info(prev), tbl == core_actions)
+        cancel_action(tbl, name, prev)
+    end
     action_seq += 1
-    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity(), owner = owner }
-    return tbl[name]
-end
-local function bind(self, name, fn, touch, priority, ...)
-    local a = bind_in(actions, name, fn, touch, priority, ...)
+    tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity() }
     action_buttons[name] = nil
-    fire_cas(self, "BoundActionAdded", name, touch == true, action_info_table(a))
+    cas_fire("BoundActionAdded", name, touch == true, action_info(tbl[name]), tbl == core_actions)
+end
+local function unbind_in(tbl, name)
+    local a = tbl[name]
+    if not a then return end
+    tbl[name] = nil
+    action_buttons[name] = nil
+    cas_fire("BoundActionRemoved", name, action_info(a), tbl == core_actions)
+    cancel_action(tbl, name, a)
+end
+local function bind(name, fn, touch, priority, ...)
+    bind_in(actions, name, fn, touch, priority, ...)
 end
 function M.BindAction(self, name, fn, touch, ...)
-    bind(self, name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
+    bind(name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
 end
 function M.BindActionAtPriority(self, name, fn, touch, priority, ...)
-    bind(self, name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
+    bind(name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
 end
-function M.UnbindAction(self, name)
-    local old = actions[name]
-    actions[name] = nil
-    action_buttons[name] = nil
-    if old then
-        fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
-    end
-end
+function M.UnbindAction(self, name) unbind_in(actions, name) end
 function M.UnbindAllActions(self)
-    local prev = {}
-    for name, a in actions do prev[name] = a end
-    table.clear(actions)
-    table.clear(action_buttons)
-    for name, old in prev do
-        fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
-    end
+    local names = {}
+    for name in actions do table.insert(names, name) end
+    for _, name in names do unbind_in(actions, name) end
 end
 function M.BindCoreAction(self, name, fn, touch, ...)
     bind_in(core_actions, name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
@@ -1020,9 +990,11 @@ end
 function M.BindCoreActionAtPriority(self, name, fn, touch, priority, ...)
     bind_in(core_actions, name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
 end
-function M.UnbindCoreAction(self, name) core_actions[name] = nil end
+function M.UnbindCoreAction(self, name) unbind_in(core_actions, name) end
 function M.GetBoundCoreActionInfo(self, name)
-    return action_info_table(core_actions[name])
+    local a = core_actions[name]
+    if not a then return {} end
+    return action_info(a)
 end
 function M.GetAllBoundCoreActionInfo(self)
     local out = {}
@@ -1030,49 +1002,53 @@ function M.GetAllBoundCoreActionInfo(self)
     return out
 end
 function M.GetBoundActionInfo(self, name)
-    return action_info_table(actions[name])
+    local a = actions[name]
+    if not a then return {} end
+    return action_info(a)
 end
 function M.GetAllBoundActionInfo(self)
     local out = {}
     for name in actions do out[name] = M.GetBoundActionInfo(self, name) end
     return out
 end
-function M.FireActionButtonFoundSignal(self, name, button)
-    if name ~= nil then
-        action_buttons[name] = button
-    end
-end
+-- The action's touch button, from the CoreScript (nil when it has none: no
+-- createTouchButton, no touch screen, or the CoreScripts not running). Roblox
+-- yields for the answer; here two frames, the signal drains between.
 function M.GetButton(self, name)
-    if name == nil then return nil end
-    if action_buttons[name] == nil and actions[name] and actions[name].touch then
-        fire_cas(self, "GetActionButtonEvent", name)
+    local a = actions[name] or core_actions[name]
+    if not a or a.touch ~= true then return nil end
+    if action_buttons[name] == nil then
+        cas_fire("GetActionButtonEvent", name)
+        for _ = 1, 2 do
+            if action_buttons[name] ~= nil then break end
+            task.wait()
+        end
     end
-    return action_buttons[name]
+    local b = action_buttons[name]
+    if b == false then return nil end
+    return b
 end
-local function set_action_prop(self, name, key, val)
-    local a = actions[name]
-    if not a then return end
-    a[key] = val
-    fire_cas(self, "BoundActionChanged", name, key, action_info_table(a))
+function M.FireActionButtonFoundSignal(self, name, button)
+    action_buttons[name] = button or false
 end
-function M.SetTitle(self, name, title) set_action_prop(self, name, "title", title) end
-function M.SetDescription(self, name, desc) set_action_prop(self, name, "description", desc) end
-function M.SetImage(self, name, img) set_action_prop(self, name, "image", img) end
-function M.SetPosition(self, name, pos) set_action_prop(self, name, "position", pos) end
+-- SetTitle / SetImage / SetDescription / SetPosition: kept on the action and
+-- told to the touch-button CoreScript (an empty string or nil clears).
+for field, method in { title = "SetTitle", image = "SetImage", description = "SetDescription", position = "SetPosition" } do
+    M[method] = function(self, name, value)
+        local a = actions[name] or core_actions[name]
+        if not a then return end
+        a[field] = value
+        cas_fire("BoundActionChanged", name, field, { [field] = value })
+    end
+end
 for _, n in { "BindActivate", "UnbindActivate" } do
     M[n] = function() end
 end
 
 -- Runs the bound actions for one input; true when one sank it.
-local took = {} -- InputObject → the actions that took its Begin
-local function is_continuous_input(input)
-    local uit = input.UserInputType
-    return uit == Enum.UserInputType.MouseMovement or uit == Enum.UserInputType.MouseWheel
-end
 local function run_actions(input, state)
-    local continuous = is_continuous_input(input)
     local list
-    if continuous or state == Enum.UserInputState.Begin or not took[input] then
+    if state == Enum.UserInputState.Begin or not took[input] then
         list = {}
         local function collect(tbl, core_rank)
             for name, a in tbl do
@@ -1097,7 +1073,7 @@ local function run_actions(input, state)
     local got, sunk = {}, false
     for _, e in list do
         if e.tbl[e.name] == e.a then
-            local ok, r = rs_call_action(e.a.ident, e.a.owner or 0, e.a.fn, e.name, state, input)
+            local ok, r = rs_call_action(e.a.ident, e.a.fn, e.name, state, input)
             if not ok then
                 task.spawn(error, r, 0)
             end
@@ -1108,9 +1084,7 @@ local function run_actions(input, state)
             end
         end
     end
-    if continuous then
-        took[input] = nil
-    elseif state == Enum.UserInputState.Begin then
+    if state == Enum.UserInputState.Begin then
         took[input] = got
     elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
         took[input] = nil
@@ -1121,27 +1095,97 @@ end
 -------------------------------------------------------------- InputObject
 -- One InputObject per key / button / device, reused for its Begin, Change
 -- and End like Roblox's (CameraInput keys tables by them).
--- Real Instance subclass (typeof == "Instance", IsA("InputObject") and
--- IsA("Instance"), compatible with raw Instance.__index and native
--- Changed / GetPropertyChangedSignal).
+-- A userdata like Roblox's (typeof gives "InputObject"; games tell their own
+-- table-based inputs apart that way).
+local InputObject = {}
+function InputObject:IsModifierKeyDown(m)
+    local uis = game:GetService("UserInputService")
+    local n = typeof(m) == "EnumItem" and m.Name or tostring(m)
+    if n == "Shift" then return uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift) end
+    if n == "Ctrl" then return uis:IsKeyDown(Enum.KeyCode.LeftControl) or uis:IsKeyDown(Enum.KeyCode.RightControl) end
+    if n == "Alt" then return uis:IsKeyDown(Enum.KeyCode.LeftAlt) or uis:IsKeyDown(Enum.KeyCode.RightAlt) end
+    return false
+end
+-- Changed / GetPropertyChangedSignal (Studio's InputObject is an Instance;
+-- Rojo's buttons watch UserInputState to end their ripple): one signal per
+-- object and property, fired once when the engine writes a new value.
+local IO_PROPS = { Delta = true, KeyCode = true, Position = true, UserInputState = true, UserInputType = true }
+local io_signals = setmetatable({}, { __mode = "k" })
+local function io_signal(io, key)
+    local per = io_signals[io]
+    if not per then per = {} io_signals[io] = per end
+    local s = per[key]
+    if not s then s = LuaSignal.new() per[key] = s end
+    return s
+end
+function InputObject:GetPropertyChangedSignal(prop)
+    if type(prop) ~= "string" or not IO_PROPS[prop] then
+        error(tostring(prop) .. " is not a valid property name.", 2)
+    end
+    return io_signal(self, "Changed:" .. prop)
+end
+function __rs_input_changed_signal(io) return io_signal(io, "Changed") end
+local function io_changed(io, key)
+    if type(key) ~= "string" or not IO_PROPS[key] then return end
+    local per = io_signals[io]
+    if not per then return end
+    local s = per["Changed:" .. key]
+    if s then s:Fire() end
+    s = per.Changed
+    if s then s:Fire(key) end
+end
 local input_objects = {}
 -- KeyCode 0 (Unknown) for mouse input, whatever the reflection data calls it.
 local keycode_unknown = nil
 for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then keycode_unknown = k break end
 end
-local function new_input_object(fields)
-    local io = create("InputObject")
-    io.KeyCode = keycode_unknown
-    io.UserInputType = Enum.UserInputType.None
-    io.UserInputState = Enum.UserInputState.None
-    io.Position = Vector3.zero
-    io.Delta = Vector3.zero
-    for k, v in fields or {} do io[k] = v end
-    return io
+new_input_object = function(fields)
+    local d = {
+        KeyCode = keycode_unknown,
+        UserInputType = Enum.UserInputType.None,
+        UserInputState = Enum.UserInputState.None,
+        Position = Vector3.zero,
+        Delta = Vector3.zero,
+    }
+    for k, v in fields or {} do d[k] = v end
+    return __rs_make_input_object(d, InputObject, io_changed)
 end
 __rs_new_input_object = new_input_object
 local mouse_delta = Vector2.zero
+local mouse_buttons_down = {}
+local keys_pressed = {}
+function __rs_is_mouse_button_pressed(uit)
+    return mouse_buttons_down[uit] == true
+end
+function __rs_get_keys_pressed(extra_keys)
+    local out = {}
+    local seen = {}
+    for k, io in pairs(keys_pressed) do
+        seen[k] = true
+        table.insert(out, io)
+    end
+    if type(extra_keys) == "table" then
+        for _, k in ipairs(extra_keys) do
+            if not seen[k] then
+                seen[k] = true
+                local id = "Keyboard/" .. k
+                local io = input_objects[id]
+                if not io then
+                    local ok, kc = pcall(function() return Enum.KeyCode[k] end)
+                    io = new_input_object({
+                        UserInputType = Enum.UserInputType.Keyboard,
+                        KeyCode = ok and kc or keycode_unknown,
+                        UserInputState = Enum.UserInputState.Begin,
+                    })
+                    input_objects[id] = io
+                end
+                table.insert(out, io)
+            end
+        end
+    end
+    return out
+end
 -- The kind of input the player last used (UserInputService's
 -- GetLastInputType / LastInputTypeChanged). Before any input Roblox
 -- answers with the device's own kind: Touch on a phone or tablet
@@ -1158,10 +1202,9 @@ local function last_input()
     end
     return last_input_type
 end
--- Shared per-(UserInputType, KeyCode) InputObject so GuiObject.InputBegan /
--- InputChanged / InputEnded and UserInputService.InputBegan / InputChanged /
--- InputEnded receive the exact same InputObject instance (matching Roblox).
-function __rs_input_object(state, uit, key, x, y, z, dx, dy)
+-- Called by the engine (in its own thread) for every input on the client:
+-- the bound actions first, then UserInputService's events.
+function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe)
     local id = uit .. "/" .. key
     local io = input_objects[id]
     if not io then
@@ -1170,15 +1213,7 @@ function __rs_input_object(state, uit, key, x, y, z, dx, dy)
         input_objects[id] = io
     end
     io.UserInputState = Enum.UserInputState[state]
-    io.Position = Vector3.new(x or 0, y or 0, z or 0)
-    if dx ~= nil then
-        io.Delta = Vector3.new(dx, dy or 0, 0)
-    end
-    return io
-end
--- Called by the engine (in its own thread) for every input on the client:
--- the bound actions first, then UserInputService's events.
-function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
+    io.Position = Vector3.new(x, y, z)
     -- Mouse motion reaches scripts scaled by UserGameSettings.MouseSensitivity
     -- (Studio 0.747: 10 px of motion with sensitivity 0.52 is Delta 5.2, and
     -- UserInputService:GetMouseDelta() the same:
@@ -1189,92 +1224,118 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         dx, dy = dx * sens, dy * sens
         mouse_delta = Vector2.new(dx, dy)
     end
-    local io = __rs_input_object(state, uit, key, x, y, z, dx, dy)
+    io.Delta = Vector3.new(dx, dy, 0)
+    if uit == "MouseButton1" or uit == "MouseButton2" or uit == "MouseButton3" then
+        if state == "Begin" then
+            mouse_buttons_down[uit] = true
+        elseif state == "End" or state == "Cancel" then
+            mouse_buttons_down[uit] = nil
+        end
+    elseif uit == "Keyboard" and key and key ~= "Unknown" then
+        if state == "Begin" then
+            keys_pressed[key] = io
+        elseif state == "End" or state == "Cancel" then
+            keys_pressed[key] = nil
+        end
+    end
     local uis = game:GetService("UserInputService")
     local sunk = false
-    if not gpe then sunk = run_actions(io, io.UserInputState) end
+    if not gpe or (took[io] ~= nil and state ~= "Begin") then sunk = run_actions(io, io.UserInputState) end
+    local processed = (gpe == true) or sunk
     local ev = state == "Begin" and "InputBegan" or state == "End" and "InputEnded" or "InputChanged"
     -- UserInputService.LastInputTypeChanged: the kind of input the player
     -- last used changed (Roblox: keyboard / mouse movement / a button…).
-    if uit ~= last_input() then
+    local soft_kb_on_touch = gpe and uit == "Keyboard" and last_input() == "Touch"
+    if not soft_kb_on_touch and uit ~= last_input() then
         last_input_type = uit
         fire(uis, "LastInputTypeChanged", Enum.UserInputType[uit])
     end
-    fire(uis, ev, io, gpe or false)
+    fire(uis, ev, io, processed)
     if uit == "MouseWheel" then
-        -- (pointer: the wheel as PointerAction gets it, half of Position.Z)
-        fire(uis, "PointerAction", pointer or z, Vector2.zero, 0, gpe or false)
+        fire(uis, "PointerAction", z, Vector2.zero, 0, processed)
     end
     return sunk
 end
--- Mouse-as-touch on a simulated phone or tablet (crates/rustudio-player/src/touch.rs):
--- one InputObject per finger for its whole life, shared by the GUI's and
--- UserInputService's events (the PlayerModule's thumbstick keeps the one
--- its frame's InputBegan gave it and watches TouchMoved / TouchEnded for it).
+function __rs_input_frame_end() mouse_delta = Vector2.zero end
+-- Fingers (UserInputType.Touch; touch screens, src/play_game.rs "Fingers
+-- in Play"): one InputObject per finger for its life, as Roblox's (the
+-- PlayerModule keys tables by them), its Position the finger's in GUI
+-- coordinates and its Delta the motion since its last event. The engine
+-- asks for it for the GUI's InputBegan / InputChanged / InputEnded first,
+-- then calls __rs_touch_event for the finger's event: the bound actions
+-- (ContextActionService, Enum.UserInputType.Touch bindings; not for a
+-- finger the GUI took), then UserInputService's InputBegan / InputChanged
+-- / InputEnded and TouchStarted / TouchMoved / TouchEnded, with
+-- gameProcessedEvent. `began_on` lists the GuiButtons under the finger
+-- when it landed (the input action system's UIButton / UIModifier,
+-- domains/gui_input.luau).
 local touch_objects = {}
-local touch_done = {}
-function __rs_touch_object(id, state, x, y, dx, dy)
-    local io = touch_objects[id]
+function __rs_touch_object(finger, state, x, y, dx, dy)
+    local io = touch_objects[finger]
     if not io then
         io = new_input_object({ UserInputType = Enum.UserInputType.Touch, KeyCode = keycode_unknown })
-        touch_objects[id] = io
+        touch_objects[finger] = io
     end
-    if state then io.UserInputState = Enum.UserInputState[state] end
-    if x then io.Position = Vector3.new(x, y, 0) end
-    if dx then io.Delta = Vector3.new(dx, dy, 0) end
+    io.UserInputState = Enum.UserInputState[state]
+    io.Position = Vector3.new(x, y, 0)
+    io.Delta = Vector3.new(dx, dy, 0)
     return io
 end
-local function v2_list(flat)
-    local out = {}
-    for i = 1, #flat, 2 do table.insert(out, Vector2.new(flat[i], flat[i + 1])) end
-    return out
+function __rs_touch_event(state, finger, x, y, dx, dy, gpe, began_on)
+    local io = __rs_touch_object(finger, state, x, y, dx, dy)
+    local uis = game:GetService("UserInputService")
+    local sunk = false
+    if not gpe or (took[io] ~= nil and state ~= "Begin") then sunk = run_actions(io, io.UserInputState) end
+    if last_input() ~= "Touch" then
+        last_input_type = "Touch"
+        fire(uis, "LastInputTypeChanged", Enum.UserInputType.Touch)
+    end
+    local over = state == "End" or state == "Cancel"
+    -- (gameProcessedEvent is also true for an input a bound action sank:
+    -- the old PlayerModule's CameraInput leaves the thumbstick's finger
+    -- alone that way)
+    local processed = gpe == true or sunk
+    fire(uis, state == "Begin" and "InputBegan" or over and "InputEnded" or "InputChanged", io, processed)
+    fire(uis, state == "Begin" and "TouchStarted" or over and "TouchEnded" or "TouchMoved", io, processed)
+    if over then touch_objects[finger] = nil end
+    return sunk
 end
-local GESTURE = { Begin = "Begin", Change = "Change", End = "End" }
--- kind: Began / Moved / Ended (a finger), or a gesture: Tap, LongPress, Pan,
--- Swipe, Pinch, Rotate (Roblox's UserInputService signatures).
-function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
+-- The fingers' gestures (src/touch_gestures.rs): UserInputService's
+-- TouchTap(touchPositions, gpe), TouchTapInWorld(position, processedByUI),
+-- TouchLongPress(touchPositions, state, gpe), TouchPan(touchPositions,
+-- totalTranslation, velocity, state, gpe), TouchPinch(touchPositions,
+-- scale, velocity, state, gpe), TouchRotate(touchPositions, rotation,
+-- velocity, state, gpe), TouchSwipe(swipeDirection, numberOfTouches, gpe).
+function __rs_touch_gesture(kind, positions, a, b, c, d, state, gpe)
     local uis = game:GetService("UserInputService")
     gpe = gpe or false
-    if kind == "Began" or kind == "Moved" or kind == "Ended" then
-        local state = kind == "Began" and "Begin" or kind == "Moved" and "Change" or "End"
-        local io = __rs_touch_object(id, state, x, y, dx, dy)
-        if last_input() ~= "Touch" then
-            last_input_type = "Touch"
-            fire(uis, "LastInputTypeChanged", Enum.UserInputType.Touch)
-        end
-        if not gpe then run_actions(io, io.UserInputState) end
-        fire(uis, kind == "Began" and "InputBegan" or kind == "Moved" and "InputChanged" or "InputEnded", io, gpe)
-        fire(uis, kind == "Began" and "TouchStarted" or kind == "Moved" and "TouchMoved" or "TouchEnded", io, gpe)
-        if kind == "Ended" then table.insert(touch_done, id) end
-    elseif kind == "Tap" then
-        local positions = v2_list(a)
+    if kind == "Tap" then
         fire(uis, "TouchTap", positions, gpe)
-        if positions[1] then fire(uis, "TouchTapInWorld", positions[1], gpe) end
+    elseif kind == "TapInWorld" then
+        fire(uis, "TouchTapInWorld", positions[1] or Vector2.zero, gpe)
     elseif kind == "LongPress" then
-        fire(uis, "TouchLongPress", v2_list(a), Enum.UserInputState[GESTURE[b]], gpe)
+        fire(uis, "TouchLongPress", positions, Enum.UserInputState[state], gpe)
     elseif kind == "Pan" then
-        fire(uis, "TouchPan", v2_list(a), Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]), Enum.UserInputState[GESTURE[d]], gpe)
-    elseif kind == "Swipe" then
-        fire(uis, "TouchSwipe", Enum.SwipeDirection[a], b, gpe)
+        fire(uis, "TouchPan", positions, Vector2.new(a, b), Vector2.new(c, d), Enum.UserInputState[state], gpe)
     elseif kind == "Pinch" then
-        fire(uis, "TouchPinch", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire(uis, "TouchPinch", positions, a, b, Enum.UserInputState[state], gpe)
     elseif kind == "Rotate" then
-        fire(uis, "TouchRotate", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire(uis, "TouchRotate", positions, a, b, Enum.UserInputState[state], gpe)
+    elseif kind == "Swipe" then
+        fire(uis, "TouchSwipe", Enum.SwipeDirection[state], a, gpe)
     end
-end
--- (a lifted finger's object goes once the frame's GUI events had it)
-local function drop_done_touches()
-    for _, id in touch_done do touch_objects[id] = nil end
-    table.clear(touch_done)
-end
-function __rs_input_frame_end()
-    mouse_delta = Vector2.zero
-    drop_done_touches()
 end
 function M.GetLastInputType(self) return Enum.UserInputType[last_input()] end
 -- The game window gaining / losing focus (UserInputService.WindowFocused /
 -- WindowFocusReleased), sent by the play session when it changes.
 local window_focused = true
+function __rs_preferred_input_changed()
+    local uis = game:GetService("UserInputService")
+    if uis then
+        fire(uis, "PreferredInputChanged")
+    end
+end
+
 function __rs_window_focus(on)
     if on == window_focused then return end
     window_focused = on
@@ -1303,19 +1364,82 @@ function M.GetStringForKeyCode(self, k)
     return KEYPAD_STRINGS[v] or ""
 end
 function M.GetImageForKeyCode() return "" end
-function M.GetDeviceRotation() return Vector3.zero, CFrame.new() end
-function M.GetDeviceGravity() return nil end
+-- The device's motion sensors (src/device_sensors.rs; Android's): one
+-- InputObject each, as Roblox's (UserInputType Accelerometer / Gyro;
+-- Position the acceleration or gravity in g, the rotation's Euler angles
+-- with the gyroscope's rates as Delta), the *Changed events once per new
+-- sample (__rs_sensor_frame, each client frame).
+local sensor_objects = {}
+local sensor_seqs = {}
+local function sensor_object(kind, uit)
+    local io = sensor_objects[kind]
+    if not io then
+        io = new_input_object({ UserInputType = Enum.UserInputType[uit], UserInputState = Enum.UserInputState.Change, KeyCode = keycode_unknown })
+        sensor_objects[kind] = io
+    end
+    return io
+end
+local function sensors()
+    -- (a GetDevice* call is the sign a script wants them: AccelerometerEnabled
+    -- read, src/device_sensors.rs starts them)
+    local uis = game:GetService("UserInputService")
+    local _ = uis.AccelerometerEnabled
+    return __rs_device_sensors and __rs_device_sensors() or nil
+end
+local function sensor_values(s)
+    local acc = sensor_object("acceleration", "Accelerometer")
+    acc.Position = s.acceleration
+    local grav = sensor_object("gravity", "Accelerometer")
+    grav.Position = s.gravity
+    local rot = sensor_object("rotation", "Gyro")
+    local rx, ry, rz = s.rotation:ToEulerAnglesXYZ()
+    rot.Position = Vector3.new(rx, ry, rz)
+    rot.Delta = s.gyro
+    return acc, grav, rot
+end
+function M.GetDeviceAcceleration()
+    local s = sensors()
+    if not s then return sensor_object("acceleration", "Accelerometer") end
+    local acc = sensor_values(s)
+    return acc
+end
+function M.GetDeviceGravity()
+    local s = sensors()
+    if not s then return sensor_object("gravity", "Accelerometer") end
+    local _, grav = sensor_values(s)
+    return grav
+end
+function M.GetDeviceRotation()
+    local s = sensors()
+    if not s then return sensor_object("rotation", "Gyro"), CFrame.new() end
+    local _, _, rot = sensor_values(s)
+    return rot, s.rotation
+end
+function __rs_sensor_frame()
+    local s = __rs_device_sensors and __rs_device_sensors() or nil
+    if not s then return end
+    local acc, grav, rot = sensor_values(s)
+    local uis = game:GetService("UserInputService")
+    if sensor_seqs.acceleration ~= s.acceleration_seq then
+        sensor_seqs.acceleration = s.acceleration_seq
+        fire(uis, "DeviceAccelerationChanged", acc)
+    end
+    if sensor_seqs.gravity ~= s.gravity_seq then
+        sensor_seqs.gravity = s.gravity_seq
+        fire(uis, "DeviceGravityChanged", grav)
+    end
+    if sensor_seqs.rotation ~= s.rotation_seq then
+        sensor_seqs.rotation = s.rotation_seq
+        fire(uis, "DeviceRotationChanged", rot, s.rotation)
+    end
+end
 
 ------------------------------------------------- VRService / GuiService
 function M.GetUserCFrame() return CFrame.new() end
 function M.GetUserCFrameEnabled() return false end
 function M.RecenterUserHeadCFrame() end
 function M.RequestNavigation() end
--- Consoles (a simulated Xbox / PlayStation) are ten-foot.
-function M.IsTenFootInterface()
-    local _, _, _, _, _, _, ten_foot = __rs_view_frame()
-    return ten_foot == true
-end
+function M.IsTenFootInterface() return false end
 -- Studio's Play reports a 58 px top bar (Studio, GuiService:GetGuiInset());
 -- the edit DataModel has none (plugins: src/plugin_host/widgets_ui.rs).
 local function edit_dm()
@@ -1365,30 +1489,16 @@ function M.ClearTouchMovementModes() table.clear(__rs_ps_modes.TouchMovement) en
 -- Rays and projections from the camera's CFrame, FieldOfView (vertical) and
 -- ViewportSize; "Screen" coordinates start under the 58 px top bar.
 local INSET = 58
--- On a simulated device the projection spans the whole screen, notch and
--- all, and viewport points start at the safe area's corner (measured,
--- iPhone 14 portrait: a point straight ahead is at (389/2, 843/2 - 47)).
 local function cam_basis(cam)
     local vs = cam.ViewportSize
     local th = math.tan(math.rad(cam.FieldOfView) / 2)
-    local sw, sh, sl, st = __rs_view_frame()
-    if sw and sw > 0 and (sl ~= 0 or st ~= 0 or sw ~= vs.X or sh ~= vs.Y) then
-        return cam.CFrame, vs, th, sw / math.max(sh, 1), Vector2.new(sw, sh), Vector2.new(sl, st)
-    end
-    return cam.CFrame, vs, th, vs.X / math.max(vs.Y, 1), vs, Vector2.zero
+    return cam.CFrame, vs, th, vs.X / math.max(vs.Y, 1)
 end
 -- ProjectionType Orthographic (Studio with SupportOrthoCameraApi): half the
 -- view's width and height in studs from OrthographicSize / Mode and
 -- ViewStretch; rays start on the camera plane and run along LookVector.
--- Without that flag (a client's scripts outside Studio) Enum.ProjectionType doesn't
--- exist and every camera is perspective: the item is looked up once.
-local ORTHO
 local function ortho_half(cam, vs)
-    if ORTHO == nil then
-        local ok, item = pcall(function() return Enum.ProjectionType.Orthographic end)
-        ORTHO = ok and item or false
-    end
-    if not ORTHO or cam.ProjectionType ~= ORTHO then return nil end
+    if cam.ProjectionType ~= Enum.ProjectionType.Orthographic then return nil end
     local a = vs.X / math.max(vs.Y, 1)
     local s = cam.OrthographicSize / 2
     local m = cam.OrthographicMode
@@ -1401,20 +1511,20 @@ local function ortho_half(cam, vs)
     return h * a * cam.ViewStretch, h
 end
 function M.ViewportPointToRay(self, x, y, depth)
-    local cf, vs, th, asp, full, off = cam_basis(self)
+    local cf, vs, th, asp = cam_basis(self)
     local ow, oh = ortho_half(self, vs)
     if ow then
         local o = cf.Position + cf.RightVector * ((2 * x / vs.X - 1) * ow) + cf.UpVector * ((1 - 2 * y / vs.Y) * oh)
         return Ray.new(o + cf.LookVector * (tonumber(depth) or 0), cf.LookVector)
     end
-    local nx = (2 * (x + off.X) / full.X - 1) * th * asp
-    local ny = (1 - 2 * (y + off.Y) / full.Y) * th
+    local nx = (2 * x / vs.X - 1) * th * asp
+    local ny = (1 - 2 * y / vs.Y) * th
     local dir = (cf.RightVector * nx + cf.UpVector * ny + cf.LookVector).Unit
     return Ray.new(cf.Position + dir * (tonumber(depth) or 0), dir)
 end
 function M.ScreenPointToRay(self, x, y, depth) return M.ViewportPointToRay(self, x, y + (edit_dm() and 0 or INSET), depth) end
 function M.WorldToViewportPoint(self, p)
-    local cf, vs, th, asp, full, off = cam_basis(self)
+    local cf, vs, th, asp = cam_basis(self)
     local lp = cf:PointToObjectSpace(p)
     local z = -lp.Z
     local ow, oh = ortho_half(self, vs)
@@ -1424,8 +1534,8 @@ function M.WorldToViewportPoint(self, p)
         return Vector3.new(x, y, z), z > 0 and x >= 0 and x <= vs.X and y >= 0 and y <= vs.Y
     end
     local sz = math.abs(z) > 1e-6 and z or 1e-6
-    local x = (lp.X / (sz * th * asp) + 1) / 2 * full.X - off.X
-    local y = (1 - lp.Y / (sz * th)) / 2 * full.Y - off.Y
+    local x = (lp.X / (sz * th * asp) + 1) / 2 * vs.X
+    local y = (1 - lp.Y / (sz * th)) / 2 * vs.Y
     return Vector3.new(x, y, z), z > 0 and x >= 0 and x <= vs.X and y >= 0 and y <= vs.Y
 end
 function M.WorldToScreenPoint(self, p)
@@ -1537,26 +1647,22 @@ function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 local render_steps, render_order, render_conn = {}, {}, nil
 local function render_sort()
     render_order = {}
-    for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident, owner = e.owner }) end
-    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.name < b.name end)
+    for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident }) end
+    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.n < b.n end)
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
     render_seq += 1
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
-    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner }
+    render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident }
     render_sort()
     if not render_conn then
         render_conn = self.RenderStepped:Connect(function(dt)
             for _, e in render_order do
                 if render_steps[e.name] and render_steps[e.name].fn == e.fn then
-                    if rs_spawn_with_identity then
-                        -- Measured in Studio 0.749: destroying the binding LocalScript stops
-                        -- its BindToRenderStep callback itself, while signals/delays created
-                        -- earlier inside that callback survive (owner = 0).
-                        rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
+                    if __rs_spawn_with_identity then
+                        __rs_spawn_with_identity(e.name, e.ident, e.fn, dt)
                     else
                         task.spawn(e.fn, dt)
                     end
@@ -1568,6 +1674,10 @@ end
 function M.UnbindFromRenderStep(self, name)
     render_steps[name] = nil
     render_sort()
+    if next(render_steps) == nil and render_conn then
+        render_conn:Disconnect()
+        render_conn = nil
+    end
 end
 
 ------------------------------------------------------------ seats
@@ -1614,13 +1724,6 @@ function __rs_seat(humanoid, seat, root)
     w.C0 = c0
     w.C1 = c1
     w.Parent = seat
-    __rs_seated(humanoid, seat)
-end
--- A SeatWeld already under the seat holds the humanoid (one a script or
--- the server made): what a Seat does for any Weld named SeatWeld
--- added under it whose Part1 is a humanoid's body part: Occupant, SeatPart
--- and Sit [verified: matches Roblox: the name "SeatWeld", IsA Weld].
-function __rs_seated(humanoid, seat)
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
     humanoid.Sit = true
@@ -1640,39 +1743,4 @@ function __rs_unseat(humanoid, seat)
     end
     __rs_set_raw(humanoid, "SeatPart", nil)
     humanoid.Sit = false
-end
-
--- Teardown hook called from runtime::stop_script_callbacks when scripts stop:
--- disconnects LuaSignal handlers/waiters and unbinds RunService:BindToRenderStep
--- entries owned by any stopped script slot.
-return function(slots)
-    local stopped = {}
-    for _, slot in slots do
-        stopped[slot] = true
-        local conns = lua_signal_by_owner[slot]
-        if conns then
-            lua_signal_by_owner[slot] = nil
-            for c in conns do
-                c.Disconnect()
-            end
-        end
-        local waiters = lua_waiters_by_owner[slot]
-        if waiters then
-            lua_waiters_by_owner[slot] = nil
-            for w in waiters do
-                local i = table.find(w.list, w)
-                if i then table.remove(w.list, i) end
-            end
-        end
-    end
-    local removed_step = false
-    for name, e in render_steps do
-        if e.owner and stopped[e.owner] then
-            render_steps[name] = nil
-            removed_step = true
-        end
-    end
-    if removed_step then
-        render_sort()
-    end
 end

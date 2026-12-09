@@ -32,10 +32,6 @@ use super::*;
 use crate::plugin_host::PluginId;
 
 pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
-    let trace = std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some();
-    if trace && matches!(name, "CreateToolbar" | "CreateButton" | "CreatePopupButton") {
-        eprintln!("[plugin-trace] call {class}.{name} this={this:?}");
-    }
     let r = match (class, name) {
         ("Plugin", "CreateToolbar") => (|| {
             let title = arg_string(args, 1)?;
@@ -107,12 +103,6 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
         })(),
         _ => return None,
     };
-    if trace && matches!(name, "CreateToolbar" | "CreateButton" | "CreatePopupButton") {
-        match &r {
-            Ok(_) => eprintln!("[plugin-trace] {class}.{name}: OK"),
-            Err(err) => eprintln!("[plugin-trace] {class}.{name}: ERROR {err}"),
-        }
-    }
     Some(r)
 }
 
@@ -137,6 +127,23 @@ fn set_button_dropdown_active(lua: &Lua, r: Ref, on: bool) {
 
 pub fn button_dropdown_active(lua: &Lua, r: Ref) -> bool {
     dropdown_active_table(lua).and_then(|t| t.raw_get::<bool>(format!("{r:?}"))).unwrap_or(false)
+}
+
+/// Removes active/dropdown state entries for unloaded plugin buttons.
+pub fn clear_buttons(lua: &Lua, refs: &[Ref]) {
+    if refs.is_empty() {
+        return;
+    }
+    if let Ok(t) = active_table(lua) {
+        for r in refs {
+            let _ = t.raw_set(format!("{r:?}"), Value::Nil);
+        }
+    }
+    if let Ok(t) = dropdown_active_table(lua) {
+        for r in refs {
+            let _ = t.raw_set(format!("{r:?}"), Value::Nil);
+        }
+    }
 }
 
 fn active_table(lua: &Lua) -> mlua::Result<mlua::Table> {

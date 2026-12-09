@@ -50,7 +50,7 @@ pub fn property_with(
     put_reference(&mut out, id);
     out.extend_from_slice(&global.to_le_bytes());
     out.push(0); // Client-origin version byte (verified against Studio c2s).
-    let value = prepare_value(ty, &collision_group_wire(name, value))?;
+    let value = prepare_value(ty, value)?;
     encode_value(&mut out, schema, ty, &value, true)?;
     append_shared(&mut out, &value, sent);
     out.push(0); // End of item list.
@@ -71,94 +71,127 @@ pub fn event(schema: &Schema, id: u64, class: &str, name: &str, args: &[PropValu
 }
 
 fn encode_tagged(out: &mut Vec<u8>, schema: &Schema, value: &PropValue, compress_content: bool) -> Result<(), String> {
-    // nil in a tuple, array or dictionary is the bare tag 0x00, as the
-    // decoder reads a server's (tagged_value). Tagged 0x03 instead, a server
-    // couldn't read it: a RemoteFunction:InvokeServer(nil) closed the session
-    // with ConnectionError.DisconnectReceivePacketStreamError (261,
-    // "RBX1:00000100") [verified: against game servers; with nil sent as
-    // 0x00 the session stays up].
-    if matches!(value, PropValue::Typed { ty: 0x03, .. }) {
-        out.push(0x00);
-        return Ok(());
-    }
     let ty=match value {
         PropValue::Bool(_)=>0x09,PropValue::Int(_) | PropValue::Int64(_)=>0x2c,PropValue::Float(_)=>0x0c,PropValue::Float32(_)=>0x0b,
         PropValue::String(_)=>0x02,PropValue::BinaryString(_)=>0x08,PropValue::Array(_)=>0x1e,PropValue::Dictionary(_)=>0x1f,
-        PropValue::Ref(_)=>0x1c,PropValue::Enum(_) | PropValue::EnumItem { .. }=>0x07,
+        PropValue::Ref(_)=>0x1c,PropValue::Enum(_)=>0x07,
         PropValue::Color3(_)=>0x13,PropValue::Color3uint8(_)=>0x14,
         PropValue::Vector3(_)=>0x16,PropValue::Vector2(_)=>0x15,PropValue::CFrame {..}=>0x1a,
         PropValue::Typed { ty, .. } => *ty,
         _=>return Err("Unsupported event container value".into()),
     };
     out.push(ty);
-    // Container elements with tag 0x07 carry a u16 LE enum id before the
-    // varint: the enum's index in the schema, as a Roblox client writes it
-    // [verified: a TextChatMessage dictionary's `status 07 09 02 02`];
-    // 0xffff when the value doesn't say which enum it is.
+    // Container elements with tag 0x07 carry a u16 LE enum id before the varint.
     if ty == 0x07 {
-        let index = match value {
-            PropValue::EnumItem { enum_type, .. } => schema
-                .enums
-                .iter()
-                .position(|e| e == enum_type)
-                .and_then(|i| u16::try_from(i).ok())
-                .ok_or_else(|| format!("Enum.{enum_type} is not replicated by this server"))?,
-            _ => 0xffff,
-        };
-        out.extend_from_slice(&index.to_le_bytes());
+        out.extend_from_slice(&0xffffu16.to_le_bytes());
     }
     encode_value(out,schema,ty,value,compress_content)
 }
 
-/// A part's CollisionGroup as the wire's CollisionGroupReplicate: the
-/// group's index byte, then its name (empty for Default). An index of -1
-/// (0xff) leaves the receiver to find the group by name, as a server sends
-/// for a group it hasn't registered [verified: Studio 0.748
-/// `BasePart::getCollisionGroupReplicateCallback`@0x100ca56d2 writes the
-/// index byte then the name; `deprecatedSetCollisionGroupReplicateCallback`
-/// @0x100ca54f8 reads the index from byte 0 (negative → -1) and the name
-/// from the rest; a game server sent "\x06Corpse" and "\xffMap"].
-fn collision_group_wire<'a>(name: &str, value: &'a PropValue) -> std::borrow::Cow<'a, PropValue> {
-    match value {
-        PropValue::String(group) if name == "CollisionGroup" => {
-            let mut bytes = Vec::with_capacity(group.len() + 1);
-            if group == "Default" {
-                bytes.push(0);
-            } else {
-                bytes.push(0xff);
-                bytes.extend_from_slice(group.as_bytes());
-            }
-            std::borrow::Cow::Owned(PropValue::BinaryString(bytes))
-        }
-        value => std::borrow::Cow::Borrowed(value),
+
+/// Encodes a `0x8d` (`packet_id::TERRAIN`) Team Create terrain chunk update frame,
+/// matching `replicator::terrain_packet` byte-for-byte.
+pub fn terrain(
+    id: u64,
+    streaming: bool,
+    chunks: &[crate::replicator::TerrainChunk],
+) -> Result<Vec<u8>, String> {
+    if chunks.len() > 4096 {
+        return Err("too many terrain chunks in one packet".into());
     }
+    let mut raw = Vec::new();
+    let mut previous = [0i32; 3];
+    for chunk in chunks {
+        if chunk.size_log2 > 4 {
+            return Err("unsupported terrain chunk size".into());
+        }
+        let shift = u32::from(chunk.size_log2 + chunk.lod);
+        let mut deltas = [0i32; 3];
+        let mut width_bits: u8 = 0; // 0 = i8, 0x10 = i16, 0x20 = i32
+        for a in 0..3 {
+            let cur = chunk.origin[a] >> shift;
+            let d = cur.checked_sub(previous[a]).ok_or("terrain coordinate delta overflow")?;
+            deltas[a] = d;
+            previous[a] = cur;
+            if i8::try_from(d).is_err() {
+                if i16::try_from(d).is_ok() {
+                    width_bits = width_bits.max(0x10);
+                } else {
+                    width_bits = 0x20;
+                }
+            }
+        }
+        let header = ((chunk.lod & 3) << 6) | width_bits | (chunk.size_log2 & 15);
+        raw.push(header);
+        for d in deltas {
+            match width_bits {
+                0 => raw.push(d as i8 as u8),
+                0x10 => raw.extend_from_slice(&(d as i16).to_le_bytes()),
+                _ => raw.extend_from_slice(&d.to_le_bytes()),
+            }
+        }
+        if chunk.runs.is_empty() {
+            raw.push(1); // empty chunk
+        } else {
+            raw.push(0);
+            for run in &chunk.runs {
+                if run.length == 0 || run.length > 256 {
+                    return Err("terrain run length out of range (1..=256)".into());
+                }
+                let has_occ = run.occupancy != 255;
+                let has_extra = run.length > 1 || run.water > 0;
+                let flags = (run.material & 0x3f)
+                    | if has_occ { 0x40 } else { 0 }
+                    | if has_extra { 0x80 } else { 0 };
+                raw.push(flags);
+                if has_occ {
+                    raw.push(run.occupancy);
+                }
+                if run.length > 1 && run.water > 0 {
+                    return Err("terrain water run cannot have length > 1".into());
+                } else if run.length > 1 {
+                    raw.push((run.length - 1) as u8);
+                } else if run.water > 0 {
+                    raw.push(0);
+                    raw.push((run.water.saturating_sub(1).min(255)) as u8);
+                }
+            }
+        }
+        let box_count = u8::try_from(chunk.boxes.len()).map_err(|_| "too many terrain boxes")?;
+        raw.push(box_count);
+        for &(offset, extent) in &chunk.boxes {
+            for a in 0..3 {
+                raw.push((offset[a] & 15) | ((extent[a].saturating_sub(1) & 15) << 4));
+            }
+        }
+    }
+    let compressed = zstd::bulk::compress(&raw, 3).map_err(|e| format!("zstd compress terrain: {e}"))?;
+    let mut out = Vec::with_capacity(16 + compressed.len());
+    out.push(crate::replicator::packet_id::TERRAIN);
+    put_reference(&mut out, id);
+    if streaming {
+        out.push(chunks.first().and_then(|c| c.mode).unwrap_or(2));
+    }
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
 }
 
-/// Class-aware wire property name (e.g. `Fire.Size` -> `size_xml` while
-/// `BasePart.Size` -> `size`, `Model.Scale` -> `ScaleFactor`, `TrussPart.Style`
-/// -> `style`, and legacy `ContentId` properties -> their `*Content` twin).
+pub fn has_class(schema: &Schema, class: &str) -> bool {
+    schema.classes.iter().any(|c| c.name == class)
+}
+
 pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
     match (class, name) {
-        ("Fire", "Heat") => return "heat_xml",
-        ("Fire" | "Smoke", "Size") => return "size_xml",
-        ("Smoke", "Opacity") => return "opacity_xml",
-        ("Smoke", "RiseVelocity") => return "riseVelocity_xml",
-        ("Model", "Scale") => return "ScaleFactor",
-        ("TrussPart", "Style") => return "style",
-        ("Humanoid", "Health") => return "Health_XML",
-        ("Sound", "PlaybackSpeed") => return "Pitch",
-        ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
-        ("WeldConstraint", "Part0") => return "Part0Internal",
-        ("WeldConstraint", "Part1") => return "Part1Internal",
-        ("StarterPlayer", "AvatarJointUpgrade") => return "AvatarJointUpgrade_SerializedRollout",
-        ("TextSource", "UserId") => return "UserIdReplicated",
-        ("CharacterMesh", "MeshId") => return "MeshId",
-        _ => {}
+        ("Model", "Scale") => "ScaleFactor",
+        ("WeldConstraint", "Part0") => "Part0Internal",
+        ("WeldConstraint", "Part1") => "Part1Internal",
+        ("WeldConstraint", "Enabled") => "State",
+        ("Model", "WorldPivot") => "WorldPivotData",
+        ("Sound", "Pitch") => "PlaybackSpeed",
+        _ => wire_name(name),
     }
-    if let Some(twin) = rustudio_core::doc::content_twin(name) {
-        return twin;
-    }
-    wire_name(name)
 }
 
 pub fn wire_name(name: &str) -> &str {
@@ -172,7 +205,33 @@ pub fn wire_name(name: &str) -> &str {
         "CollisionGroup" => "CollisionGroupReplicate",
         "RenderFidelity" => "RenderFidelityReplicate",
         "MeshId" => "MeshContent",
-        "TextureID" => "TextureContent",
+        "Image" => "ImageContent",
+        "TextureID" | "TextureId" | "Texture" => "TextureContent",
+        "ShirtTemplate" => "ShirtTemplateContent",
+        "PantsTemplate" => "PantsTemplateContent",
+        "Graphic" => "GraphicContent",
+        "HoverImage" => "HoverImageContent",
+        "PressedImage" => "PressedImageContent",
+        "TopImage" => "TopImageContent",
+        "MidImage" => "MidImageContent",
+        "BottomImage" => "BottomImageContent",
+        "ColorMap" => "ColorMapContent",
+        "NormalMap" => "NormalMapContent",
+        "MetalnessMap" => "MetalnessMapContent",
+        "RoughnessMap" => "RoughnessMapContent",
+        "SoundId" | "Asset" => "AudioContent",
+        "AnimationId" => "AnimationContent",
+        "SkyboxBk" => "SkyboxBackContent",
+        "SkyboxDn" => "SkyboxDownContent",
+        "SkyboxFt" => "SkyboxFrontContent",
+        "SkyboxLf" => "SkyboxLeftContent",
+        "SkyboxRt" => "SkyboxRightContent",
+        "SkyboxUp" => "SkyboxUpContent",
+        "Video" => "VideoContent",
+        "SunTextureId" => "SunTextureContent",
+        "MoonTextureId" => "MoonTextureContent",
+        "CursorIcon" => "CursorIconContent",
+        "ActivatedCursorIcon" => "ActivatedCursorIconContent",
         // Script capabilities: the reflection DB's canonical Sandboxed is
         // DefinesCapabilities in files and on the wire (the server's own
         // NewObject carries DefinesCapabilities = true).
@@ -184,8 +243,8 @@ pub fn wire_name(name: &str) -> &str {
 fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
     use blake2::digest::{Update,VariableOutput};
     let bytes=match (ty,value) {
-        (0x06 | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
-        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes))=>Some(bytes.as_slice()),
+        (0x06 | 0x2e | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
+        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes) | PropValue::BinaryString(bytes))=>Some(bytes.as_slice()),
         _=>None,
     };
     if let Some(bytes)=bytes {
@@ -201,6 +260,56 @@ fn append_shared(out: &mut Vec<u8>, value: &PropValue, sent: &mut SharedSent) {
             out.extend_from_slice(hash);out.push(0);put_varstr(out,bytes);
         }
     }
+}
+
+/// Encode a 3x3 rotation matrix as a 6-byte smallest-three packed quaternion,
+/// matching `crate::replicator::rotation_compressed` (id 0).
+fn encode_rotation_compressed(out: &mut Vec<u8>, rot: &[f32; 9]) {
+    let [r00, r01, r02, r10, r11, r12, r20, r21, r22] = *rot;
+    let trace = r00 + r11 + r22;
+    let mut q = if trace > 0.0 {
+        let s = (trace + 1.0).max(0.0).sqrt() * 2.0;
+        [(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s]
+    } else if r00 > r11 && r00 > r22 {
+        let s = (1.0 + r00 - r11 - r22).max(0.0).sqrt() * 2.0;
+        [0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s]
+    } else if r11 > r22 {
+        let s = (1.0 + r11 - r00 - r22).max(0.0).sqrt() * 2.0;
+        [(r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s]
+    } else {
+        let s = (1.0 + r22 - r00 - r11).max(0.0).sqrt() * 2.0;
+        [(r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s]
+    };
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 0.0 && len.is_finite() {
+        for v in &mut q {
+            *v /= len;
+        }
+    } else {
+        q = [0.0, 0.0, 0.0, 1.0];
+    }
+    let mut max_idx = 0usize;
+    for i in 1..4 {
+        if q[i].abs() > q[max_idx].abs() {
+            max_idx = i;
+        }
+    }
+    if q[max_idx] < 0.0 {
+        for v in &mut q {
+            *v = -*v;
+        }
+    }
+    const IDX: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+    let map = IDX[max_idx];
+    let inv_scale = 16383.0 / std::f32::consts::FRAC_1_SQRT_2;
+    let pack = |v: f32| -> u32 { ((v * inv_scale).round().clamp(-16383.0, 16383.0) as i32 as u32) & 0x7fff };
+    let u0 = pack(q[map[0]]);
+    let u1 = pack(q[map[1]]);
+    let u2 = pack(q[map[2]]);
+    let a = u0 as u16;
+    let b = ((max_idx as u32) << 30) | (u1 << 15) | u2;
+    out.extend_from_slice(&a.to_le_bytes());
+    out.extend_from_slice(&b.to_le_bytes());
 }
 
 /// Encode a ContentId string.
@@ -238,7 +347,10 @@ pub(crate) fn encode_value(
     value: &PropValue,
     compress_content: bool,
 ) -> Result<(), String> {
-    if let PropValue::Typed { bytes, .. } = value {
+    if let PropValue::Typed { ty: val_ty, bytes } = value {
+        if *val_ty != ty && !(*val_ty == 0x32 && ty == 0x33) {
+            return Err(format!("Typed value {val_ty:#x} does not match schema wire type {ty:#x}"));
+        }
         return encode_value(out, schema, ty, &PropValue::Raw(bytes.clone()), compress_content);
     }
     if let PropValue::Float32(v) = value {
@@ -260,10 +372,27 @@ pub(crate) fn encode_value(
             }
         }
         (0x09, PropValue::Bool(v)) => out.push(u8::from(*v)),
-        (0x0a | 0x2c, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(out, zigzag(*v)),
-        (0x07, PropValue::Enum(v) | PropValue::EnumItem { value: v, .. }) => put_varint(out, u64::from(*v)),
-        (0x0b, PropValue::Float(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
-        (0x0c, PropValue::Float(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (0x0a, PropValue::Bool(v)) => put_varint(out, zigzag(i64::from(*v))),
+        (0x0a, PropValue::Enum(v)) => put_varint(out, zigzag(i64::from(*v))),
+        (0x0a, PropValue::Int(v) | PropValue::Int64(v)) => {
+            let v = i32::try_from(*v).map_err(|_| "int32 property range")?;
+            put_varint(out, zigzag(i64::from(v)));
+        }
+        (0x0a, PropValue::Float(v)) if v.is_finite() => {
+            let v = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            put_varint(out, zigzag(i64::from(v)));
+        }
+        (0x2c, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(out, zigzag(*v)),
+        (0x2c, PropValue::Float(v)) if v.is_finite() => put_varint(out, zigzag(v.round() as i64)),
+        (0x07, PropValue::Enum(v)) => put_varint(out, u64::from(*v)),
+        (0x07, PropValue::Int(v) | PropValue::Int64(v)) => {
+            let v = u32::try_from(*v).map_err(|_| "enum property range")?;
+            put_varint(out, u64::from(v));
+        }
+        (0x0b, PropValue::Float(v)) if v.is_finite() => out.extend_from_slice(&(*v as f32).to_le_bytes()),
+        (0x0b, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
+        (0x0c, PropValue::Float(v)) if v.is_finite() => out.extend_from_slice(&v.to_le_bytes()),
+        (0x0c, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f64).to_le_bytes()),
         (0x02, PropValue::BinaryString(v)) => put_varstr(out, v),
         (0x02, PropValue::String(v)) => put_varstr(out, v.as_bytes()),
         (0x21, PropValue::BinaryString(v)) => {
@@ -327,32 +456,35 @@ pub(crate) fn encode_value(
                 out.extend_from_slice(&f.to_le_bytes());
             }
         }
-        // CoordinateFrameCompressed: the position, then an axis-aligned
-        // rotation as its basic rotation id, any other as 0 and the packed
-        // quaternion the reader's `rotation_compressed` takes (a Roblox
-        // client's weld C0 / C1 use ids 6 and 27 [verified: capture]).
         (0x1b, PropValue::CFrame { pos, rot }) => {
             for f in pos {
                 out.extend_from_slice(&f.to_le_bytes());
             }
-            match basic_rotation_id(rot) {
-                Some(id) => out.push(id),
-                None => {
-                    out.push(0);
-                    put_packed_rotation(out, rot);
-                }
-            }
+            out.push(0);
+            encode_rotation_compressed(out, rot);
         }
         (0x1c | 0x45, PropValue::Ref(reference)) => match reference {
-            Some(id) => {
+            Some(id) if *id != 0 => {
                 put_reference(out, *id);
             }
-            None => out.push(0),
+            _ => out.push(0),
         },
         (0x06 | 0x2e | 0x2f, PropValue::CachedSharedString { hash, .. } | PropValue::SharedHash(hash)) => {
             out.extend_from_slice(hash)
         }
         (0x08, PropValue::Raw(bytes) | PropValue::BinaryString(bytes)) => {
+            put_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        (0x08 | 0x02, PropValue::SharedString(bytes)) => put_varstr(out, bytes),
+        (0x08, PropValue::String(v)) => put_varstr(out, v.as_bytes()),
+        (0x38, PropValue::String(v)) => {
+            put_varint(out, 0);
+            put_varint(out, v.len() as u64);
+            out.extend_from_slice(v.as_bytes());
+        }
+        (0x38, PropValue::SharedString(bytes)) => {
+            put_varint(out, 0);
             put_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
@@ -362,13 +494,13 @@ pub(crate) fn encode_value(
             put_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
-        (0x12, PropValue::Int(v)) => out.extend_from_slice(
+        (0x12, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(
             &u16::try_from(*v)
                 .map_err(|_| "u16 property range")?
                 .to_le_bytes(),
         ),
         (0x12, PropValue::Raw(bytes)) if bytes.len() == 2 => out.extend_from_slice(bytes),
-        (0x22, PropValue::Int(v)) => put_varint(
+        (0x22, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(
             out,
             u64::try_from(*v).map_err(|_| "unsigned property range")?,
         ),
@@ -405,24 +537,21 @@ pub(crate) fn encode_value(
                 out.extend_from_slice(&f.to_le_bytes());
             }
         }
-        // OptionalCoordinateFrameCompressed: 0 when absent, else bit 7 and
-        // the rotation as for 0x1b, then the position. The reader keeps a
-        // present one as 0x32's `[pos, rot]` bytes.
         (0x33, PropValue::Raw(bytes)) if bytes.is_empty() => out.push(0),
         (0x33, PropValue::Raw(bytes)) if bytes.len() == 48 => {
-            let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-            let pos = [f(0), f(1), f(2)];
-            let rot = [f(3), f(4), f(5), f(6), f(7), f(8), f(9), f(10), f(11)];
-            return encode_value(out, schema, ty, &PropValue::CFrame { pos, rot }, compress_content);
+            // Typed 0x32 stores [pos(12B), rot(36B)]; wire order is 0x80, compressed rot(6B), pos(12B).
+            out.push(0x80);
+            let mut rot = [0.0f32; 9];
+            for (i, slot) in rot.iter_mut().enumerate() {
+                let off = 12 + i * 4;
+                *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            }
+            encode_rotation_compressed(out, &rot);
+            out.extend_from_slice(&bytes[0..12]);
         }
         (0x33, PropValue::CFrame { pos, rot }) => {
-            match basic_rotation_id(rot) {
-                Some(id) => out.push(0x80 | id),
-                None => {
-                    out.push(0x80);
-                    put_packed_rotation(out, rot);
-                }
-            }
+            out.push(0x80);
+            encode_rotation_compressed(out, rot);
             for f in pos {
                 out.extend_from_slice(&f.to_le_bytes());
             }
@@ -456,54 +585,9 @@ pub(crate) fn encode_value(
     Ok(())
 }
 
-/// The basic rotation id of a row-major rotation that is axis-aligned
-/// (within float noise), as the reader's `rotation` reads it back.
-fn basic_rotation_id(rot: &[f32; 9]) -> Option<u8> {
-    let r = rot.map(|v| if (v - v.round()).abs() < 1e-4 { v.round() } else { v });
-    let v = |i: usize| rbx_types::Vector3::new(r[i], r[i + 1], r[i + 2]);
-    rbx_types::Matrix3::new(v(0), v(3), v(6)).to_basic_rotation_id()
-}
-
-/// The packed unit quaternion the reader's `rotation_compressed` takes:
-/// u16 `a`, u32 `b`; the largest component is dropped (made positive) and
-/// its index goes in `b >> 30`, the other three are 15-bit signed values of
-/// `x / √½ × 16383`.
-fn put_packed_rotation(out: &mut Vec<u8>, rot: &[f32; 9]) {
-    let [m00, m01, m02, m10, m11, m12, m20, m21, m22] = *rot;
-    // Row-major matrix → (x, y, z, w).
-    let trace = m00 + m11 + m22;
-    let mut q = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
-    };
-    let n = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(f32::EPSILON);
-    q = q.map(|v| v / n);
-    let largest = (0..4).max_by(|&a, &b| q[a].abs().total_cmp(&q[b].abs())).unwrap_or(3);
-    if q[largest] < 0.0 {
-        q = q.map(|v| -v);
-    }
-    let field = |v: f32| ((v / std::f32::consts::FRAC_1_SQRT_2 * 16383.0).round().clamp(-16383.0, 16383.0) as i32 as u32) & 0x7fff;
-    let others = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]][largest];
-    let a = field(q[others[0]]) as u16;
-    let b = ((largest as u32) << 30) | (field(q[others[1]]) << 15) | field(q[others[2]]);
-    out.extend_from_slice(&a.to_le_bytes());
-    out.extend_from_slice(&b.to_le_bytes());
-}
-
-/// NewObjectItem with schema-indexed properties, references included, as a
-/// game client sends one to its game server: a gear's RightGrip `Weld` goes
-/// with Part0 / Part1 in its first property group [verified: a Roblox
-/// client's NewObject for an equipped gear]. Every property must be sent;
-/// see [`create_partial`] to drop the ones this server cannot take.
+/// NewObjectItem with schema-indexed properties and an empty early group.
+/// Every property must be sent; see [`create_partial`] to drop the ones this
+/// server cannot take.
 pub fn create(
     schema: &Schema,
     id: u64,
@@ -511,7 +595,7 @@ pub fn create(
     parent: u64,
     props: &[(String, PropValue)],
 ) -> Result<Vec<u8>, String> {
-    let (frame, skipped) = new_object(schema, id, class, parent, props, &mut SharedSent::default(), true)?;
+    let (frame, skipped) = create_partial(schema, id, class, parent, props)?;
     match skipped.into_iter().next() {
         Some((_, reason)) => Err(reason),
         None => Ok(frame),
@@ -544,20 +628,6 @@ pub fn create_partial_with(
     props: &[(String, PropValue)],
     sent: &mut SharedSent,
 ) -> Result<(Vec<u8>, Skipped), String> {
-    new_object(schema, id, class, parent, props, sent, false)
-}
-
-/// The NewObjectItem; `references`: whether Ref-typed properties go in it
-/// (a game client's create) or are left out (Team Create's).
-fn new_object(
-    schema: &Schema,
-    id: u64,
-    class: &str,
-    parent: u64,
-    props: &[(String, PropValue)],
-    sent: &mut SharedSent,
-    references: bool,
-) -> Result<(Vec<u8>, Skipped), String> {
     let (ci, cls) = schema
         .classes
         .iter()
@@ -568,7 +638,7 @@ fn new_object(
     let mut out = vec![0x83, 2];
     put_reference(&mut out, id);
     out.extend_from_slice(&ci.to_le_bytes());
-    let mut encoded=Vec::new();
+    let mut encoded: Vec<(u8, u8, PropValue, bool)> = Vec::new();
     let mut skipped=Vec::new();
     for (name,value) in props {
         let find=|n: &str| cls.props.iter().enumerate().find(|(_,p)| p.name==n);
@@ -577,53 +647,44 @@ fn new_object(
             continue;
         };
         if pi>=255 {skipped.push((name.clone(),"Property index exceeds protocol range".into()));continue;}
-        // Team Create: any Ref-typed property (0x1c or 0x45) in a NewObject,
-        // nil included, resets the session (0x104); as a property change after
-        // the create it is applied (live probes on a test place, 2026-11-21).
-        // Callers send references that way (live_sync defers them past every create).
-        if matches!(prop.ty, 0x1c | 0x45) && !references {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
+        if matches!(prop.ty, 0x1c | 0x45) {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
-        let value=match prepare_value(prop.ty,&collision_group_wire(name,value)) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
-        if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,prop.ty==0x21) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
-        let canonical = name.as_str() == prop.name.as_str();
-        encoded.push((pi as u8, canonical, prop.ty, value));
+        let value=match prepare_value(prop.ty,value) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
+        if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
+        // Deduplicate by schema property index `pi`, preferring the canonical
+        // property name (`prop.name == *name`) over a legacy alias so we never
+        // emit the same index twice in one NewObject frame.
+        let canonical = prop.name == *name;
+        if let Some(existing) = encoded.iter_mut().find(|(epi, _, _, _)| *epi == pi as u8) {
+            if canonical && !existing.3 {
+                *existing = (pi as u8, prop.ty, value, true);
+            }
+        } else {
+            encoded.push((pi as u8, prop.ty, value, canonical));
+        }
     }
     // Each group goes in ascending schema index, as the server's own
     // NewObject items do. The CloudEdit server drops the session ("Error
-    // while receiving data", 0x104) on a property whose index is below or
-    // equal to the one before it: rustudio sent Name first, so a
-    // SurfaceAppearance with AlphaMode / EmissiveStrength / ColorMapContent
-    // (all below Name) and a LocalScript with Disabled / RunContext reset
-    // Place A's session (verified live on a test place, 2026-11-20: Name alone
-    // is accepted, Name + any of them resets). Duplicate indices from writing
-    // both a canonical wire property and its alias (e.g. MeshContent + MeshId)
-    // also reset the session, so deduplicate by schema index keeping the
-    // canonical wire property over its alias.
-    encoded.sort_by_key(|(pi, canonical, _, _)| (*pi, !*canonical));
-    encoded.dedup_by_key(|(pi, _, _, _)| *pi);
-    // NewObject writes its first property group, then its second; the first
-    // holds the types Studio's `getPropertyGroup` puts there: references,
-    // ContentIds, protected and script sources, … [verified: Studio 0.746
-    // `getPropertyGroup`; a Roblox client's weld NewObject has Part0 / Part1
-    // there, and a game server accepts it]. A property in the other group
-    // gets the session closed (0x104).
-    let first = |ty: u8| matches!(ty, 0x03 | 0x06 | 0x1c | 0x21 | 0x22 | 0x2f | 0x45);
-    for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| first(*ty)) {
-        out.push(pi);encode_value(&mut out,schema,ty,value,ty==0x21)?;
+    // while receiving data", 0x104) on a property whose index is below the
+    // one before it: rustudio sent Name first, so a SurfaceAppearance with
+    // AlphaMode / EmissiveStrength / ColorMapContent (all below Name) and a
+    // LocalScript with Disabled / RunContext reset Place A's session (verified
+    // live on a test place, 2026-11-20: Name alone is accepted, Name + any of them
+    // resets).
+    encoded.sort_by_key(|(pi,_,_,_)| *pi);
+    // Protected source is serialized in NewObject's early group.
+    for &(pi,ty,ref value,_) in encoded.iter().filter(|(_,ty,_,_)| *ty==0x06) {
+        out.push(pi);encode_value(&mut out,schema,ty,value,true)?;
     }
     out.push(0xff);
-    for &(pi, _, ty, ref value) in encoded.iter().filter(|(_, _, ty, _)| !first(*ty)) {
-        out.push(pi);encode_value(&mut out,schema,ty,value,ty==0x21)?;
+    for &(pi,ty,ref value,_) in encoded.iter().filter(|(_,ty,_,_)| *ty!=0x06) {
+        out.push(pi);encode_value(&mut out,schema,ty,value,false)?;
     }
     out.push(0xff);
-    for (_, _, _, value) in encoded
-        .iter()
-        .filter(|(_, _, ty, _)| first(*ty))
-        .chain(encoded.iter().filter(|(_, _, ty, _)| !first(*ty)))
-    {
+    for (_,_,value,_) in encoded.iter().filter(|(_,ty,_,_)| *ty==0x06).chain(encoded.iter().filter(|(_,ty,_,_)| *ty!=0x06)) {
         append_shared(&mut out,value,sent);
     }
-    put_reference(&mut out, parent);
+    if parent == 0 { out.push(0); } else { put_reference(&mut out, parent); }
     out.push(0);
     Ok((out, skipped))
 }
@@ -632,57 +693,6 @@ pub fn delete(id: u64) -> Vec<u8> {
     let mut out = vec![0x83, 1];
     put_reference(&mut out, id);
     out.push(0);
-    out
-}
-
-/// `0x15 ChangeAttributeItem` incremental attribute update (`value_bytes` empty
-/// or `[0x01]` removes the attribute; `cloud_edit` appends the version byte).
-pub fn change_attribute(id: u64, name: &str, value_bytes: &[u8], cloud_edit: bool) -> Vec<u8> {
-    let mut out = vec![0x83, 0x15];
-    put_reference(&mut out, id);
-    put_varint(&mut out, name.len() as u64);
-    out.extend_from_slice(name.as_bytes());
-    put_varint(&mut out, value_bytes.len() as u64);
-    out.extend_from_slice(value_bytes);
-    if cloud_edit {
-        out.push(1);
-    }
-    out.push(0);
-    out
-}
-
-/// `0x1c StreamQuotaItem` dynamic streaming instance-allowance replenishment.
-pub fn stream_quota(allowance_delta: i32, max_radius: i16) -> Vec<u8> {
-    let mut out = vec![0x83, 0x1c, 0];
-    out.extend_from_slice(&allowance_delta.to_le_bytes());
-    out.extend_from_slice(&max_radius.to_le_bytes());
-    out.push(0);
-    out
-}
-
-/// Encode a `0x06 PingBackItem` replying to a server `0x05 PingItem`.
-///
-/// Per Studio 0.748 (`DeserializedPingItem`), `PingBackItem` sets `flags & 1`
-/// (carrying 6×`u32` stats and bypassing the server-only `!(flags & 1)` branch),
-/// echoes `ts`, `t2`, and `mode`, and includes the optional `f32` when
-/// `flags & 0x10` was set on the incoming ping.
-pub fn ping_back(ping: &crate::replicator::PingData) -> Vec<u8> {
-    let has_extra_float = ping.extra_float.is_some();
-    let flags = 0x01u8 | if has_extra_float { 0x10 } else { 0x00 };
-    let mut out = Vec::with_capacity(if has_extra_float { 53 } else { 49 });
-    out.push(0x83);
-    out.push(0x06);
-    out.push(flags);
-    out.extend_from_slice(&ping.ts.to_le_bytes());
-    out.extend_from_slice(&ping.t2.to_le_bytes());
-    out.extend_from_slice(&[0u8; 24]); // 6 × u32 LE stats (flags & 1)
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.push(ping.mode.min(1));
-    if let Some(extra) = ping.extra_float {
-        out.extend_from_slice(&extra.to_le_bytes());
-    }
-    out.push(0); // End of item list.
     out
 }
 
@@ -737,13 +747,11 @@ mod tests {
             ("Decal", "TextureContent", 0x3d, V::Content(t::Content::default())),
             ("PointLight", "Color", 0x13, V::Color3(t::Color3::new(1.0, 0.5, 0.25))),
             ("TerrainRegion", "ExtentsMin", 0x19, V::Vector3int16(t::Vector3int16::new(-4, 8, 300))),
-            ("MeshPart", "PhysicalConfigData", 0x2e, V::SharedString(t::SharedString::new(b"CSGPHS\x08\x00test".to_vec()))),
         ];
         for (class, name, ty, value) in cases {
             let schema = Schema {
                 classes: vec![SchemaClass { name: class.into(), props: vec![SchemaProp { name: name.into(), ty }], events: vec![] }],
                 global_props: vec![(0, 0)],
-                // as a parsed schema always has it: tag 0, no prefix
                 content_prefixes: vec![String::new()],
                 ..Default::default()
             };
@@ -916,7 +924,7 @@ mod tests {
         assert_eq!(&frame[frame.len() - 2..], &[0, 0], "nil reference, then the end of the item list");
         let mut dec = Decoder::new();
         dec.schema = Some(schema);
-        let _ops = dec.decode_frame(frame[0], &frame[1..]);
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
     }
 
@@ -1279,13 +1287,10 @@ mod tests {
             check_roundtrip(&schema, 0x1e, &arr_bytes, true),
             PropValue::Array(vec![PropValue::Bool(true), PropValue::Enum(5)])
         );
-        // nil goes back out as it came in: the bare tag 0x00.
-        for ty in [0x1d, 0x1e] {
-            assert_eq!(
-                check_roundtrip(&schema, ty, &[2, 0x00, 0x09, 1], true),
-                PropValue::Array(vec![PropValue::Typed { ty: 0x03, bytes: vec![] }, PropValue::Bool(true)])
-            );
-        }
+        assert_eq!(
+            check_raw(&schema, 0x1e, &[1, 0x00], true),
+            PropValue::Array(vec![PropValue::Typed { ty: 0x03, bytes: vec![] }])
+        );
         // 0x1f Dictionary, 0x20 Map
         let dict_bytes = [1u8, 1, b'k', 0x09, 0];
         assert_eq!(
@@ -1573,359 +1578,574 @@ mod tests {
         }
     }
 
-    /// An enum inside a dictionary keeps the enum type its index names, and
-    /// goes back with that index: a TextChatMessage's `status 07 09 02 02`.
     #[test]
-    fn container_enums_keep_their_type() {
-        let mut enums = vec![String::new(); 0x209];
-        enums.push("TextChatMessageStatus".into());
-        let schema = Schema { enums, ..Default::default() };
-        let mut d = vec![1u8];
-        put_varstr(&mut d, b"status");
-        d.extend_from_slice(&[0x07, 0x09, 0x02, 0x02]);
-        let (v, used) = schema.decode_value_bytes(0x1f, &d, true).unwrap();
-        assert_eq!(used, d.len());
-        let want = PropValue::Dictionary(vec![(
-            "status".into(),
-            PropValue::EnumItem { enum_type: "TextChatMessageStatus".into(), value: 2 },
-        )]);
-        assert_eq!(v, want);
-        let mut out = Vec::new();
-        encode_value(&mut out, &schema, 0x1f, &v, true).unwrap();
-        assert_eq!(out, d);
-    }
-
-    /// Compressed CFrames (0x1b, 0x33) write back what the reader reads: an
-    /// axis-aligned rotation as its basic id, an oblique one as the packed
-    /// quaternion.
-    #[test]
-    fn compressed_cframes_round_trip() {
-        let schema = Schema::default();
-        // 0.5 rad about an oblique axis (no basic rotation id).
-        let n = 14f32.sqrt();
-        let (s, w) = (0.25f32.sin(), 0.25f32.cos());
-        let (x, y, z) = (s / n, 2.0 * s / n, 3.0 * s / n);
-        let oblique = [
-            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w),
-            2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w),
-            2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y),
+    fn wire_name_maps_legacy_content_properties() {
+        let cases = [
+            ("Image", "ImageContent"),
+            ("TextureID", "TextureContent"),
+            ("TextureId", "TextureContent"),
+            ("Texture", "TextureContent"),
+            ("ShirtTemplate", "ShirtTemplateContent"),
+            ("PantsTemplate", "PantsTemplateContent"),
+            ("Graphic", "GraphicContent"),
+            ("HoverImage", "HoverImageContent"),
+            ("PressedImage", "PressedImageContent"),
+            ("TopImage", "TopImageContent"),
+            ("MidImage", "MidImageContent"),
+            ("BottomImage", "BottomImageContent"),
+            ("ColorMap", "ColorMapContent"),
+            ("NormalMap", "NormalMapContent"),
+            ("MetalnessMap", "MetalnessMapContent"),
+            ("RoughnessMap", "RoughnessMapContent"),
+            ("SoundId", "AudioContent"),
+            ("Asset", "AudioContent"),
+            ("AnimationId", "AnimationContent"),
+            ("SkyboxBk", "SkyboxBackContent"),
+            ("SkyboxDn", "SkyboxDownContent"),
+            ("SkyboxFt", "SkyboxFrontContent"),
+            ("SkyboxLf", "SkyboxLeftContent"),
+            ("SkyboxRt", "SkyboxRightContent"),
+            ("SkyboxUp", "SkyboxUpContent"),
+            ("Video", "VideoContent"),
+            ("SunTextureId", "SunTextureContent"),
+            ("MoonTextureId", "MoonTextureContent"),
         ];
-        let m = rbx_types::Matrix3::from_basic_rotation_id(6).unwrap();
-        let basic = [m.x.x, m.x.y, m.x.z, m.y.x, m.y.y, m.y.z, m.z.x, m.z.y, m.z.z];
-        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
-        for rot in [oblique, basic] {
-            let cf = PropValue::CFrame { pos: [1.0, -2.0, 3.0], rot };
-            let mut out = Vec::new();
-            encode_value(&mut out, &schema, 0x1b, &cf, false).unwrap();
-            let (back, used) = schema.decode_value_bytes(0x1b, &out, false).unwrap();
-            assert_eq!(used, out.len());
-            let PropValue::CFrame { pos, rot: got } = back else { panic!("{back:?}") };
-            assert!(pos == [1.0, -2.0, 3.0] && close(&got, &rot), "{got:?} vs {rot:?}");
-            let mut out = Vec::new();
-            encode_value(&mut out, &schema, 0x33, &cf, false).unwrap();
-            let (back, used) = schema.decode_value_bytes(0x33, &out, false).unwrap();
-            assert_eq!(used, out.len());
-            let PropValue::Typed { ty: 0x32, bytes } = back else { panic!("{back:?}") };
-            let f: Vec<f32> = bytes.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            assert!(f[..3] == [1.0, -2.0, 3.0] && close(&f[3..], &rot), "{f:?}");
+        for (legacy, canonical) in cases {
+            assert_eq!(wire_name(legacy), canonical, "legacy property {legacy}");
         }
-        // Basic ids go as one byte: ids 6 and 27 are a Roblox client's weld
-        // C0 / C1 [verified: capture].
-        let mut out = Vec::new();
-        encode_value(&mut out, &schema, 0x1b, &PropValue::CFrame { pos: [0.0; 3], rot: basic }, false).unwrap();
-        assert_eq!(out.len(), 13);
-        assert_eq!(out[12], 6);
     }
 
-    /// NewObject's first group holds a ContentId (getPropertyGroup), the
-    /// second the rest, each in schema order.
     #[test]
-    fn content_ids_go_in_new_objects_first_group() {
-        let schema = Schema {
+    fn compressed_cframe_and_optional_cframe_round_trip() {
+        use rbx_types as t;
+        let angle = 0.7f32;
+        let (s, c) = angle.sin_cos();
+        let rot = [
+            c, 0.0, s,
+            0.0, 1.0, 0.0,
+            -s, 0.0, c,
+        ];
+        let pos = [12.5f32, -3.25, 42.0];
+
+        // 0x1b compressed CoordinateFrame
+        let schema_1b = Schema {
             classes: vec![SchemaClass {
-                name: "Decal".into(),
-                props: vec![SchemaProp { name: "Texture".into(), ty: 0x21 }, SchemaProp { name: "Transparency".into(), ty: 0x0b }],
+                name: "Part".into(),
+                props: vec![SchemaProp { name: "CFrame".into(), ty: 0x1b }],
                 events: vec![],
             }],
-            content_prefixes: vec![String::new()],
+            global_props: vec![(0, 0)],
             ..Default::default()
         };
-        let props = vec![
-            ("Transparency".to_string(), PropValue::Float32(0.5)),
-            ("Texture".to_string(), PropValue::String("rbxassetid://1".into())),
-        ];
-        let out = create(&schema, 7, "Decal", 1, &props).unwrap();
-        // 83 02, ref (01 + u32), u16 class 0, then [00 Texture (prefix 0 + varstr)] ff [01 f32] ff.
-        let mut want = vec![0x83, 2, 1, 7, 0, 0, 0, 0, 0, 0, 0];
-        put_varstr(&mut want, b"rbxassetid://1");
-        want.push(0xff);
-        want.push(1);
-        want.extend_from_slice(&0.5f32.to_le_bytes());
-        want.push(0xff);
-        assert_eq!(&out[..want.len()], want.as_slice());
-
+        let frame = property(&schema_1b, 7, "Part", "CFrame", &PropValue::CFrame { pos, rot }).unwrap();
         let mut dec = Decoder::new();
-        dec.schema = Some(schema);
-        let ops = dec.decode_frame(out[0], &out[1..]);
-        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
-        assert_eq!(ops.len(), 1);
-    }
-
-    #[test]
-    fn new_object_content_id_uses_compressed_prefix_and_sound_pitch_wire_alias() {
-        let schema = Schema {
-            content_prefixes: vec!["".into(), "rbxassetid://".into()],
-            classes: vec![
-                SchemaClass {
-                    name: "CharacterMesh".into(),
-                    props: vec![
-                        SchemaProp { name: "MeshId".into(), ty: 0x21 },
-                        SchemaProp { name: "OverlayTextureContent".into(), ty: 0x3d },
-                    ],
-                    events: vec![],
-                },
-                SchemaClass {
-                    name: "Sound".into(),
-                    props: vec![SchemaProp { name: "Pitch".into(), ty: 0x0b }],
-                    events: vec![],
-                },
-            ],
-            global_props: vec![(0, 0), (0, 1), (1, 0)],
-            ..Default::default()
-        };
-        let cm_props = vec![
-            ("MeshId".to_string(), PropValue::String("rbxassetid://12345".into())),
-            ("OverlayTextureContent".to_string(), PropValue::String("rbxassetid://67890".into())),
-        ];
-        let frame = create(&schema, 7, "CharacterMesh", 1, &cm_props).unwrap();
-        let mut dec = Decoder::new();
-        dec.schema = Some(schema.clone());
-        let ops = dec.decode_frame(frame[0], &frame[1..]);
-        assert!(dec.errors.is_empty(), "character mesh decode errors: {:?}", dec.errors);
-        match &ops[0] {
-            RepOp::NewInstance { props, .. } => {
-                assert!(props.iter().any(|(n, v)| n == "MeshId" && matches!(v, PropValue::String(s) if s == "rbxassetid://12345")), "props={props:?}");
-                assert!(props.iter().any(|(n, v)| n == "OverlayTextureContent" && matches!(v, PropValue::String(s) if s == "rbxassetid://67890")), "props={props:?}");
-            }
-            other => panic!("expected NewInstance, got {other:?}"),
-        }
-
-        let sound_frame = property(&schema, 8, "Sound", "PlaybackSpeed", &PropValue::Float32(1.75)).unwrap();
-        let sound_ops = dec.decode_frame(sound_frame[0], &sound_frame[1..]);
-        assert!(dec.errors.is_empty(), "sound decode errors: {:?}", dec.errors);
-        assert!(matches!(
-            &sound_ops[0],
-            RepOp::ChangeProperty { id: 8, name, value: PropValue::Float32(v) }
-                if name == "Pitch" && (*v - 1.75).abs() < 1e-6
-        ), "got {sound_ops:?}");
-    }
-
-    /// A game client's RightGrip weld goes with its Part0 / Part1 in the
-    /// NewObject (the first group); without them the whole equip failed to
-    /// encode and the server never saw the tool leave the Backpack. Team
-    /// Create's partial create still leaves references out.
-    #[test]
-    fn client_weld_new_object_carries_its_parts() {
-        let prop = |name: &str, ty| SchemaProp { name: name.into(), ty };
-        let schema = Schema {
-            classes: vec![SchemaClass {
-                name: "Weld".into(),
-                props: vec![prop("C0", 0x1b), prop("C1", 0x1b), prop("Name", 0x02), prop("Part0", 0x1c), prop("Part1", 0x1c)],
-                events: vec![],
-            }],
-            ..Default::default()
-        };
-        // The hand and handle are the server's (scope 1: bare ids), the weld
-        // this client's (its peer namespace).
-        let (hand, handle, id, parent) = (0x30u64, 0x31u64, (7u64 << 32) | 0x10000, 0x30u64);
-        let props = vec![
-            ("Name".to_string(), PropValue::String("RightGrip".into())),
-            ("Part0".to_string(), PropValue::Ref(Some(hand))),
-            ("Part1".to_string(), PropValue::Ref(Some(handle))),
-        ];
-        let frame = create(&schema, id, "Weld", parent, &props).unwrap();
-        let mut dec = Decoder::new();
-        dec.schema = Some(schema.clone());
+        dec.schema = Some(schema_1b);
         let ops = dec.decode_frame(frame[0], &frame[1..]);
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!("{ops:?}") };
-        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["Part0", "Part1", "Name"], "references in the first group, in schema order");
-        let part = |name: &str| got.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-        assert_eq!((part("Part0"), part("Part1")), (Some(PropValue::Ref(Some(hand))), Some(PropValue::Ref(Some(handle)))));
-        let (_, skipped) = create_partial(&schema, id, "Weld", parent, &props).unwrap();
-        assert_eq!(skipped.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Part0", "Part1"]);
-    }
+        let RepOp::ChangeProperty { value: PropValue::CFrame { pos: got_pos, rot: got_rot }, .. } = &ops[0] else {
+            panic!("expected CFrame, got {:?}", ops);
+        };
+        assert_eq!(*got_pos, pos);
+        for (a, b) in rot.iter().zip(got_rot.iter()) {
+            assert!((a - b).abs() < 1e-3, "rotation mismatch: expected {rot:?}, got {got_rot:?}");
+        }
 
-    /// CreateMeshPartAsync writes both MeshId and MeshContent onto a MeshPart;
-    /// wire_name maps MeshId -> MeshContent, so NewObject must deduplicate by
-    /// schema index and keep the canonical wire property (MeshContent) over
-    /// its alias (MeshId) regardless of input order, avoiding a 0x104 reset.
-    #[test]
-    fn create_deduplicates_alias_and_canonical_wire_property() {
-        let prop = |name: &str, ty| SchemaProp { name: name.into(), ty };
-        let schema = Schema {
+        // 0x33 compressed OptionalCoordinateFrame (None and Some)
+        let schema_33 = Schema {
             classes: vec![SchemaClass {
-                name: "MeshPart".into(),
-                props: vec![
-                    prop("MeshContent", 0x3d),
-                    prop("Name", 0x31),
-                    prop("PhysicalConfigData", 0x2e),
-                ],
+                name: "Model".into(),
+                props: vec![SchemaProp { name: "WorldPivotData".into(), ty: 0x33 }],
                 events: vec![],
             }],
-            global_props: vec![(0, 0), (0, 1), (0, 2)],
+            global_props: vec![(0, 0)],
             ..Default::default()
         };
-        let blob = b"CSGPHS\x08\x00baked-hull".to_vec();
-        let phys = crate::model::typed_value(&rbx_types::Variant::SharedString(
-            rbx_types::SharedString::new(blob.clone()),
-        ))
-        .expect("SharedString must encode for Team Create");
-
-        for props in [
-            vec![
-                ("Name".to_string(), PropValue::String("PartA".into())),
-                ("MeshId".to_string(), PropValue::String("rbxassetid://111".into())),
-                ("MeshContent".to_string(), PropValue::String("rbxassetid://222".into())),
-                ("PhysicalConfigData".to_string(), phys.clone()),
-            ],
-            vec![
-                ("MeshContent".to_string(), PropValue::String("rbxassetid://222".into())),
-                ("MeshId".to_string(), PropValue::String("rbxassetid://111".into())),
-                ("Name".to_string(), PropValue::String("PartA".into())),
-                ("PhysicalConfigData".to_string(), phys.clone()),
-            ],
-        ] {
-            let frame = create(&schema, 7, "MeshPart", 1, &props).unwrap();
+        let cf = t::CFrame::new(
+            t::Vector3::new(pos[0], pos[1], pos[2]),
+            t::Matrix3::new(
+                t::Vector3::new(rot[0], rot[1], rot[2]),
+                t::Vector3::new(rot[3], rot[4], rot[5]),
+                t::Vector3::new(rot[6], rot[7], rot[8]),
+            ),
+        );
+        for opt in [None, Some(cf)] {
+            let wire = crate::model::typed_value(&t::Variant::OptionalCFrame(opt)).unwrap();
+            let frame = property(&schema_33, 8, "Model", "WorldPivotData", &wire).unwrap();
             let mut dec = Decoder::new();
-            dec.schema = Some(schema.clone());
-            let ops = dec.decode_frame(frame[0], &frame[1..]);
-            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-            let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
-            let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(names, ["MeshContent", "Name", "PhysicalConfigData"]);
-            assert_eq!(got[0].1, PropValue::String("rbxassetid://222".into()));
-
+            dec.schema = Some(schema_33.clone());
             let mut model = crate::model::LiveModel::new();
             model.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
-            for op in ops {
-                model.apply(op);
+            let create_frame = create(&schema_33, 8, "Model", 1, &[]).unwrap();
+            for op in dec.decode_frame(create_frame[0], &create_frame[1..]) { model.apply(op); }
+            for op in dec.decode_frame(frame[0], &frame[1..]) { model.apply(op); }
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            let inst = model.dom().get_by_ref(model.reference(8).unwrap()).unwrap();
+            match (opt, inst.properties.get(&"WorldPivotData".into())) {
+                (None, Some(t::Variant::OptionalCFrame(None))) => {}
+                (Some(expected), Some(t::Variant::OptionalCFrame(Some(got)))) => {
+                    assert_eq!(got.position, expected.position);
+                    let e = [
+                        expected.orientation.x.x, expected.orientation.x.y, expected.orientation.x.z,
+                        expected.orientation.y.x, expected.orientation.y.y, expected.orientation.y.z,
+                        expected.orientation.z.x, expected.orientation.z.y, expected.orientation.z.z,
+                    ];
+                    let g = [
+                        got.orientation.x.x, got.orientation.x.y, got.orientation.x.z,
+                        got.orientation.y.x, got.orientation.y.y, got.orientation.y.z,
+                        got.orientation.z.x, got.orientation.z.y, got.orientation.z.z,
+                    ];
+                    for (a, b) in e.iter().zip(g.iter()) {
+                        assert!((a - b).abs() < 1e-3, "OptionalCFrame rot mismatch: {e:?} vs {g:?}");
+                    }
+                }
+                other => panic!("unexpected OptionalCFrame result: {other:?}"),
             }
-            let inst = model.dom().get_by_ref(model.reference(7).unwrap()).unwrap();
-            assert_eq!(
-                inst.properties.get(&"PhysicalConfigData".into()),
-                Some(&rbx_types::Variant::SharedString(rbx_types::SharedString::new(blob.clone())))
+        }
+    }
+
+    #[test]
+    fn skybox_video_content_and_tags_round_trip() {
+        use rbx_types as t;
+        // Skybox*Content and VideoContent wire renames
+        let content_cases = [
+            ("Sky", "SkyboxBk", "SkyboxBackContent"),
+            ("Sky", "SkyboxDn", "SkyboxDownContent"),
+            ("Sky", "SkyboxFt", "SkyboxFrontContent"),
+            ("Sky", "SkyboxLf", "SkyboxLeftContent"),
+            ("Sky", "SkyboxRt", "SkyboxRightContent"),
+            ("Sky", "SkyboxUp", "SkyboxUpContent"),
+            ("VideoFrame", "Video", "VideoContent"),
+        ];
+        for (class, legacy, canonical) in content_cases {
+            let schema = Schema {
+                classes: vec![SchemaClass {
+                    name: class.into(),
+                    props: vec![SchemaProp { name: canonical.into(), ty: 0x3d }],
+                    events: vec![],
+                }],
+                global_props: vec![(0, 0)],
+                ..Default::default()
+            };
+            let uri = "rbxassetid://987654";
+            let frame = property(&schema, 10, class, legacy, &PropValue::String(uri.into())).unwrap();
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema);
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{class}.{legacy}: {:?}", dec.errors);
+            assert!(
+                matches!(&ops[0], RepOp::ChangeProperty { name, value: PropValue::String(s), .. } if name == canonical && s == uri),
+                "{class}.{legacy} -> {ops:?}"
             );
         }
 
-        // Alias alone (no canonical MeshContent present) still encodes as MeshContent.
-        let alias_only = vec![
-            ("Name".to_string(), PropValue::String("PartB".into())),
-            ("MeshId".to_string(), PropValue::String("rbxassetid://333".into())),
-        ];
-        let frame = create(&schema, 8, "MeshPart", 1, &alias_only).unwrap();
-        let mut dec = Decoder::new();
-        dec.schema = Some(schema);
-        let ops = dec.decode_frame(frame[0], &frame[1..]);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
-        assert_eq!(got[0], ("MeshContent".into(), PropValue::String("rbxassetid://333".into())));
+        // Variant::Tags encoded as PropValue::SharedString on wire types 0x08 and 0x02
+        let tags = t::Tags::from(vec!["Enemy".to_string(), "Boss".to_string()]);
+        let wire = crate::model::typed_value(&t::Variant::Tags(tags.clone())).unwrap();
+        assert!(matches!(wire, PropValue::SharedString(_)));
+        for ty in [0x08u8, 0x02u8] {
+            let schema = Schema {
+                classes: vec![SchemaClass {
+                    name: "Part".into(),
+                    props: vec![SchemaProp { name: "Tags".into(), ty }],
+                    events: vec![],
+                }],
+                global_props: vec![(0, 0)],
+                ..Default::default()
+            };
+            let frame = property(&schema, 11, "Part", "Tags", &wire).unwrap();
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema.clone());
+            let mut model = crate::model::LiveModel::new();
+            model.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+            let create_frame = create(&schema, 11, "Part", 1, &[]).unwrap();
+            for op in dec.decode_frame(create_frame[0], &create_frame[1..]) { model.apply(op); }
+            for op in dec.decode_frame(frame[0], &frame[1..]) { model.apply(op); }
+            assert!(dec.errors.is_empty(), "Tags ty {ty:#x}: {:?}", dec.errors);
+            let inst = model.dom().get_by_ref(model.reference(11).unwrap()).unwrap();
+            assert_eq!(inst.properties.get(&"Tags".into()), Some(&t::Variant::Tags(tags.clone())), "Tags ty {ty:#x}");
+        }
     }
 
     #[test]
-    fn stream_quota_and_change_attribute_wire_format() {
-        let quota = stream_quota(4_000, i16::MAX);
-        assert_eq!(quota[0], 0x83);
-        assert_eq!(quota[1], 0x1c);
-        assert_eq!(*quota.last().unwrap(), 0x00);
-
-        let attr = change_attribute(7, "TeamTag", &[0x01, 0x02], true);
-        assert_eq!(attr[0], 0x83);
-        assert_eq!(attr[1], 0x15);
-        assert_eq!(*attr.last().unwrap(), 0x00);
-    }
-
-    #[test]
-    fn create_partial_skips_0x45_instance_refs() {
+    fn create_partial_with_deduplicates_pi_preferring_canonical() {
         let schema = Schema {
             classes: vec![SchemaClass {
-                name: "Constraint".into(),
+                name: "Decal".into(),
                 props: vec![
-                    SchemaProp { name: "Attachment0".into(), ty: 0x45 },
-                    SchemaProp { name: "Name".into(), ty: 0x02 },
+                    SchemaProp { name: "Name".into(), ty: 0x31 },
+                    SchemaProp { name: "TextureContent".into(), ty: 0x3d },
                 ],
                 events: vec![],
             }],
             global_props: vec![(0, 0), (0, 1)],
             ..Default::default()
         };
-        let props = vec![
-            ("Name".to_string(), PropValue::String("Weld".into())),
-            ("Attachment0".to_string(), PropValue::Ref(Some(99))),
+
+        let orders = [
+            vec![
+                ("Texture".into(), PropValue::String("rbxassetid://111".into())),
+                ("TextureContent".into(), PropValue::String("rbxassetid://222".into())),
+                ("Name".into(), PropValue::String("Poster".into())),
+            ],
+            vec![
+                ("TextureContent".into(), PropValue::String("rbxassetid://222".into())),
+                ("Texture".into(), PropValue::String("rbxassetid://111".into())),
+                ("Name".into(), PropValue::String("Poster".into())),
+            ],
         ];
-        let (frame, skipped) = create_partial(&schema, 12, "Constraint", 1, &props).unwrap();
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
-        assert_eq!(skipped[0].0, "Attachment0");
 
-        let mut dec = Decoder::new();
-        dec.schema = Some(schema.clone());
-        let ops = dec.decode_frame(frame[0], &frame[1..]);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
-        assert_eq!(got, &vec![("Name".into(), PropValue::String("Weld".into()))]);
-
-        // Full `create` (game client) still allows 0x45 references.
-        let full = create(&schema, 12, "Constraint", 1, &props).unwrap();
-        let mut dec2 = Decoder::new();
-        dec2.schema = Some(schema);
-        let ops2 = dec2.decode_frame(full[0], &full[1..]);
-        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
-        let RepOp::NewInstance { props: got2, .. } = &ops2[0] else { panic!() };
-        assert!(got2.iter().any(|(n, v)| n == "Attachment0" && *v == PropValue::Ref(Some(99))), "{got2:?}");
+        for props in orders {
+            let mut sent = SharedSent::default();
+            let (frame, skipped) =
+                create_partial_with(&schema, 9, "Decal", 1, &props, &mut sent).unwrap();
+            assert!(skipped.is_empty(), "unexpected skipped: {skipped:?}");
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+            assert_eq!(ops.len(), 1);
+            match &ops[0] {
+                RepOp::NewInstance { props, .. } => {
+                    let tex: Vec<_> = props
+                        .iter()
+                        .filter(|(k, _)| k == "TextureContent")
+                        .collect();
+                    assert_eq!(tex.len(), 1, "expected deduplicated TextureContent");
+                    assert_eq!(tex[0].1, PropValue::String("rbxassetid://222".into()));
+                }
+                other => panic!("expected NewInstance, got {other:?}"),
+            }
+        }
     }
 
     #[test]
-    fn ping_back_matches_studio_0748_layout_and_roundtrips() {
-        let ping = crate::replicator::PingData {
-            flags: 0x10,
-            ts: 0x0005_22ee,
-            t2: 0x0005_22ee,
-            u1: 0,
-            u2: 0,
-            mode: 0,
-            extra_float: Some(0.0),
-        };
-        let frame = ping_back(&ping);
-        assert_eq!(frame.len(), 53);
-        assert_eq!(frame[0], 0x83);
-        assert_eq!(frame[1], 0x06);
-        assert_eq!(frame[2], 0x11);
-        assert_eq!(&frame[3..11], &0x0005_22eeu64.to_le_bytes());
-        assert_eq!(&frame[11..15], &0x0005_22eeu32.to_le_bytes());
-        assert_eq!(*frame.last().unwrap(), 0x00);
+    fn int_float_coercions_round_trip_and_reject_non_finite() {
+        // Float / Float32 -> Int (0x0a) and Int64 (0x2c)
+        for (ty, expect_int64) in [(0x0au8, false), (0x2cu8, true)] {
+            let schema = Schema {
+                classes: vec![SchemaClass {
+                    name: "IntValue".into(),
+                    props: vec![SchemaProp { name: "Value".into(), ty }],
+                    events: vec![],
+                }],
+                global_props: vec![(0, 0)],
+                ..Default::default()
+            };
+            for (input, expected) in [
+                (PropValue::Float(42.6), 43i64),
+                (PropValue::Float(-7.4), -7i64),
+                (PropValue::Float32(19.5), 20i64),
+            ] {
+                let frame = property(&schema, 12, "IntValue", "Value", &input).unwrap();
+                let mut dec = Decoder::new();
+                dec.schema = Some(schema.clone());
+                let ops = dec.decode_frame(frame[0], &frame[1..]);
+                assert!(dec.errors.is_empty(), "ty {ty:#x}: {:?}", dec.errors);
+                let expected_val = if expect_int64 {
+                    PropValue::Int64(expected)
+                } else {
+                    PropValue::Int(expected)
+                };
+                assert!(
+                    matches!(&ops[0], RepOp::ChangeProperty { value, .. } if value == &expected_val),
+                    "ty {ty:#x} input {input:?} -> {ops:?}"
+                );
+            }
+            for non_finite in [
+                PropValue::Float(f64::NAN),
+                PropValue::Float(f64::INFINITY),
+                PropValue::Float(f64::NEG_INFINITY),
+                PropValue::Float32(f32::NAN),
+                PropValue::Float32(f32::INFINITY),
+            ] {
+                assert!(
+                    property(&schema, 12, "IntValue", "Value", &non_finite).is_err(),
+                    "non-finite {non_finite:?} must fail on ty {ty:#x}"
+                );
+            }
+        }
 
+        // Int / Int64 -> Float32 (0x0b) and Float64 (0x0c) with exact LE wire bytes
+        let schema_f32 = Schema {
+            classes: vec![SchemaClass {
+                name: "NumberValue".into(),
+                props: vec![SchemaProp { name: "Value".into(), ty: 0x0b }],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0)],
+            ..Default::default()
+        };
+        for (input, expected_f32) in [
+            (PropValue::Int(42), 42.0f32),
+            (PropValue::Int64(-123_456), -123_456.0f32),
+        ] {
+            let frame = property(&schema_f32, 13, "NumberValue", "Value", &input).unwrap();
+            let expected_bytes = expected_f32.to_le_bytes();
+            assert!(
+                frame.windows(4).any(|w| w == expected_bytes),
+                "missing LE f32 bytes for {input:?}"
+            );
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema_f32.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            assert!(
+                matches!(&ops[0], RepOp::ChangeProperty { value: PropValue::Float32(v), .. } if *v == expected_f32),
+                "{ops:?}"
+            );
+        }
+
+        let schema_f64 = Schema {
+            classes: vec![SchemaClass {
+                name: "NumberValue".into(),
+                props: vec![SchemaProp { name: "Value".into(), ty: 0x0c }],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0)],
+            ..Default::default()
+        };
+        for (input, expected_f64) in [
+            (PropValue::Int(-99), -99.0f64),
+            (PropValue::Int64(9_007_199_254_740_991), 9_007_199_254_740_991.0f64),
+        ] {
+            let frame = property(&schema_f64, 14, "NumberValue", "Value", &input).unwrap();
+            let expected_bytes = expected_f64.to_le_bytes();
+            assert!(
+                frame.windows(8).any(|w| w == expected_bytes),
+                "missing LE f64 bytes for {input:?}"
+            );
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema_f64.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            assert!(
+                matches!(&ops[0], RepOp::ChangeProperty { value: PropValue::Float(v), .. } if *v == expected_f64),
+                "{ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_packet_roundtrip() {
+        use crate::replicator::{Decoder, RepOp, TerrainChunk, TerrainRun};
+        let chunks = vec![
+            TerrainChunk {
+                mode: Some(0),
+                origin: [16, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: vec![
+                    TerrainRun { length: 256, material: 2, occupancy: 255, water: 0 },
+                    TerrainRun { length: 256, material: 2, occupancy: 200, water: 0 },
+                    // Remaining 4096 - 512 = 3584 voxels as 14 runs of 256 Air
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                ],
+                boxes: vec![([0, 0, 0], [16, 16, 16])],
+            },
+            TerrainChunk {
+                mode: Some(0),
+                origin: [32, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: Vec::new(),
+                boxes: Vec::new(),
+            },
+        ];
+        let frame = terrain(0x42, true, &chunks).expect("encode terrain");
+        assert_eq!(frame[0], 0x8d);
         let mut dec = Decoder::new();
         let ops = dec.decode_frame(frame[0], &frame[1..]);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(
-            ops.as_slice(),
-            [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
-        ));
-        // Must never be mistaken for an incoming 0x05 PingItem (prevents echo loops).
-        assert!(crate::replicator::decode_ping_packet(&frame, true).is_none());
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            RepOp::Terrain { id, chunks: out } => {
+                assert_eq!(*id, 0x42);
+                assert_eq!(out.len(), 2);
+                assert_eq!(out[0].origin, [16, 0, -32]);
+                assert_eq!(out[0].runs.len(), 16);
+                assert_eq!(out[0].runs[0].material, 2);
+                assert_eq!(out[0].runs[1].occupancy, 200);
+                assert_eq!(out[0].boxes, vec![([0, 0, 0], [16, 16, 16])]);
+                assert_eq!(out[1].origin, [32, 0, -32]);
+                assert!(out[1].runs.is_empty());
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
 
-        // Without extra_float: flags = 0x01, total 49 bytes.
-        let ping_no_f = crate::replicator::PingData { extra_float: None, ..ping };
-        let frame_no_f = ping_back(&ping_no_f);
-        assert_eq!(frame_no_f.len(), 49);
-        assert_eq!(frame_no_f[2], 0x01);
-        let mut dec2 = Decoder::new();
-        let ops2 = dec2.decode_frame(frame_no_f[0], &frame_no_f[1..]);
-        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
-        assert!(matches!(
-            ops2.as_slice(),
-            [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
-        ));
+
+    #[test]
+    fn text_scaled_and_uigradient_properties_round_trip_wire() {
+        use crate::model::{typed_value, LiveModel};
+        use rbx_types as t;
+
+        let prop = |name: &str, ty| SchemaProp { name: name.into(), ty };
+        let classes = vec![
+            SchemaClass {
+                name: "TextLabel".into(),
+                props: vec![
+                    prop("Name", 0x31),
+                    prop("Text", 0x02),
+                    prop("TextScaled", 0x09),
+                    prop("TextWrapped", 0x09),
+                ],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "TextButton".into(),
+                props: vec![prop("Name", 0x31), prop("TextScaled", 0x09)],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "TextBox".into(),
+                props: vec![prop("Name", 0x31), prop("TextScaled", 0x09)],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "UIGradient".into(),
+                props: vec![
+                    prop("Color", 0x26),
+                    prop("Enabled", 0x09),
+                    prop("Name", 0x31),
+                    prop("Offset", 0x15),
+                    prop("Rotation", 0x0b),
+                    prop("Transparency", 0x23),
+                ],
+                events: vec![],
+            },
+        ];
+        let mut global_props = Vec::new();
+        for (ci, c) in classes.iter().enumerate() {
+            for pi in 0..c.props.len() {
+                global_props.push((ci as u16, pi as u16));
+            }
+        }
+        let schema = Schema { classes, global_props, ..Default::default() };
+
+        let color_seq = t::ColorSequence {
+            keypoints: vec![
+                t::ColorSequenceKeypoint::new(0.0, t::Color3::new(1.0, 0.2, 0.1)),
+                t::ColorSequenceKeypoint::new(0.5, t::Color3::new(0.1, 0.9, 0.3)),
+                t::ColorSequenceKeypoint::new(1.0, t::Color3::new(0.1, 0.2, 1.0)),
+            ],
+        };
+        let transp_seq = t::NumberSequence {
+            keypoints: vec![
+                t::NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                t::NumberSequenceKeypoint::new(0.5, 0.5, 0.1),
+                t::NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+            ],
+        };
+
+        // 1. NewObject create_partial_with for TextLabel + UIGradient.
+        let (lbl_frame, lbl_skipped) = create_partial(
+            &schema,
+            10,
+            "TextLabel",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Title".into())),
+                ("Text".into(), PropValue::String("Hello".into())),
+                ("TextScaled".into(), PropValue::Bool(true)),
+                ("TextWrapped".into(), PropValue::Bool(true)),
+            ],
+        )
+        .unwrap();
+        assert!(lbl_skipped.is_empty(), "skipped: {lbl_skipped:?}");
+
+        let (grad_frame, grad_skipped) = create_partial(
+            &schema,
+            11,
+            "UIGradient",
+            10,
+            &[
+                ("Name".into(), PropValue::String("Grad".into())),
+                ("Color".into(), typed_value(&t::Variant::ColorSequence(color_seq.clone())).unwrap()),
+                ("Transparency".into(), typed_value(&t::Variant::NumberSequence(transp_seq.clone())).unwrap()),
+                ("Offset".into(), PropValue::Vector2([0.25, -0.5])),
+                ("Rotation".into(), PropValue::Float(90.0)),
+                ("Enabled".into(), PropValue::Bool(false)),
+            ],
+        )
+        .unwrap();
+        assert!(grad_skipped.is_empty(), "skipped: {grad_skipped:?}");
+
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema.clone());
+        let mut model = LiveModel::new();
+        model.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        for frame in [&lbl_frame, &grad_frame] {
+            for op in dec.decode_frame(frame[0], &frame[1..]) {
+                model.apply(op);
+            }
+        }
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+
+        let lbl_ref = model.reference(10).unwrap();
+        let lbl = model.dom().get_by_ref(lbl_ref).unwrap();
+        assert_eq!(lbl.properties.get(&"TextScaled".into()), Some(&t::Variant::Bool(true)));
+        assert_eq!(lbl.properties.get(&"TextWrapped".into()), Some(&t::Variant::Bool(true)));
+
+        let grad_ref = model.reference(11).unwrap();
+        let grad = model.dom().get_by_ref(grad_ref).unwrap();
+        assert_eq!(grad.properties.get(&"Color".into()), Some(&t::Variant::ColorSequence(color_seq)));
+        assert_eq!(grad.properties.get(&"Transparency".into()), Some(&t::Variant::NumberSequence(transp_seq)));
+        assert_eq!(grad.properties.get(&"Offset".into()), Some(&t::Variant::Vector2(t::Vector2::new(0.25, -0.5))));
+        assert_eq!(grad.properties.get(&"Rotation".into()), Some(&t::Variant::Float32(90.0)));
+        assert_eq!(grad.properties.get(&"Enabled".into()), Some(&t::Variant::Bool(false)));
+
+        // 2. ChangeProperty updates for TextLabel/TextButton/TextBox TextScaled and all UIGradient props.
+        let updated_color = t::ColorSequence {
+            keypoints: vec![
+                t::ColorSequenceKeypoint::new(0.0, t::Color3::new(0.0, 0.0, 0.0)),
+                t::ColorSequenceKeypoint::new(1.0, t::Color3::new(1.0, 1.0, 1.0)),
+            ],
+        };
+        let updated_transp = t::NumberSequence {
+            keypoints: vec![
+                t::NumberSequenceKeypoint::new(0.0, 0.25, 0.0),
+                t::NumberSequenceKeypoint::new(1.0, 0.75, 0.0),
+            ],
+        };
+        let prop_frames = [
+            property(&schema, 10, "TextLabel", "TextScaled", &PropValue::Bool(false)).unwrap(),
+            property(&schema, 11, "UIGradient", "Color", &typed_value(&t::Variant::ColorSequence(updated_color.clone())).unwrap()).unwrap(),
+            property(&schema, 11, "UIGradient", "Transparency", &typed_value(&t::Variant::NumberSequence(updated_transp.clone())).unwrap()).unwrap(),
+            property(&schema, 11, "UIGradient", "Offset", &PropValue::Vector2([-0.1, 0.4])).unwrap(),
+            property(&schema, 11, "UIGradient", "Rotation", &PropValue::Float(180.0)).unwrap(),
+            property(&schema, 11, "UIGradient", "Enabled", &PropValue::Bool(true)).unwrap(),
+        ];
+        for frame in &prop_frames {
+            for op in dec.decode_frame(frame[0], &frame[1..]) {
+                model.apply(op);
+            }
+        }
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+
+        let lbl = model.dom().get_by_ref(lbl_ref).unwrap();
+        assert_eq!(lbl.properties.get(&"TextScaled".into()), Some(&t::Variant::Bool(false)));
+        let grad = model.dom().get_by_ref(grad_ref).unwrap();
+        assert_eq!(grad.properties.get(&"Color".into()), Some(&t::Variant::ColorSequence(updated_color)));
+        assert_eq!(grad.properties.get(&"Transparency".into()), Some(&t::Variant::NumberSequence(updated_transp)));
+        assert_eq!(grad.properties.get(&"Offset".into()), Some(&t::Variant::Vector2(t::Vector2::new(-0.1, 0.4))));
+        assert_eq!(grad.properties.get(&"Rotation".into()), Some(&t::Variant::Float32(180.0)));
+        assert_eq!(grad.properties.get(&"Enabled".into()), Some(&t::Variant::Bool(true)));
+
+        // Also verify TextButton and TextBox TextScaled encode cleanly.
+        assert!(property(&schema, 12, "TextButton", "TextScaled", &PropValue::Bool(true)).is_ok());
+        assert!(property(&schema, 13, "TextBox", "TextScaled", &PropValue::Bool(true)).is_ok());
     }
 }

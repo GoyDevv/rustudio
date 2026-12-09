@@ -4,10 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use rustudio_core::time::{Duration, Instant};
-
-#[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use std::time::{Duration, Instant};
 
 use crate::app::Editor;
 use crate::file_dialog::Purpose;
@@ -20,17 +17,6 @@ use super::{Action, ImportModal, Scope};
 impl Editor {
     /// Per-frame tick (runs whether the Asset Manager tab is open or hidden).
     pub fn asset_manager_tick(&mut self, ctx: &egui::Context) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.asset_manager.pool.set_ctx(ctx);
-            if self.dialogs.pending_multi_bytes_is(&Purpose::AssetManagerImport) {
-                if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
-                    if !files.is_empty() {
-                        self.asset_manager_import_bytes(files);
-                    }
-                }
-            }
-        }
         if self.asset_manager.session_checked.is_none_or(|t| t.elapsed().as_millis() > 500) {
             self.asset_manager.session_checked = Some(Instant::now());
             if let Some(c) = self.game.account.shared_client() {
@@ -39,11 +25,8 @@ impl Editor {
                     .ok()
                     .map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let no_session = std::env::var_os("RUSTUDIO_NO_SESSION").is_some();
-                    #[cfg(target_arch = "wasm32")]
-                    let no_session = false;
-                    self.asset_manager.set_session(s.filter(|_| !no_session));
+                    self.asset_manager
+                        .set_session(s.filter(|_| std::env::var_os("RUSTUDIO_NO_SESSION").is_none()));
                 }
             } else {
                 self.asset_manager.set_session(None);
@@ -51,6 +34,21 @@ impl Editor {
         }
 
         let polled = self.asset_manager.poll();
+        // Apply place renames immediately even if the Asset Manager panel is closed.
+        let mut remaining_actions = Vec::with_capacity(self.asset_manager.actions.len());
+        let mut renamed_places = Vec::new();
+        for action in std::mem::take(&mut self.asset_manager.actions) {
+            match action {
+                Action::PlaceRenamed { universe_id, place_id, name } => {
+                    renamed_places.push((universe_id, place_id, name));
+                }
+                other => remaining_actions.push(other),
+            }
+        }
+        self.asset_manager.actions = remaining_actions;
+        for (universe_id, place_id, name) in renamed_places {
+            self.sync_renamed_place(universe_id, place_id, &name);
+        }
         let thumbs_dirty = self.asset_manager.thumbs.tick(ctx);
 
         // Keep audio preview state synced with Toolbox's audio player.
@@ -127,8 +125,7 @@ impl Editor {
             .cloud
             .as_ref()
             .map(|c| c.root_place_id)
-            .filter(|p| *p > 0)
-            .or_else(|| self.live_team_create_root_place_id());
+            .filter(|p| *p > 0);
 
         // Register visible entries into toolbox's asset map so ToolboxDrag works
         // seamlessly with the 3D Viewport and Explorer drop targets!
@@ -179,16 +176,6 @@ impl Editor {
                 Action::OpenPlace(pid) => {
                     self.asset_manager_open_place_window(pid);
                 }
-                Action::PlaceRenamed { place_id, name } => {
-                    if let Some(cloud) = self.game.doc.cloud.as_mut() {
-                        if cloud.place_id == place_id {
-                            if self.game.doc.title == cloud.name {
-                                self.game.doc.title = name.clone();
-                            }
-                            cloud.name = name;
-                        }
-                    }
-                }
                 Action::SelectInstances(refs) => {
                     let valid: Vec<_> = refs
                         .into_iter()
@@ -218,93 +205,105 @@ impl Editor {
                     if let Some(a) = self.toolbox.player.audio.as_mut() {
                         a.stop_all();
                     }
-                    self.toolbox.player.playing = None;
+                    self.toolbox.player.stop();
+                    self.asset_manager.playing_audio = None;
                 }
                 Action::OpenUrl(url) => {
                     crate::toolbox::ui::open_url(&url);
                 }
-                Action::ImportLocalModel { index, path, bytes } => {
-                    let result = self.asset_manager_import_local_model(&path, bytes.as_deref());
-                    if let Some(modal) = self.asset_manager.import_modal.as_mut() {
-                        let target_idx = modal
-                            .items
-                            .get(index)
-                            .filter(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
-                            .map(|_| index)
-                            .or_else(|| {
-                                modal
-                                    .items
-                                    .iter()
-                                    .position(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
-                            });
-                        if let Some(idx) = target_idx {
-                            modal.items[idx].status = match &result {
-                                Ok(_) => super::ImportStatus::LocalImported,
-                                Err(err) => super::ImportStatus::Failed(err.clone()),
-                            };
-                        }
-                    }
-                    match result {
-                        Ok(refs) => {
-                            self.info(format!("Inserted {} object(s) from {}", refs.len(), path.display()));
-                            self.select(refs);
-                        }
-                        Err(err) => {
-                            self.error(format!("Failed to import {}: {err}", path.display()));
-                        }
-                    }
+                Action::ImportLocalModel(path) => {
+                    self.insert_model_file(path);
+                }
+                Action::PlaceRenamed { universe_id, place_id, name } => {
+                    self.sync_renamed_place(universe_id, place_id, &name);
                 }
             }
         }
     }
 
-    /// Reads and inserts a local model, 3D mesh, image, or audio file (or
-    /// browser-picked bytes) into the active document, returning inserted refs.
-    fn asset_manager_import_local_model(
-        &mut self,
-        path: &std::path::Path,
-        in_memory: Option<&[u8]>,
-    ) -> Result<Vec<rbx_dom_weak::types::Ref>, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let owned: Vec<u8>;
-        #[cfg(not(target_arch = "wasm32"))]
-        let bytes: &[u8] = if let Some(b) = in_memory {
-            b
-        } else {
-            owned = std::fs::read(path).map_err(|e| e.to_string())?;
-            &owned
-        };
-        #[cfg(target_arch = "wasm32")]
-        let bytes: &[u8] = {
-            in_memory.ok_or_else(|| "File bytes unavailable in browser".to_string())?
-        };
-        let parent = self.paste_target(false);
-        let target = self.import_target_kind(parent);
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("asset");
-        let base_dir = if in_memory.is_some() { None } else { path.parent() };
-        let dom = rustudio_core::asset_import::import_local_bytes(name, bytes, base_dir, target)?;
-        let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
-        if refs.is_empty() {
-            return Err("file contained no instances".into());
+    fn sync_renamed_place(&mut self, universe_id: u64, place_id: u64, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
         }
-        Ok(refs)
+        let mut effective_universe = universe_id;
+        let mut updated_open_doc = None;
+        if let Some(o) = self.game.doc.cloud.as_mut() {
+            if o.place_id == place_id {
+                o.name = trimmed.to_string();
+                updated_open_doc = Some(o.local_copy);
+                if effective_universe == 0 {
+                    effective_universe = o.universe_id;
+                }
+            }
+        }
+        if let Some(is_local_copy) = updated_open_doc {
+            self.game.doc.title = if is_local_copy {
+                format!("{trimmed} (local copy)")
+            } else {
+                trimmed.to_string()
+            };
+        }
+        for tab in &mut self.open_places {
+            if tab.place_id == place_id {
+                tab.title = trimmed.to_string();
+                if let Some(o) = tab.cloud_origin.as_mut() {
+                    o.name = trimmed.to_string();
+                    if effective_universe == 0 {
+                        effective_universe = o.universe_id;
+                    }
+                }
+            }
+        }
+        self.cloud.rename_place(effective_universe, place_id, trimmed);
+        let _ = self
+            .cloud
+            .cache
+            .update_name(place_id, effective_universe, Some(trimmed), None);
     }
 
-    /// Opens a place of the experience in a new rustudio window on desktop, or
-    /// switches to it in the active session on mobile (`ios`/`android`) and
-    /// `wasm32` where spawning a second app process is not permitted. The place
-    /// already open here is not opened twice.
+    /// Opens the multi-file native dialog for Asset Manager Bulk Import.
+    /// Opens a place of the experience in a new rustudio window, as Studio's
+    /// Asset Manager does: the place being edited stays open here. The
+    /// place already open here is not opened twice.
     fn asset_manager_open_place_window(&mut self, place: u64) {
         let current = self.live_team_create_place()
             .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id));
         if current == Some(place) {
+            // Focus its tab if subplace tabs are active.
+            if let Some(entry) = self.open_places.iter().find(|p| p.place_id == place) {
+                if entry.is_start_place {
+                    self.focus_viewport_tab = true;
+                } else {
+                    self.open_subplace_tabs.push(place);
+                }
+            }
             self.info(format!("Place {place} is already open in this window"));
             return;
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(target_os = "android")]
+        {
+            let place_title = self
+                .asset_manager
+                .places
+                .places
+                .iter()
+                .find(|e| e.id == place)
+                .map(|e| e.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Place {place}"));
+            let universe_id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|c| c.universe_id)
+                .filter(|u| *u > 0)
+                .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
+            self.open_subplace_tab(place, place_title, universe_id);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         {
             let exe = match std::env::current_exe() {
                 Ok(exe) => exe,
@@ -324,48 +323,10 @@ impl Editor {
                 Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
             }
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            if self.game.play.is_some() {
-                self.stop_play();
-            }
-            self.mobile_ui.open_drawer = None;
-            let universe_id = self
-                .game
-                .doc
-                .cloud
-                .as_ref()
-                .map(|c| c.universe_id)
-                .filter(|u| *u > 0)
-                .or_else(|| self.live_team_create_ids().map(|(u, _)| u))
-                .unwrap_or(self.asset_manager.places.universe_id);
-            let team_create = self
-                .game
-                .doc
-                .cloud
-                .as_ref()
-                .and_then(|c| c.team_create)
-                .or_else(|| self.live_team_create_ids().map(|_| true));
-            let name = self
-                .asset_manager
-                .places
-                .places
-                .iter()
-                .find(|p| p.id == place)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            let hint = (universe_id > 0).then_some(crate::start_page::CloudOpenHint {
-                place_id: place,
-                universe_id,
-                team_create,
-                name,
-            });
-            self.open_cloud_with_hint(place, None, false, hint);
-        }
     }
 
     pub fn asset_manager_open_import(&mut self) {
-        let d = rfd::AsyncFileDialog::new()
+        let d = crate::file_dialog::Request::new()
             .set_title("Import Assets")
             .add_filter(
                 "All Supported Assets",
@@ -373,11 +334,11 @@ impl Editor {
             )
             .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tga"])
             .add_filter("Audio", &["mp3", "ogg", "wav", "flac"])
-            .add_filter("Models & Meshes", &["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"]);
+            .add_filter("Models, Animations & Meshes", &["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"]);
         self.dialogs.start_multi(Purpose::AssetManagerImport, d);
     }
 
-    /// Called by `poll_file_dialogs` when the multi-file import dialog finishes (native).
+    /// Called by `poll_file_dialogs` when the multi-file import dialog finishes.
     pub fn asset_manager_import_files(&mut self, paths: Vec<PathBuf>) {
         let items: Vec<_> = paths
             .iter()
@@ -389,51 +350,10 @@ impl Editor {
             }
             return;
         }
-        let target_group = self.asset_manager_default_upload_group();
-        let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
-        self.asset_manager.import_modal = Some(ImportModal {
-            items,
-            target_group,
-            target_folder,
-            uploading: false,
-        });
-    }
-
-    /// Picks the default upload destination group: explicit Group scope, else
-    /// `None` for explicit My Inventory scope, else the open experience's group
-    /// when editing a group-owned cloud place.
-    fn asset_manager_default_upload_group(&self) -> Option<u64> {
-        match self.asset_manager.persist.scope {
+        let target_group = match self.asset_manager.persist.scope {
             Scope::Group { group_id, .. } => Some(group_id),
-            Scope::MyInventory { .. } => None,
-            _ => self
-                .game
-                .doc
-                .cloud
-                .as_ref()
-                .filter(|c| {
-                    c.creator_type == rustudio_account::cloud::CreatorKind::Group
-                        && c.creator_id > 0
-                })
-                .map(|c| c.creator_id),
-        }
-    }
-
-    /// Opens the Bulk Import modal for browser-picked `(filename, bytes)` files.
-    #[cfg(target_arch = "wasm32")]
-    pub fn asset_manager_import_bytes(&mut self, files: Vec<(String, Vec<u8>)>) {
-        let had_files = !files.is_empty();
-        let items: Vec<_> = files
-            .into_iter()
-            .filter_map(|(name, bytes)| super::api::classify_import_bytes(&name, bytes))
-            .collect();
-        if items.is_empty() {
-            if had_files {
-                self.error("None of the selected files are supported Roblox asset formats.");
-            }
-            return;
-        }
-        let target_group = self.asset_manager_default_upload_group();
+            _ => None,
+        };
         let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
         self.asset_manager.import_modal = Some(ImportModal {
             items,

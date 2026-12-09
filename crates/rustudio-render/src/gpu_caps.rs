@@ -1,182 +1,23 @@
 //! What the GPU can do and what rustudio asks of it: the device limits
 //! (only what the adapter offers), whether the renderer builds its reduced
 //! binding set (adapters under 24 sampled textures per stage, and OpenGL),
-//! weak-GPU mode (software adapters, OpenGL, integrated GPUs, low-VRAM
-//! discrete GPUs: start at the lowest Automatic quality level) and which adapter to pick.
+//! weak-GPU mode (software adapters, OpenGL, old Intel graphics, or
+//! downlevel limits: start at the lowest Automatic quality level) and which
+//! adapter to pick.
 
 use egui_wgpu::wgpu;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-
-/// Process-wide GPU VRAM & low-VRAM flags populated once `decide_lowend` runs,
-/// so `rustudio-engine` (`gui.rs`) and `world_gui.rs` share the same budgets.
-static GLOBAL_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
-static GLOBAL_LOW_VRAM: AtomicBool = AtomicBool::new(false);
-static GLOBAL_DISCRETE: AtomicBool = AtomicBool::new(false);
-/// `Rgba16Float` format feature flags recorded from the active adapter in
-/// `GpuCaps::of_adapter` so `postfx.rs` can gate additive float blending
-/// without adding a field to `GpuCaps`.
-static RGBA16F_FORMAT_FLAGS_SET: AtomicBool = AtomicBool::new(false);
-static RGBA16F_FORMAT_FLAGS: AtomicU32 = AtomicU32::new(0);
-
-pub fn record_rgba16f_format_flags(flags: wgpu::TextureFormatFeatureFlags) {
-    RGBA16F_FORMAT_FLAGS.store(flags.bits(), Ordering::Relaxed);
-    RGBA16F_FORMAT_FLAGS_SET.store(true, Ordering::Relaxed);
-}
-
-pub fn rgba16f_format_flags() -> Option<wgpu::TextureFormatFeatureFlags> {
-    RGBA16F_FORMAT_FLAGS_SET
-        .load(Ordering::Relaxed)
-        .then(|| wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed)))
-}
-
-/// True when `name` identifies an Imagination PowerVR Rogue / GE8xxx mobile GPU
-/// (e.g. PowerVR Rogue GE8320 on budget MediaTek Helio devices).
-pub fn is_powervr_gpu(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("powervr") || lower.contains("rogue") || lower.contains("ge8")
-}
-
-/// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers and budget Android Vulkan drivers
-/// capped at <= 16 sampled textures per stage).
-pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
-    if info.backend != wgpu::Backend::Vulkan {
-        return false;
-    }
-    is_powervr_gpu(&info.name)
-        || (cfg!(target_os = "android") && limits.max_sampled_textures_per_shader_stage <= 16)
-}
-
-const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const ANDROID_MID_RAM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-
-/// Parse `MemTotal:` from Linux/Android `/proc/meminfo` text into bytes.
-pub fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
-    for line in meminfo.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else { continue };
-        let mut parts = rest.split_whitespace();
-        let val: u64 = parts.next()?.parse().ok()?;
-        if val == 0 {
-            return None;
-        }
-        let unit = parts.next().unwrap_or("kB");
-        let mult: u64 = match unit.to_ascii_lowercase().as_str() {
-            "kb" | "kib" => 1024,
-            "mb" | "mib" => 1024 * 1024,
-            "gb" | "gib" => 1024 * 1024 * 1024,
-            "b" => 1,
-            _ => 1024,
-        };
-        return Some(val.saturating_mul(mult));
-    }
-    None
-}
-
-/// Total device RAM in bytes on Android (read once from `/proc/meminfo`).
-pub fn android_total_ram_bytes() -> Option<u64> {
-    #[cfg(target_os = "android")]
-    {
-        static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        *TOTAL.get_or_init(|| {
-            std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|s| parse_meminfo_total_bytes(&s))
-        })
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        None
-    }
-}
-
-/// True on Android devices with <= 4 GiB total RAM or under OS low-memory pressure.
-pub fn android_is_low_ram() -> bool {
-    #[cfg(target_os = "android")]
-    {
-        if rustudio_core::android_ffi::low_memory() {
-            return true;
-        }
-        android_total_ram_bytes().is_some_and(|b| b <= ANDROID_LOW_RAM_BYTES)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        false
-    }
-}
-
-/// Returns `(part_texture_vram_budget, gui_vram_budget)` in bytes for an
-/// Android device given its total RAM and OS low-memory flag:
-/// - `<= 4 GiB` or low-memory: `(64 MiB, 32 MiB)`
-/// - `<= 6 GiB`: `(128 MiB, 64 MiB)`
-/// - `> 6 GiB`: `(160 MiB, 96 MiB)`
-/// - unknown RAM: `(96 MiB, 48 MiB)`
-pub fn android_vram_budgets_for(total_ram_bytes: Option<u64>, low_memory: bool) -> (usize, usize) {
-    const MIB: usize = 1024 * 1024;
-    if low_memory {
-        return (64 * MIB, 32 * MIB);
-    }
-    match total_ram_bytes {
-        Some(b) if b <= ANDROID_LOW_RAM_BYTES => (64 * MIB, 32 * MIB),
-        Some(b) if b <= ANDROID_MID_RAM_BYTES => (128 * MIB, 64 * MIB),
-        Some(_) => (160 * MIB, 96 * MIB),
-        None => (96 * MIB, 48 * MIB),
-    }
-}
-/// Set on web boots whose probed WebGL renderer identifies a constrained
-/// mobile/console GPU (e.g. Adreno/Mali/PowerVR on Android tablets sending a
-/// desktop Linux UA, or Xbox Edge `SraKmd`). Keeps `weak_reason()` and texture
-/// budgets conservative even when `mobile_ui()` is false or `BrowserWebGpu`
-/// reports blank adapter info.
-static WEB_CONSTRAINED_GPU: AtomicBool = AtomicBool::new(false);
-
-pub fn set_web_constrained_gpu(constrained: bool) {
-    WEB_CONSTRAINED_GPU.store(constrained, Ordering::Relaxed);
-}
-
-pub fn web_constrained_gpu() -> bool {
-    WEB_CONSTRAINED_GPU.load(Ordering::Relaxed)
-}
-
-/// True when a browser WebGL renderer string identifies a mobile SoC GPU
-/// (Adreno, Mali, PowerVR, Immortalis, Xclipse, Maleoon). Excludes Windows /
-/// Direct3D11/12 so Snapdragon X Windows laptops are not misclassified.
-pub fn is_mobile_gpu_renderer(renderer: &str, user_agent: &str) -> bool {
-    let r = renderer.trim();
-    if r.is_empty() || r.eq_ignore_ascii_case("none") || r.eq_ignore_ascii_case("webgl2") {
-        return false;
-    }
-    let lower = r.to_ascii_lowercase();
-    if ["mali", "powervr", "immortalis", "xclipse", "maleoon"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        return true;
-    }
-    if lower.contains("adreno")
-        && !lower.contains("direct3d")
-        && !lower.contains("d3d11")
-        && !lower.contains("d3d12")
-        && !user_agent.to_ascii_lowercase().contains("windows")
-    {
-        return true;
-    }
-    false
-}
 
 /// Sampled textures per stage the full binding set needs (the part pass's
 /// globals, texture and glass groups: 13 + 3 + 2, rounded to wgpu's tier).
 pub const FULL_SAMPLED_TEXTURES: u32 = 24;
-
-/// Discrete GPUs at or below this dedicated VRAM (e.g. 2 GiB MX150 / GT 1030 /
-/// GTX 1050, 3 GiB GTX 1060) start in weak-GPU mode and cap part texture sizes
-/// so large places do not exhaust VRAM and starve egui_wgpu.
-pub const LOW_VRAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct GpuCaps {
     pub name: String,
     pub vendor: u32,
     pub backend: wgpu::Backend,
+    pub driver: String,
+    pub driver_info: String,
     pub device_type: wgpu::DeviceType,
     pub limits: wgpu::Limits,
     pub features: wgpu::Features,
@@ -184,57 +25,39 @@ pub struct GpuCaps {
     /// R8Unorm storage textures (HBAO's visibility output); else it writes
     /// Rgba8Unorm.
     pub r8_storage: bool,
-    /// Dedicated device-local GPU memory in bytes, when the backend reports it
-    /// (Vulkan `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` / Linux sysfs).
-    pub vram_bytes: Option<u64>,
+    /// Whether Rgba16Float is reliably color-renderable + filterable + blendable
+    /// (false on PowerVR Rogue GLES 3.0 and GLES devices lacking float RT support).
+    pub hdr_float_rt: bool,
+    /// Whether R16Float / Rg16Float are reliably color-renderable + filterable.
+    pub r16_float_rt: bool,
 }
 
-/// Query dedicated GPU memory in bytes for `adapter` (`RUSTUDIO_VRAM_MB`
-/// overrides for testing).
-pub fn adapter_vram_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
-    if let Ok(v) = std::env::var("RUSTUDIO_VRAM_MB") {
-        if let Ok(mb) = v.trim().parse::<u64>() {
-            return (mb > 0).then_some(mb.saturating_mul(1024 * 1024));
-        }
-    }
-    let info = adapter.get_info();
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "freebsd"))]
-    if info.backend == wgpu::Backend::Vulkan {
-        // SAFETY: we only read the physical device's immutable memory heap
-        // properties through the live wgpu-hal Vulkan adapter.
-        if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
-            let props = unsafe {
-                hal.shared_instance()
-                    .raw_instance()
-                    .get_physical_device_memory_properties(hal.raw_physical_device())
-            };
-            // Take the largest DEVICE_LOCAL heap (bit 0 = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-            // rather than summing, so a 256 MiB host-visible BAR heap is never
-            // double-counted alongside the main VRAM heap.
-            let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
-            let max_local = props.memory_heaps[..count]
-                .iter()
-                .filter(|h| (h.flags.as_raw() & 1) != 0)
-                .map(|h| h.size)
-                .max()
-                .filter(|&b| b > 0);
-            if max_local.is_some() {
-                return max_local;
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if !info.device_pci_bus_id.is_empty() {
-        let path = format!("/sys/bus/pci/devices/{}/mem_info_vram_total", info.device_pci_bus_id);
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(bytes) = text.trim().parse::<u64>() {
-                if bytes > 0 {
-                    return Some(bytes);
-                }
-            }
-        }
-    }
-    None
+fn matches_powervr(name: &str, driver: &str, driver_info: &str) -> bool {
+    let hit = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("powervr")
+            || lower.contains("rogue")
+            || lower.contains("imagination")
+            || lower.contains("imgtec")
+            || lower.contains("ge8320")
+            || lower.contains("ge8300")
+            || lower.contains("ge8100")
+            || lower.contains("gm9446")
+            || lower.contains("bxm-")
+            || lower.contains("dxt-")
+    };
+    hit(name) || hit(driver) || hit(driver_info)
+}
+
+/// True on Imagination PowerVR / Rogue GPUs regardless of backend (GLES or Vulkan).
+pub fn is_powervr(info: &wgpu::AdapterInfo) -> bool {
+    matches_powervr(&info.name, &info.driver, &info.driver_info)
+}
+
+/// PowerVR Rogue Android GLES 3.0 drivers have broken Rgba16Float/R16Float FBO
+/// clears and blends (causing uncleared smearing frames and black EVSM/probes).
+pub fn is_powervr_gl(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Gl && is_powervr(info)
 }
 
 impl GpuCaps {
@@ -247,12 +70,19 @@ impl GpuCaps {
                 .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
-        caps.vram_bytes = adapter_vram_bytes(adapter);
-        record_rgba16f_format_flags(
-            adapter
-                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-                .flags,
-        );
+        let float_rt_ok = |fmt: wgpu::TextureFormat| {
+            let f = adapter.get_texture_format_features(fmt);
+            f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && f.flags.contains(
+                    wgpu::TextureFormatFeatureFlags::FILTERABLE
+                        | wgpu::TextureFormatFeatureFlags::BLENDABLE,
+                )
+        };
+        let pvr = is_powervr_gl(&device.adapter_info());
+        caps.hdr_float_rt = !pvr && float_rt_ok(wgpu::TextureFormat::Rgba16Float);
+        caps.r16_float_rt = !pvr
+            && float_rt_ok(wgpu::TextureFormat::R16Float)
+            && float_rt_ok(wgpu::TextureFormat::Rg16Float);
         caps
     }
 
@@ -261,6 +91,7 @@ impl GpuCaps {
     /// adapter-specific format feature.
     pub fn of_device(device: &wgpu::Device) -> Self {
         let info = device.adapter_info();
+        let pvr = is_powervr_gl(&info);
         let limits = device.limits();
         let mut downlevel = wgpu::DownlevelFlags::compliant();
         downlevel.set(wgpu::DownlevelFlags::COMPUTE_SHADERS, limits.max_compute_workgroups_per_dimension > 0);
@@ -268,72 +99,26 @@ impl GpuCaps {
             name: info.name,
             vendor: info.vendor,
             backend: info.backend,
+            driver: info.driver,
+            driver_info: info.driver_info,
             device_type: info.device_type,
             r8_storage: info.backend != wgpu::Backend::Gl
                 && device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+            hdr_float_rt: !pvr,
+            r16_float_rt: !pvr,
             limits,
             features: device.features(),
             downlevel,
-            vram_bytes: None,
         }
-    }
-
-    /// Whether the adapter supports storage buffers in shaders (OpenGL 4.0 /
-    /// WebGL2 / Intel HD 4000 report 0; storage buffers require OpenGL 4.3+).
-    pub fn storage_buffers(&self) -> bool {
-        self.limits.max_storage_buffers_per_shader_stage > 0
     }
 
     /// The renderer's main pass binds 13 + 3 + 2 textures in one stage; under
     /// 24 (OpenGL's 16) it drops the local light shadow atlas, the scene
     /// probe's blend target and the BRDF table (render.rs REDUCED_BINDINGS).
     /// OpenGL also numbers texture units across every group of a pipeline
-    /// layout, whatever the stage, with 16 in all. Adapters without storage
-    /// buffers (OpenGL 4.0) also use reduced bindings to drop `lshadow_slots`.
+    /// layout, whatever the stage, with 16 in all.
     pub fn reduced_bindings(&self) -> bool {
-        self.backend == wgpu::Backend::Gl
-            || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
-            || !self.storage_buffers()
-    }
-
-    /// Ultra-tight fragment texture budget (<= 13 sampled textures per stage):
-    /// PowerVR Rogue GPUs under ANGLE/WebGL2 (e.g. PowerVR Rogue GE8320) report
-    /// 16 `max_sampled_textures_per_shader_stage` to satisfy WebGL2's minimum
-    /// while ANGLE/PowerVR rejects fragment shaders above `MAX_TEXTURE_IMAGE_UNITS(13)`.
-    /// Tight mode also drops `lightocc_tex`, `indoor_tex`, and glass refraction
-    /// snapshots so the main part shader fits in 11 fragment texture units.
-    pub fn tight_bindings(&self) -> bool {
-        self.limits.max_sampled_textures_per_shader_stage < 16
-            || is_powervr_gpu(&self.name)
-            || (self.backend != wgpu::Backend::Gl
-                && self.limits.max_sampled_textures_per_shader_stage <= 16)
-    }
-
-    /// A clamp on a pipeline's depth bias (the decals' cap: render.rs
-    /// decal_bias). OpenGL ES has none, and `of_device` assumes a compliant
-    /// adapter, so OpenGL never takes it.
-    pub fn depth_bias_clamp(&self) -> bool {
-        self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
-    }
-
-    /// Whether the opaque pass should run a biased `Depth32Float` depth prepass
-    /// before shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
-    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
-    /// TBDR hardware already performs hidden-surface removal / forward pixel
-    /// kill in tile memory (so a prepass doubles vertex/tiler cost), and ARM
-    /// Mali (e.g. Mali-G52 on Vivo Y27) fails `CompareFunction::Greater`
-    /// against `SCENE_PREPASS_DEPTH_BIAS = -4` at `Depth32Float` exponent
-    /// boundaries (`z_ndc = 2^-8, 2^-9, 2^-10`), leaving black horizontal bands
-    /// on large grazing faces like the Baseplate.
-    pub fn use_depth_prepass(&self) -> bool {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            return false;
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            self.backend != wgpu::Backend::Gl && !is_mobile_gpu_renderer(&self.name, "")
-        }
+        self.backend == wgpu::Backend::Gl || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -344,280 +129,75 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            // Mobile TBDR + high-DPI displays stay crisp at 1x while avoiding
-            // 4x MSAA render-target memory & resolve bandwidth bottlenecks.
-            return false;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if self.weak_reason().is_some() {
-            return false;
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            self.backend != wgpu::Backend::Gl
-        }
+        self.backend != wgpu::Backend::Gl
+    }
+
+    /// True when fragment/vertex stages support read-only storage buffers
+    /// (GLES 3.0 and some ES 3.1/3.2 drivers report 0; on OpenGL ES 3.2
+    /// drivers like PowerVR GE8320, fragment SSBOs are often buggy or slow,
+    /// so prefer the 64-light uniform path on OpenGL backends).
+    pub fn storage_lights(&self) -> bool {
+        self.backend != wgpu::Backend::Gl && self.limits.max_storage_buffers_per_shader_stage > 0
+    }
+
+    /// True when the uniform buffer binding limit cannot fit the full 40,960 B
+    /// `mat_params` table (e.g. PowerVR GE8320 GLES `GL_MAX_UNIFORM_BLOCK_SIZE = 16384`).
+    pub fn compact_mat_params(&self) -> bool {
+        self.limits.max_uniform_buffer_binding_size < 40_960
+    }
+
+    /// True when vertex shaders can safely bind `needed` read-only storage buffers.
+    pub fn vertex_storage_buffers(&self, needed: u32) -> bool {
+        self.backend != wgpu::Backend::Gl
+            && self.downlevel.contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+            && self.limits.max_storage_buffers_per_shader_stage >= needed
     }
 
     /// Compute shaders (skinning, HBAO, light grid builds).
     pub fn compute(&self) -> bool {
-        self.downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        self.backend != wgpu::Backend::Gl
+            && !self.is_powervr()
+            && self.downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.limits.max_compute_workgroups_per_dimension > 0
             && self.limits.max_compute_invocations_per_workgroup >= 64
-            && self.storage_buffers()
     }
 
 
-    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB), or iOS/Android
-    /// where CPU + GPU share a tight mobile unified memory budget.
-    pub fn is_low_vram(&self) -> bool {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            return true;
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            self.device_type == wgpu::DeviceType::DiscreteGpu
-                && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
-        }
-    }
-
-    /// Approximate GPU memory budget (bytes) reserved for part textures so
-    /// large places cannot exhaust VRAM and starve viewport targets / egui.
-    /// `RUSTUDIO_TEXTURE_VRAM_MB=0` disables the cap.
-    pub fn texture_vram_budget(&self) -> usize {
-        if let Ok(v) = std::env::var("RUSTUDIO_TEXTURE_VRAM_MB") {
-            if let Ok(mb) = v.trim().parse::<u64>() {
-                return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
-            }
-        }
-        #[cfg(target_os = "android")]
-        {
-            return android_vram_budgets_for(
-                android_total_ram_bytes(),
-                rustudio_core::android_ffi::low_memory(),
-            )
-            .0;
-        }
-        #[cfg(target_os = "ios")]
-        {
-            return 160 * 1024 * 1024;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            return 32 * 1024 * 1024;
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
-    }
-
-    /// Starting maximum dimension for uploaded part textures before budget
-    /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
-    pub fn initial_texture_max_dim(&self) -> u32 {
-        #[cfg(target_os = "android")]
-        {
-            return if android_is_low_ram() { 256 } else { 512 };
-        }
-        #[cfg(target_os = "ios")]
-        {
-            return 512;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            return 256;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if web_constrained_gpu() {
-            return 512;
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        if self.is_low_vram() {
-            512
-        } else {
-            u32::MAX
-        }
+    /// True on Imagination PowerVR / Rogue GPUs (both GLES and Vulkan).
+    pub fn is_powervr(&self) -> bool {
+        matches_powervr(&self.name, &self.driver, &self.driver_info)
     }
 
     /// Why this adapter runs in weak-GPU mode, if it does (before the
     /// RUSTUDIO_LOWEND override).
     pub fn weak_reason(&self) -> Option<String> {
-        #[cfg(target_os = "ios")]
+        if self.device_type == wgpu::DeviceType::Cpu {
+            return Some("software adapter".into());
+        }
+        if self.backend == wgpu::Backend::Gl {
+            return Some("OpenGL backend".into());
+        }
+        if self.is_powervr() {
+            return Some("PowerVR mobile GPU".into());
+        }
+        if low_end_mobile_gpu(&self.name) {
+            return Some(format!("low-end mobile GPU ({})", self.name));
+        }
+        if let Some(mb) = android_low_ram_mb() {
+            return Some(format!("low system RAM ({mb} MB)"));
+        }
+        if old_intel(self.vendor, &self.name) {
+            return Some("pre-Skylake Intel graphics".into());
+        }
+        if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+            || self.limits.max_texture_dimension_2d < 8192
         {
-            return Some("iOS unified memory budget".into());
+            return Some(format!(
+                "downlevel limits ({} sampled textures per stage, {} px textures)",
+                self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
+            ));
         }
-        #[cfg(target_os = "android")]
-        {
-            return Some(format!("Android mobile GPU ({})", self.name));
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            #[cfg(target_arch = "wasm32")]
-            if rustudio_core::rustudio_settings::mobile_ui() {
-                return Some("mobile browser memory budget".into());
-            }
-            #[cfg(target_arch = "wasm32")]
-            if web_constrained_gpu() {
-                return Some("constrained mobile/console web GPU".into());
-            }
-            if self.device_type == wgpu::DeviceType::Cpu {
-                return Some("software adapter".into());
-            }
-            if self.backend == wgpu::Backend::Gl {
-                return Some("OpenGL backend".into());
-            }
-            if old_intel(self.vendor, &self.name) {
-                return Some("pre-Skylake Intel graphics".into());
-            }
-            if self.device_type == wgpu::DeviceType::IntegratedGpu
-                && !is_apple_silicon(self.vendor, self.backend, &self.name)
-            {
-                return Some(format!("integrated GPU ({})", self.name));
-            }
-            if self.is_low_vram() {
-                return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
-            }
-            if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
-                || self.limits.max_texture_dimension_2d < 8192
-            {
-                return Some(format!(
-                    "downlevel limits ({} sampled textures per stage, {} px textures)",
-                    self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
-                ));
-            }
-            None
-        }
-    }
-}
-
-fn is_apple_silicon(vendor: u32, backend: wgpu::Backend, name: &str) -> bool {
-    vendor == 0x106b
-        || (backend == wgpu::Backend::Metal
-            && name.to_ascii_lowercase().starts_with("apple"))
-}
-
-pub(crate) fn texture_vram_budget_for(
-    device_type: wgpu::DeviceType,
-    vram_bytes: Option<u64>,
-    weak: bool,
-) -> usize {
-    const MIB: u64 = 1024 * 1024;
-    let bytes = match vram_bytes {
-        Some(v) if device_type == wgpu::DeviceType::DiscreteGpu => {
-            // Keep headroom for GUI/FX textures, render targets, shadow maps,
-            // meshes, pipelines, egui and driver overhead:
-            //   2 GiB MX150 -> 512 MiB parts (+ 256 MiB GUI/FX + 128 MiB mips = 896 MiB)
-            //   4 GiB       -> 1433 MiB parts
-            //  16 GiB       -> 6553 MiB parts
-            let pct = if v <= LOW_VRAM_BYTES { 25 } else { 40 };
-            let share = v * pct / 100;
-            let headroom = v.saturating_sub(1024 * MIB);
-            let floor = if v >= 512 * MIB { 192 * MIB } else { v / 4 };
-            share.min(headroom).max(floor)
-        }
-        Some(v) => (v * 35 / 100).clamp(256 * MIB, 4096 * MIB),
-        None => {
-            #[cfg(target_arch = "wasm32")]
-            {
-                if weak { 96 * MIB } else { 512 * MIB }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if weak { 384 * MIB } else { 2048 * MIB }
-            }
-        }
-    };
-    bytes.min(usize::MAX as u64) as usize
-}
-
-/// GPU memory budget (bytes) for GUI + 3D effect (`egui_texid_Managed`)
-/// textures. `RUSTUDIO_GUI_VRAM_MB=0` disables the cap.
-pub(crate) fn gui_vram_budget_for(
-    device_type: wgpu::DeviceType,
-    vram_bytes: Option<u64>,
-    weak: bool,
-) -> usize {
-    const MIB: u64 = 1024 * 1024;
-    let bytes = match vram_bytes {
-        Some(v) if device_type == wgpu::DeviceType::DiscreteGpu => {
-            // 2 GiB -> 256 MiB, 4 GiB -> 512 MiB, 8 GiB -> 1024 MiB, 16 GiB -> 2048 MiB.
-            (v / 8).clamp(128 * MIB, 2048 * MIB)
-        }
-        Some(v) => (v / 10).clamp(192 * MIB, 2048 * MIB),
-        None => {
-            #[cfg(target_arch = "wasm32")]
-            {
-                if weak { 64 * MIB } else { 256 * MIB }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if weak { 256 * MIB } else { 1024 * MIB }
-            }
-        }
-    };
-    bytes.min(usize::MAX as u64) as usize
-}
-
-/// True when the active adapter is a low-VRAM discrete GPU (<= 3 GiB).
-pub fn is_low_vram_global() -> bool {
-    GLOBAL_LOW_VRAM.load(Ordering::Relaxed)
-}
-
-/// Process-wide GPU memory budget (bytes) for GUI & 3D effect textures.
-pub fn gui_vram_budget() -> usize {
-    if let Ok(v) = std::env::var("RUSTUDIO_GUI_VRAM_MB") {
-        if let Ok(mb) = v.trim().parse::<u64>() {
-            return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
-        }
-    }
-    #[cfg(target_os = "android")]
-    {
-        return android_vram_budgets_for(
-            android_total_ram_bytes(),
-            rustudio_core::android_ffi::low_memory(),
-        )
-        .1;
-    }
-    #[cfg(target_os = "ios")]
-    {
-        return 96 * 1024 * 1024;
-    }
-    #[cfg(target_arch = "wasm32")]
-    if rustudio_core::rustudio_settings::mobile_ui() {
-        return 24 * 1024 * 1024;
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    {
-        let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
-        let vram = (raw > 0).then_some(raw);
-        let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
-            wgpu::DeviceType::DiscreteGpu
-        } else {
-            wgpu::DeviceType::IntegratedGpu
-        };
-        gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
-    }
-}
-
-/// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
-pub fn world_gui_mips_budget() -> usize {
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        // Mobile shares CPU + GPU RAM; sample base textures directly instead of
-        // holding duplicate mipmapped copies.
-        return 0;
-    }
-    #[cfg(target_arch = "wasm32")]
-    if rustudio_core::rustudio_settings::weak_gpu() {
-        // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
-        // process Jetsam limits; skip duplicate mipmapped copies of world GUI /
-        // particle textures and sample the base textures directly instead.
-        return 0;
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    {
-        let b = gui_vram_budget();
-        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+        None
     }
 }
 
@@ -625,6 +205,55 @@ pub fn world_gui_mips_budget() -> usize {
 /// HD 5300-6300 and Iris 5100-6200 Broadwell, Bay Trail's unnumbered "HD
 /// Graphics"): no Vulkan on Windows, DX12 only on old Haswell drivers.
 /// Skylake's HD 5xx and every UHD / Iris Xe / Arc are not old.
+pub fn low_end_mobile_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase().replace("(tm) ", "").replace("(tm)", "");
+    for pat in [
+        "mali-g57 mc1",
+        "mali-g52",
+        "mali-g31",
+        "mali-t8",
+        "adreno 610",
+        "adreno 506",
+        "adreno 508",
+        "adreno 509",
+    ] {
+        if lower.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_meminfo_total_kb(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb);
+        }
+    }
+    None
+}
+
+fn android_low_ram_mb() -> Option<u64> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    static LOW_RAM_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LOW_RAM_MB.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = parse_meminfo_total_kb(&text)?;
+        if kb <= 3_584 * 1024 {
+            Some(kb / 1024)
+        } else {
+            None
+        }
+    })
+}
+
+pub fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    block_on(scope.pop())
+}
+
 pub fn old_intel(vendor: u32, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if vendor != 0x8086 && !lower.contains("intel") {
@@ -685,9 +314,6 @@ pub fn lowend_override() -> Option<bool> {
 /// Decide weak-GPU mode for this device and log it under `rustudio::gpu`.
 /// Returns whether it is on.
 pub fn decide_lowend(caps: &GpuCaps) -> bool {
-    GLOBAL_VRAM_BYTES.store(caps.vram_bytes.unwrap_or(0), Ordering::Relaxed);
-    GLOBAL_LOW_VRAM.store(caps.is_low_vram(), Ordering::Relaxed);
-    GLOBAL_DISCRETE.store(caps.device_type == wgpu::DeviceType::DiscreteGpu, Ordering::Relaxed);
     let reason = caps.weak_reason();
     let forced = lowend_override();
     let on = forced.unwrap_or(reason.is_some());
@@ -698,16 +324,6 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
         (None, Some(r)) => r.clone(),
         (None, None) => "capable GPU".to_string(),
     };
-    if let Some(vram) = caps.vram_bytes {
-        log::info!(
-            target: "rustudio::gpu",
-            "GPU memory: {} MiB (part textures {} MiB, GUI/FX textures {} MiB, FX mips {} MiB)",
-            vram >> 20,
-            caps.texture_vram_budget() >> 20,
-            gui_vram_budget() >> 20,
-            world_gui_mips_budget() >> 20,
-        );
-    }
     if on {
         log::info!(
             target: "rustudio::gpu",
@@ -729,13 +345,6 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
             caps.backend, caps.limits.max_sampled_textures_per_shader_stage
         );
     }
-    if caps.tight_bindings() {
-        log::info!(
-            target: "rustudio::gpu",
-            "tight shader bindings ({:?}, {}): dropping glass refraction, indoor probe, and voxel occupancy textures to stay <= 13 fragment texture units",
-            caps.backend, caps.name
-        );
-    }
     on
 }
 
@@ -753,13 +362,7 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
         wgpu::DeviceType::Other => 3,
         wgpu::DeviceType::Cpu => 4,
     };
-    let api = if info.backend == wgpu::Backend::Vulkan && is_powervr_gpu(&info.name) {
-        2
-    } else if info.backend == wgpu::Backend::Gl {
-        1
-    } else {
-        0
-    };
+    let api = if info.backend == wgpu::Backend::Gl { 1 } else { 0 };
     let soft = if cpu != force_fallback { 1 } else { 0 };
     soft * 100 + api * 10 + device
 }
@@ -783,16 +386,6 @@ pub fn rank_adapters(adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<
         .collect();
     ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
     ranked.into_iter().map(|(_, _, a)| a).collect()
-}
-
-/// OpenGL (`wgpu::Backend::Gl`) serializes every call behind a single
-/// `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`) that panics
-/// after 1 s of contention on Windows WGL ("Could not lock adapter context").
-/// Off-thread `wgpu` work adds context-switch overhead with no parallelism
-/// and risks deadlocking/panicking against slow shader compiles or draws, so
-/// callers keep all `wgpu` calls on the main thread when this is true.
-pub fn single_context_backend(device: &wgpu::Device) -> bool {
-    device.adapter_info().backend == wgpu::Backend::Gl
 }
 
 /// OpenGL: GLSL has no `textureLoad` from depth textures (naga's GLSL
@@ -820,48 +413,18 @@ pub fn depth_sample_type(device: &wgpu::Device) -> wgpu::TextureSampleType {
     }
 }
 
-/// Devices whose uniform buffer binding limit is under 40 KiB (e.g. WebGL2 on
-/// iOS Safari / Apple GPU where `GL_MAX_UNIFORM_BLOCK_SIZE = 16384`) pack
-/// `mat_params` into 960 vec4s (15,360 B): 128 material layers + 32² detile
-/// noise + 32² Wang tile, instead of 2560 vec4s (40,960 B).
-pub fn compact_mat_params(device: &wgpu::Device) -> bool {
-    device.limits().max_uniform_buffer_binding_size < 2560 * 16
-}
-
 /// `src` for this device: unchanged except on OpenGL, where its depth
 /// textures become float ones ([`depth_as_float`]) and each texture keeps
 /// one sampler (GLSL combines them; naga refuses a texture sampled with two
 /// in one entry point): the materials' low-quality sampler (anisotropy 2)
 /// becomes the studs sampler.
 pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
-    let mut out = if depth_loads_as_float(device) { gl_shader(src) } else { src.to_owned() };
-    if device.limits().max_storage_buffers_per_shader_stage == 0 {
-        out = out
-            .replace(
-                "f32(textureNumLevels(sky_tex))",
-                "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
-            )
-            .replace(
-                "f32(textureNumLevels(indoor_tex))",
-                "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
-    }
-    out
+    if depth_loads_as_float(device) { gl_shader(src) } else { src.to_owned() }
 }
 
-/// [`shader_for`]'s OpenGL rewrite: depth textures become float textures,
-/// low-quality material sampling reuses `studs_sampler`, and multisampled
-/// textures / `@builtin(sample_index)` are lowered to single-sample because
-/// OpenGL / WebGL2 devices never use sampled MSAA (`sampled_msaa() == false`)
-/// and WebGL2 contexts often lack `MULTISAMPLED_SHADING`.
+/// [`shader_for`]'s OpenGL rewrite.
 pub fn gl_shader(src: &str) -> String {
-    depth_as_float(src)
-        .replace(", low_material_sampler,", ", studs_sampler,")
-        .replace("texture_multisampled_2d<f32>", "texture_2d<f32>")
-        .replace(", @builtin(sample_index) s: u32", "")
-        .replace("vec2<i32>(p.xy), i32(s)", "vec2<i32>(p.xy), 0")
-        .replace("textureLoad(ssao_depth_ms, pixel, i)", "textureLoad(ssao_depth_ms, pixel, 0)")
-        .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
+    depth_as_float(src).replace(", low_material_sampler,", ", studs_sampler,")
 }
 
 /// Rewrite WGSL's depth textures as float textures: `texture_depth_2d` ->
@@ -935,36 +498,6 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-/// Pop a wgpu error scope without deadlocking `BrowserWebGpu`.
-///
-/// On native backends and WebGL2 (`wgpu-core`), `scope.pop()` resolves on the
-/// first poll. On `BrowserWebGpu`, `GPUDevice.popErrorScope()` returns a JS
-/// Promise that cannot resolve while the main thread blocks, so we hand pending
-/// scopes to `spawn_local` and log any error asynchronously.
-pub fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        block_on(scope.pop())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        use std::future::Future as _;
-        let mut fut = Box::pin(scope.pop());
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(err) => err,
-            std::task::Poll::Pending => {
-                rustudio_core::task::spawn_local(async move {
-                    if let Some(err) = fut.await {
-                        log::error!("wgpu async error scope: {err}");
-                    }
-                });
-                None
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,14 +526,6 @@ mod tests {
         assert!(out.contains("var depth_tex: texture_2d<f32>;"));
         assert!(out.contains("var ms: texture_multisampled_2d<f32>;"));
         assert!(out.contains("textureLoad(depth_tex, p, 0).x + textureLoad( ms, max(p, vec2<i32>(0)), i32(1)).x + textureLoad(other, p, 0).x;"), "{out}");
-    }
-
-    #[test]
-    fn gl_shader_strips_multisampled_shading() {
-        let out = gl_shader(include_str!("shader.wgsl"));
-        assert!(!out.contains("sample_index"), "gl_shader left @builtin(sample_index) in WGSL");
-        assert!(!out.contains("texture_multisampled_2d"), "gl_shader left texture_multisampled_2d in WGSL");
-        assert!(!out.contains("texture_depth_multisampled_2d"), "gl_shader left texture_depth_multisampled_2d in WGSL");
     }
 
     #[test]
@@ -1044,226 +569,158 @@ mod tests {
     }
 
     #[test]
-    fn low_vram_discrete_triggers_weak_mode_and_tight_budget() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const MIB: usize = 1024 * 1024;
-        let mx150 = GpuCaps {
-            name: "NVIDIA GeForce MX150".into(),
-            vendor: 0x10de,
-            backend: wgpu::Backend::Vulkan,
-            device_type: wgpu::DeviceType::DiscreteGpu,
-            limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: FULL_SAMPLED_TEXTURES,
-                max_texture_dimension_2d: 8192,
-                ..wgpu::Limits::default()
-            },
-            features: wgpu::Features::empty(),
-            downlevel: wgpu::DownlevelFlags::compliant(),
-            r8_storage: true,
-            vram_bytes: Some(2 * GIB),
+    fn mali_g52_vulkan_is_not_forced_weak_and_limits_fit() {
+        // Typical ARM Mali-G52 MC2 Vulkan 1.1 limits: 8192 2D textures, >= 24 sampled textures.
+        let mali_limits = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 128,
+            max_texture_dimension_2d: 8192,
+            ..wgpu::Limits::default()
         };
-        assert!(mx150.is_low_vram());
-        assert!(mx150.weak_reason().unwrap().contains("low VRAM"));
-        assert_eq!(mx150.initial_texture_max_dim(), 512);
-        let b2 = texture_vram_budget_for(mx150.device_type, mx150.vram_bytes, true);
-        assert!(b2 >= 384 * MIB && b2 <= 600 * MIB, "unexpected 2 GiB part budget: {b2}");
-        let g2 = gui_vram_budget_for(mx150.device_type, mx150.vram_bytes, true);
-        assert_eq!(g2, 256 * MIB);
+        let asked = required_limits(&mali_limits);
+        assert!(asked.check_limits(&mali_limits));
+        assert_eq!(asked.max_sampled_textures_per_shader_stage, FULL_SAMPLED_TEXTURES);
+        assert_eq!(asked.max_texture_dimension_2d, 8192);
 
-        let rx9070 = GpuCaps { vram_bytes: Some(16 * GIB), ..mx150.clone() };
-        assert!(!rx9070.is_low_vram());
-        assert!(rx9070.weak_reason().is_none());
-        assert_eq!(rx9070.initial_texture_max_dim(), u32::MAX);
-        assert!(texture_vram_budget_for(rx9070.device_type, rx9070.vram_bytes, false) > 4096 * MIB);
-    }
-
-    #[test]
-    fn integrated_gpu_triggers_weak_mode_even_with_shared_memory() {
-        const MIB: u64 = 1024 * 1024;
-        let renoir = GpuCaps {
-            name: "AMD Radeon Graphics (RADV RENOIR)".into(),
-            vendor: 0x1002,
+        let caps = GpuCaps {
+            name: "Mali-G52 MC2".into(),
+            vendor: 0x13b5,
             backend: wgpu::Backend::Vulkan,
+            driver: "ARM".into(),
+            driver_info: "Vulkan 1.1.191".into(),
             device_type: wgpu::DeviceType::IntegratedGpu,
-            limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: FULL_SAMPLED_TEXTURES,
-                max_texture_dimension_2d: 8192,
-                ..wgpu::Limits::default()
-            },
+            limits: asked,
             features: wgpu::Features::empty(),
             downlevel: wgpu::DownlevelFlags::compliant(),
-            r8_storage: true,
-            vram_bytes: Some(5619 * MIB),
+            r8_storage: false,
+            hdr_float_rt: true,
+            r16_float_rt: true,
         };
-        assert!(!renoir.is_low_vram());
-        let reason = renoir.weak_reason().expect("integrated GPU should trigger weak-GPU mode");
-        assert!(reason.contains("integrated GPU"), "{reason}");
-        assert_eq!(renoir.initial_texture_max_dim(), u32::MAX);
-
-        // Apple Silicon Macs report IntegratedGpu on Metal (vendor 0x106b or 0)
-        // and should keep full quality by default.
-        let apple_m3 = GpuCaps {
-            name: "Apple M3 Max".into(),
-            vendor: 0x106b,
-            backend: wgpu::Backend::Metal,
-            vram_bytes: Some(24 * 1024 * MIB),
-            ..renoir.clone()
-        };
-        assert!(apple_m3.weak_reason().is_none());
-        let apple_m1_zero_vendor = GpuCaps {
-            name: "Apple M1".into(),
-            vendor: 0,
-            backend: wgpu::Backend::Metal,
-            vram_bytes: Some(10 * 1024 * MIB),
-            ..renoir
-        };
-        assert!(apple_m1_zero_vendor.weak_reason().is_none());
+        assert_eq!(caps.driver, "ARM");
+        assert_eq!(caps.driver_info, "Vulkan 1.1.191");
+        assert!(caps.weak_reason().is_some_and(|r| r.contains("low-end mobile GPU")));
+        assert!(!caps.is_powervr());
+        assert!(!caps.reduced_bindings());
+        assert!(caps.sampled_msaa());
+        assert!(caps.storage_lights());
+        assert!(caps.compute());
     }
 
     #[test]
-    fn mobile_gpu_renderer_detection() {
-        let linux_desktop_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36";
-        let win_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36";
+    fn powervr_ge8320_and_rogue_classified_weak_and_safe() {
+        // HONOR X5b (MediaTek Helio G36 / PowerVR Rogue GE8320) on Android GLES 3.2:
+        // 16384 B uniform block limit, 16 sampled textures per stage, no compute.
+        let mut pvr_gl_limits = wgpu::Limits::downlevel_webgl2_defaults();
+        pvr_gl_limits.max_uniform_buffer_binding_size = 16_384;
+        pvr_gl_limits.max_sampled_textures_per_shader_stage = 16;
+        let asked_gl = required_limits(&pvr_gl_limits);
+        assert!(asked_gl.check_limits(&pvr_gl_limits));
+        assert_eq!(asked_gl.max_uniform_buffer_binding_size, 16_384);
 
-        assert!(is_mobile_gpu_renderer("ANGLE (Qualcomm, Adreno (TM) 610, OpenGL ES 3.2)", linux_desktop_ua));
-        assert!(is_mobile_gpu_renderer("Adreno (TM) 740", linux_desktop_ua));
-        assert!(is_mobile_gpu_renderer("ANGLE (ARM, Mali-G710, OpenGL ES 3.2)", linux_desktop_ua));
-        assert!(is_mobile_gpu_renderer("ANGLE (ARM, Immortalis-G720, OpenGL ES 3.2)", linux_desktop_ua));
-        assert!(is_mobile_gpu_renderer("PowerVR Rogue GE8320", linux_desktop_ua));
-        assert!(is_mobile_gpu_renderer("ANGLE (Samsung, Samsung Xclipse 920, OpenGL ES 3.2)", linux_desktop_ua));
-
-        assert!(!is_mobile_gpu_renderer(
-            "ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU (0x00000000) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-            win_ua,
-        ));
-        assert!(!is_mobile_gpu_renderer("ANGLE (AMD, AMD Radeon RX 9070, OpenGL 4.6)", linux_desktop_ua));
-        assert!(!is_mobile_gpu_renderer("none", linux_desktop_ua));
-        assert!(!is_mobile_gpu_renderer("webgl2", linux_desktop_ua));
-    }
-
-    #[test]
-    fn powervr_gles_triggers_tight_bindings() {
-        let pvr = GpuCaps {
-            name: "ANGLE (Imagination Technologies, PowerVR Rogue GE8320, OpenGL ES 3.2)".into(),
-            vendor: 0,
+        let pvr_gl = GpuCaps {
+            name: "PowerVR Rogue GE8320".into(),
+            vendor: 0x1010,
             backend: wgpu::Backend::Gl,
-            device_type: wgpu::DeviceType::Other,
-            limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: 16,
-                ..wgpu::Limits::downlevel_webgl2_defaults()
-            },
+            driver: "Imagination Technologies".into(),
+            driver_info: "OpenGL ES 3.2 build 1.13@5776728".into(),
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            limits: asked_gl,
             features: wgpu::Features::empty(),
             downlevel: wgpu::DownlevelFlags::empty(),
             r8_storage: false,
-            vram_bytes: None,
+            hdr_float_rt: false,
+            r16_float_rt: false,
         };
-        assert!(pvr.reduced_bindings());
-        assert!(pvr.tight_bindings());
+        assert!(pvr_gl.is_powervr());
+        assert!(pvr_gl.weak_reason().is_some());
+        assert!(pvr_gl.reduced_bindings());
+        assert!(!pvr_gl.sampled_msaa());
+        assert!(!pvr_gl.storage_lights());
+        assert!(pvr_gl.compact_mat_params());
+        assert!(!pvr_gl.compute());
+        assert!(!pvr_gl.hdr_float_rt);
+        assert!(!pvr_gl.r16_float_rt);
 
-        let mali = GpuCaps {
-            name: "ANGLE (ARM, Mali-G57 MC2, OpenGL ES 3.2)".into(),
-            ..pvr.clone()
-        };
-        assert!(mali.reduced_bindings());
-        assert!(!mali.tight_bindings());
+        // Even if a vendor driver exposes Vulkan or omits "PowerVR" / "Rogue" and only reports "GE8320" / "BXM-8-256",
+        // PowerVR must still be classified as weak mobile GPU with compute disabled.
+        for name in ["PowerVR Rogue GE8320", "IMG GE8320", "GE8300", "IMG BXM-8-256"] {
+            let pvr_vk = GpuCaps {
+                name: name.into(),
+                vendor: 0x1010,
+                backend: wgpu::Backend::Vulkan,
+                driver: String::new(),
+                driver_info: String::new(),
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                limits: wgpu::Limits::default(),
+                features: wgpu::Features::empty(),
+                downlevel: wgpu::DownlevelFlags::compliant(),
+                r8_storage: false,
+                hdr_float_rt: true,
+                r16_float_rt: true,
+            };
+            assert!(pvr_vk.is_powervr(), "{name} should be detected as PowerVR");
+            assert_eq!(pvr_vk.weak_reason().as_deref(), Some("PowerVR mobile GPU"), "{name} weak_reason");
+            assert!(!pvr_vk.compute(), "{name} should disable compute shaders");
+        }
     }
 
     #[test]
-    fn depth_prepass_disabled_on_mali_and_gles() {
-        let base = GpuCaps {
+    fn gles3_fallback_software_and_downlevel_limits_detected() {
+        let gles3_limits = wgpu::Limits::downlevel_webgl2_defaults();
+        let asked_gl = required_limits(&gles3_limits);
+        assert!(asked_gl.check_limits(&gles3_limits));
+
+        let gl_caps = GpuCaps {
             name: "Mali-G52 MC2".into(),
-            vendor: 0x13B5,
-            backend: wgpu::Backend::Vulkan,
-            device_type: wgpu::DeviceType::IntegratedGpu,
-            limits: wgpu::Limits::default(),
-            features: wgpu::Features::empty(),
-            downlevel: wgpu::DownlevelFlags::all(),
-            r8_storage: true,
-            vram_bytes: None,
-        };
-        assert!(!base.use_depth_prepass());
-
-        let gl_desktop = GpuCaps {
-            name: "AMD Radeon RX 9070".into(),
+            vendor: 0x13b5,
             backend: wgpu::Backend::Gl,
-            device_type: wgpu::DeviceType::DiscreteGpu,
-            ..base.clone()
-        };
-        assert!(!gl_desktop.use_depth_prepass());
-
-        let vk_desktop = GpuCaps {
-            name: "AMD Radeon RX 9070".into(),
-            backend: wgpu::Backend::Vulkan,
-            device_type: wgpu::DeviceType::DiscreteGpu,
-            ..base
-        };
-        assert!(vk_desktop.use_depth_prepass());
-    }
-
-    #[test]
-    fn android_vram_budgets_scale_for_3gb_budget_vs_12gb_flagship() {
-        const MIB: usize = 1024 * 1024;
-        const GIB: u64 = 1024 * 1024 * 1024;
-
-        let meminfo_3gb = "MemTotal:        2987652 kB\nMemFree:          412000 kB\n";
-        let meminfo_12gb = "MemTotal:       11894272 kB\nMemFree:         4120000 kB\n";
-        let ram_3gb = parse_meminfo_total_bytes(meminfo_3gb).expect("3 GB meminfo");
-        let ram_12gb = parse_meminfo_total_bytes(meminfo_12gb).expect("12 GB meminfo");
-        assert!(ram_3gb < 4 * GIB);
-        assert!(ram_12gb > 6 * GIB);
-
-        // 3 GB budget Android (e.g. Poco C71) -> (64 MiB, 32 MiB)
-        assert_eq!(android_vram_budgets_for(Some(ram_3gb), false), (64 * MIB, 32 * MIB));
-        // 4 GiB boundary -> (64 MiB, 32 MiB)
-        assert_eq!(android_vram_budgets_for(Some(4 * GIB), false), (64 * MIB, 32 * MIB));
-        // 6 GiB mid-range -> (128 MiB, 64 MiB)
-        assert_eq!(android_vram_budgets_for(Some(6 * GIB), false), (128 * MIB, 64 * MIB));
-        // 12 GB flagship -> (160 MiB, 96 MiB)
-        assert_eq!(android_vram_budgets_for(Some(ram_12gb), false), (160 * MIB, 96 * MIB));
-        // OS low_memory override forces budget tier even on 12 GB device
-        assert_eq!(android_vram_budgets_for(Some(ram_12gb), true), (64 * MIB, 32 * MIB));
-        // Unknown total RAM -> conservative middle ground (96 MiB, 48 MiB)
-        assert_eq!(android_vram_budgets_for(None, false), (96 * MIB, 48 * MIB));
-    }
-
-    #[test]
-    fn powervr_vulkan_demoted_behind_gles_and_uses_tight_bindings() {
-        use wgpu::{Backend as B, DeviceType as D};
-        let pvr_vk = info("PowerVR Rogue GE8320", B::Vulkan, D::IntegratedGpu);
-        let pvr_gl = info("PowerVR Rogue GE8320", B::Gl, D::IntegratedGpu);
-        let sw = info("llvmpipe", B::Vulkan, D::Cpu);
-        assert!(adapter_rank(&pvr_gl, false) < adapter_rank(&pvr_vk, false));
-        assert!(adapter_rank(&pvr_vk, false) < adapter_rank(&sw, false));
-        assert!(is_powervr_gpu("PowerVR Rogue GE8320"));
-        assert!(is_powervr_gpu("Imagination GE8300"));
-        assert!(!is_powervr_gpu("Mali-G57 MC2"));
-
-        let vk_limits = wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 16,
-            ..wgpu::Limits::downlevel_defaults()
-        };
-        assert!(skip_pipeline_cache(&pvr_vk, &vk_limits));
-        assert!(!skip_pipeline_cache(&pvr_gl, &vk_limits));
-
-        let pvr_vk_caps = GpuCaps {
-            name: "PowerVR Rogue GE8320".into(),
-            vendor: 0x1010,
-            backend: wgpu::Backend::Vulkan,
+            driver: "ARM".into(),
+            driver_info: "OpenGL ES 3.2".into(),
             device_type: wgpu::DeviceType::IntegratedGpu,
-            limits: vk_limits.clone(),
+            limits: asked_gl,
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::empty(),
+            r8_storage: false,
+            hdr_float_rt: true,
+            r16_float_rt: true,
+        };
+        assert_eq!(gl_caps.weak_reason().as_deref(), Some("OpenGL backend"));
+        assert!(gl_caps.reduced_bindings());
+        assert!(!gl_caps.sampled_msaa());
+
+        let cpu_caps = GpuCaps {
+            name: "llvmpipe".into(),
+            vendor: 0,
+            backend: wgpu::Backend::Vulkan,
+            driver: "Mesa".into(),
+            driver_info: String::new(),
+            device_type: wgpu::DeviceType::Cpu,
+            limits: wgpu::Limits::default(),
             features: wgpu::Features::empty(),
             downlevel: wgpu::DownlevelFlags::compliant(),
             r8_storage: false,
-            vram_bytes: None,
+            hdr_float_rt: true,
+            r16_float_rt: true,
         };
-        assert!(pvr_vk_caps.tight_bindings());
+        assert_eq!(cpu_caps.weak_reason().as_deref(), Some("software adapter"));
 
-        let low_vk_caps = GpuCaps {
-            name: "Mali-G52".into(),
+        let downlevel_vk = GpuCaps {
+            name: "Mali-G78".into(),
+            vendor: 0x13b5,
             backend: wgpu::Backend::Vulkan,
-            limits: vk_limits,
-            ..pvr_vk_caps
+            driver: "ARM".into(),
+            driver_info: String::new(),
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 16,
+                max_texture_dimension_2d: 4096,
+                ..wgpu::Limits::downlevel_defaults()
+            },
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::compliant(),
+            r8_storage: false,
+            hdr_float_rt: true,
+            r16_float_rt: true,
         };
-        assert!(low_vk_caps.tight_bindings());
+        assert!(downlevel_vk.weak_reason().is_some_and(|r| r.contains("downlevel limits")));
     }
 }

@@ -131,12 +131,9 @@ pub fn keep_play_layout(old: &HashMap<Ref, GuiBox>, new: &mut HashMap<Ref, GuiBo
 struct RegSlot {
     key: &'static str,
     state: String,
-    /// Optional key into `crate::panels::PLACEMENTS` (used by Studio-panel
-    /// modular plugins such as Animation Editor so they dock in Studio's exact
-    /// slot rather than the generic third-party plugin strip).
-    placement_key: Option<&'static str>,
     title: String,
     float: [f32; 2],
+    min_size: [f32; 2],
 }
 
 #[derive(Default)]
@@ -181,24 +178,13 @@ pub fn slot_key(n: u32) -> &'static str {
     reg().slots.get(n as usize).map(|s| s.key).unwrap_or("plugin:")
 }
 
-/// A plugin panel key's static form, InitialDockState name, and optional
-/// Studio `PLACEMENTS` override key.
-pub fn slot_placement(key: &str) -> Option<(&'static str, String, Option<&'static str>)> {
+/// A plugin panel key's static form and InitialDockState name.
+pub fn slot_placement(key: &str) -> Option<(&'static str, String)> {
     if !key.starts_with(KEY_PREFIX) {
         return None;
     }
     let r = reg();
-    r.slots
-        .iter()
-        .find(|s| s.key == key)
-        .map(|s| (s.key, s.state.clone(), s.placement_key))
-}
-
-/// True when `tab` is a `Tab::Plugin(_)` backed by a Studio `PLACEMENTS` row
-/// (e.g. a modular native/bundled Studio tool like Animation Editor).
-pub fn is_studio_placed_plugin_tab(tab: &Tab) -> bool {
-    let Tab::Plugin(n) = tab else { return false };
-    reg().slots.get(*n as usize).is_some_and(|s| s.placement_key.is_some())
+    r.slots.iter().find(|s| s.key == key).map(|s| (s.key, s.state.clone()))
 }
 
 /// A panel window's title when it holds a plugin widget (its key starts
@@ -240,35 +226,13 @@ pub fn float_size(tab: &Tab) -> Option<[f32; 2]> {
     reg()
         .slots
         .get(*n as usize)
-        .filter(|s| s.placement_key.is_none() && s.state == "Float")
+        .filter(|s| s.state == "Float")
         .map(|s| {
             let c = float_client(s.float[0], s.float[1]);
-            [c[0] + WINDOW_FRAME[0], c[1] + WINDOW_FRAME[1]]
+            let w = c[0].max(s.min_size[0]);
+            let h = c[1].max(s.min_size[1]);
+            [w + WINDOW_FRAME[0], h + WINDOW_FRAME[1]]
         })
-}
-
-/// Maps a Rustudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
-/// in `crate::panels::PLACEMENTS` (from `STUDIO-PANELS.md`) so it docks in the
-/// same slot/side as real Roblox Studio rather than the generic third-party
-/// plugin strip. Returns `None` for plugins that should float via their own
-/// `DockWidgetPluginGuiInfo` (e.g. `WindControl`, `PivotEditor`).
-pub(crate) fn studio_plugin_placement_key(plugin_name: &str) -> Option<&'static str> {
-    match plugin_name {
-        "rustudio_TagEditor" => Some("tag_editor"),
-        "rustudio_CollisionGroups" => Some("collision_groups"),
-        "rustudio_StyleEditor" => Some("style_editor"),
-        "rustudio_PathEditor" => Some("path_editor"),
-        "rustudio_EventEmulator" => Some("event_emulator"),
-        "rustudio_AlignmentTool" => Some("align"),
-        "rustudio_FindInPlace" => Some("find_in_place"),
-        "rustudio_LocalizationTools" => Some("localization_tools"),
-        "rustudio_PlayerEmulator" => Some("player_emulator"),
-        "rustudio_MaterialManager" => Some("material_manager"),
-        "rustudio_AudioDiscovery" => Some("audio_discovery"),
-        "rustudio_TextureViewer" => Some("texture_viewer"),
-        "rustudio_ObjectBrowser" => Some("object_browser"),
-        _ => None,
-    }
 }
 
 /// The mouse over widget `r` in its pixels (0, 0 when not over it, as
@@ -278,29 +242,13 @@ pub fn live(r: Ref) -> Live {
 }
 
 /// What Studio restores for widget `key` (`edit_<plugin>_<id>`): Some(the
-/// saved Enabled) when a docked panel of it was saved last session (or updated
-/// earlier in this session before switching places).
+/// saved Enabled) when a docked panel of it was saved last session.
 pub fn restored(key: &str) -> Option<bool> {
-    restored_for_ui(key, rustudio_core::rustudio_settings::mobile_ui())
-}
-
-fn restored_for_ui(key: &str, mobile_ui: bool) -> Option<bool> {
-    // Mobile UI has no dock — plugin widgets render as stacked floating windows
-    // over the 3D viewport, and bundled Studio panels (`rustudio_*`) are hidden
-    // from Mobile's Plugins drawer. Never auto-restore desktop bundled Studio
-    // panels on Mobile UI (also self-heals previously poisoned widget layouts).
-    if mobile_ui && key.starts_with("edit_rustudio_") {
-        return None;
-    }
     let mut r = reg();
     if r.saved.is_none() {
         r.saved = Some(load_saved());
     }
-    r.now
-        .get(key)
-        .or_else(|| r.saved.as_ref().and_then(|m| m.get(key)))
-        .filter(|s| s.docked)
-        .map(|s| s.enabled)
+    r.saved.as_ref().and_then(|m| m.get(key)).filter(|s| s.docked).map(|s| s.enabled)
 }
 
 /// A new widget's content size before its panel is laid out: a Float's
@@ -332,21 +280,29 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn load_saved() -> HashMap<String, Saved> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return crate::plugin_store::web_fs::local_storage_get("rustudio.plugin_layout.v1")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
+    let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
+        return HashMap::new();
+    };
+    let text = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            crate::plugin_host::settings::push_warning(format!(
+                "Could not read plugin widget layout {}: {e}; using defaults",
+                p.display()
+            ));
             return HashMap::new();
-        };
-        std::fs::read_to_string(p)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::plugin_host::settings::push_warning(format!(
+                "Plugin widget layout {} is corrupt ({e}); recovering with defaults",
+                p.display()
+            ));
+            HashMap::new()
+        }
     }
 }
 
@@ -354,36 +310,23 @@ fn load_saved() -> HashMap<String, Saved> {
 /// layout.json); None for test runs.
 static PERSIST: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Writes this session's widget states (Studio: at a graceful exit).
+/// Atomically writes this session's widget states (both on state change and at exit)
+/// so sudden shutdowns never corrupt `plugin_widgets.json`.
 pub fn save_layout() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let r = reg();
-        let mut all = r.saved.clone().unwrap_or_else(load_saved);
-        for (k, v) in &r.now {
-            all.insert(k.clone(), v.clone());
-        }
-        if let Ok(s) = serde_json::to_string(&all) {
-            let _ = crate::plugin_store::web_fs::local_storage_set("rustudio.plugin_layout.v1", &s);
-        }
+    let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
         return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
-            return;
-        };
-        let r = reg();
+    };
+    let all = {
+        let mut r = reg();
         let mut all = r.saved.clone().unwrap_or_else(load_saved);
         for (k, v) in &r.now {
             all.insert(k.clone(), v.clone());
         }
-        if let Ok(s) = serde_json::to_string_pretty(&all) {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(p, s);
-        }
+        r.saved = Some(all.clone());
+        all
+    };
+    if let Ok(s) = serde_json::to_string_pretty(&all) {
+        let _ = crate::plugin_host::settings::write_atomic(&p, s.as_bytes());
     }
 }
 
@@ -391,15 +334,11 @@ pub fn save_layout() {
 
 /// One widget panel (`Tab::Plugin(n)`, n = index).
 struct Slot {
-    /// `edit_<plugin>_<id>` (`PlayServer_…` / `PlayClient_…` for Play's copies,
-    /// `native_<plugin>_<id>` for modular native Rust plugins).
+    /// `edit_<plugin>_<id>` (`PlayServer_…` / `PlayClient_…` for Play's copies).
     key: String,
     /// The DataModel (and VM) the widget lives in.
     at: Where,
     r: Ref,
-    /// Set when this slot is rendered by a modular Rust [`super::native::NativePlugin`]
-    /// rather than a Luau `DockWidgetPluginGui`.
-    native_id: Option<&'static str>,
     plugin: Option<PluginId>,
     state: String,
     gui: Gui,
@@ -463,8 +402,6 @@ enum In {
     MouseDragEnter(Vec<Ref>),
     /// MouseService.MouseEnterStudioViewport (true) / MouseLeaveStudioViewport.
     ViewportHover(bool),
-    /// UserInputService.WindowFocused (true) / WindowFocusReleased (false).
-    UisWindowFocus(bool),
 }
 
 /// The pointer over the edit viewport this frame (for PluginMouse, Mouse
@@ -473,7 +410,6 @@ enum In {
 struct ViewIn {
     rect: Option<Rect>,
     xy: Option<[f32; 2]>,
-    mouse_buttons: [bool; 3],
     ray: (glam::Vec3, glam::Vec3),
     hit: Option<(Ref, glam::Vec3)>,
 }
@@ -502,14 +438,13 @@ pub struct PluginUi {
     xdrag_over: Option<Ref>,
     xdrag_dead: bool,
     /// Buttons held over the viewport (the PluginMouse's Button1Up etc.).
-    view_buttons: [bool; 2],
-    /// The left button went down over the viewport (UserInputService
-    /// InputBegan): its InputEnded comes even when it is let go outside
-    /// the view, or a UIEditor drag never finishes.
-    uis_left_held: bool,
+    pub(crate) view_buttons: [bool; 2],
+    cached_adorn_hit: Option<(u64, [f32; 2], bool, bool)>,
+    cached_plugin_pick: Option<(u64, u64, [f32; 2], Option<Ref>, Option<(Ref, glam::Vec3)>)>,
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
-    layout_sent: HashMap<Ref, GuiBox>,
+    layout_sent_sig: (usize, u64, u64),
+    layout_sources_sig: u64,
     ui_rev_seen: u64,
     had_play: bool,
     /// workspace.CurrentCamera as last written from the editor's view
@@ -531,37 +466,98 @@ pub struct PluginUi {
     /// active plugin's mouse): its release is not the editor's click, even
     /// when the plugin hands the tool back in between (Model Reflect).
     pub press_taken: bool,
-    /// True while the active touch/pointer drag started on a plugin's 3D
-    /// `Handles`/`ArcHandles` adorn or a `CoreGui` interactive control (locks
-    /// mobile camera orbit while dragging Eclipse Animator / plugin handles,
-    /// without blocking empty-sky orbit when a plugin has `PluginMouse` active).
-    pub adorn_or_gui_taken: bool,
-    /// Last OS window focus state seen by the edit viewport (to fire
-    /// `UserInputService.WindowFocused` / `WindowFocusReleased`).
-    os_focused: Option<bool>,
-    /// True after a `DockWidgetPluginGui` fired `WindowFocusReleased` so the
-    /// 3D viewport re-emits `UserInputService.WindowFocused` when active again.
-    need_viewport_refocus: bool,
     /// `plugin-widget:…` actions waiting for a freshly awakened deferred plugin
     /// to finish creating its DockWidgetPluginGui slot.
     pending_widget_actions: Vec<(String, u8)>,
+    /// Events deferred by 1 frame so quick taps don't collapse `Button1Down` +
+    /// `Button1Up` (and paired `Uis(End, MouseButton1)`) into the same tick.
+    next_frame_queue: Vec<In>,
+    /// True while a quick-tap `Button1Up` / `Uis(End, MouseButton1)` is queued
+    /// in `next_frame_queue`, preventing the out-of-viewport release fallback
+    /// from emitting a duplicate release on the next frame.
+    deferred_b1_up_pending: bool,
+    /// Last non-`None` pointer position (used right after touch `PointerGone`
+    /// so `GetRelativeMousePosition()` still resolves the tap location).
+    last_pointer_pos: Option<Pos2>,
+    /// Whether `self.core.focus` currently points to a visible, on-screen,
+    /// user-editable TextBox (false for hidden shortcut-capture sinks).
+    core_text_focus_visible: bool,
+    /// Set centrally in `plugin_ui_note_open` when Android's soft keyboard
+    /// releases a TextBox, consumed by `plugin_widget_ui` to surrender egui focus.
+    last_mouse_moved: bool,
+    #[cfg(target_os = "android")]
+    surrender_widget_focus: bool,
 }
 
 impl PluginUi {
-    /// A plugin GUI's TextBox has the keyboard (the editor's shortcuts and
-    /// camera keys leave it alone).
-    pub fn has_text_focus(&self) -> bool {
-        self.text_focus.is_some() || self.core.focus.is_some()
+    pub fn has_queued_input(&self) -> bool { !self.queue.is_empty() || !self.next_frame_queue.is_empty() }
+
+    /// A visible, user-editable plugin GUI TextBox has the keyboard (the editor's
+    /// shortcuts, camera keys, and Android soft keyboard follow this). Hidden
+    /// shortcut-capture TextBoxes (e.g. 1x1 transparent focus sinks) return false
+    /// while still receiving hardware keyboard events inside their Gui.
+    pub fn sync_camera_fov(&mut self, fov: f32) {
+        if let Some(sent) = self.cam_sent.as_mut() {
+            sent.2 = fov;
+        }
     }
 
-    /// True when the primary mouse/touch button is currently held on the
-    /// 3D viewport for an active plugin (`PluginMouse.Button1Down`).
-    pub fn view_primary_down(&self) -> bool {
-        self.view_buttons[0]
+    pub fn has_text_focus(&self) -> bool {
+        self.text_focus.is_some() || (self.core.focus.is_some() && self.core_text_focus_visible)
+    }
+
+    /// True when the pointer is over an interactive CoreGui object (Active, button, TextBox, etc.).
+    pub(crate) fn core_world_batches(&self) -> &[rustudio_render::world_gui::GuiBatch] {
+        &self.core.world_batches
+    }
+
+    pub(crate) fn core_pointer_over_sink(&self) -> bool {
+        self.core.pointer_over_sink()
+    }
+
+    /// True when a scroll wheel at `p` lands on a CoreGui object that consumes scroll/pointer input.
+    pub(crate) fn core_sinks_wheel_at(&self, p: Pos2) -> bool {
+        self.core.sinks_wheel_at(p)
+    }
+
+    /// True when `pos` lands on an interactive or opaque CoreGui plugin UI element.
+    pub(crate) fn core_pointer_over_interactive_or_opaque(&self, pos: egui::Pos2) -> bool {
+        self.core.has_interactive_or_opaque_core_at(pos)
+    }
+
+    /// Screen-space rects of interactive/draggable CoreGui controls (title bars,
+    /// sliders, buttons, drag handles) so Android touch drags emit Primary instead
+    /// of orbiting the 3D camera.
+    pub(crate) fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.core_direct_drag_rects(clip_rect)
+    }
+
+    /// Screen-space rects of visible CoreGui ScrollingFrames so Android touch
+    /// swipes scroll plugin lists instead of orbiting the 3D camera.
+    pub(crate) fn core_scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.scrolling_frame_rects(clip_rect)
+    }
+
+    /// Clears local TextBox focus across CoreGui and all plugin widget slots
+    /// (preserving `focus_events` already queued by Android keyboard dismissal).
+    pub fn release_all_text_focus(&mut self) {
+        self.core.clear_local_focus();
+        for s in &mut self.slots {
+            s.gui.clear_local_focus();
+        }
+        self.text_focus = None;
+        self.core_text_focus_visible = false;
+    }
+
+    pub fn clear_textures(&mut self) {
+        self.core.clear_textures();
+        for s in &mut self.slots {
+            s.gui.clear_textures();
+        }
     }
 
     /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
-    /// or Eclipse Animator overlays drawn over the viewport).
+    /// drawn over the viewport).
     pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
         self.core.core_hit_at(p)
     }
@@ -570,35 +566,6 @@ impl PluginUi {
     /// plugin toolbar or button) covers screen point `p`.
     pub fn core_gui_at(&self, p: Pos2) -> bool {
         self.core.core_hit_at(p).is_some()
-    }
-
-    /// True when any visible 3D adornment or `Handles` / `ArcHandles` gizmo
-    /// covers screen point `p`.
-    pub fn core_adornment_at(&self, p: Pos2, slop: f32) -> bool {
-        let touch = slop > 12.0
-            || cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
-        self.core.adornment_at(p, slop) || self.core.hit_test_handle_adorn(p, touch)
-    }
-
-    /// Paints deferred `CoreGui` 2D `ScreenGui` shapes after Studio's 3D
-    /// gizmos and ViewCube have been drawn on the viewport painter.
-    pub fn flush_core_gui(&mut self, painter: &egui::Painter) {
-        self.core.flush_deferred_screen(painter);
-    }
-
-    /// True when screen point `p` lies inside any currently open plugin
-    /// `DockWidgetPluginGui` panel (so Android/iOS `TouchScroll` yields to the
-    /// plugin GUI's own drags and `ScrollingFrame` touch-scrolling).
-    pub fn open_widget_contains(&self, p: Pos2) -> bool {
-        self.slots.iter().any(|s| {
-            s.enabled
-                && (s.open || s.want)
-                && s.native_id.is_none()
-                && s.drawn + 1 >= self.frame
-                && s.rect.is_some_and(|r| r.contains(p))
-        })
     }
 
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
@@ -650,6 +617,62 @@ impl PluginUi {
         }
     }
 
+    /// Resets transient viewport pointer/button state when plugins are idle or Play starts.
+    fn reset_viewport_pointer_state(&mut self) {
+        self.view = ViewIn::default();
+        self.view_buttons = [false; 2];
+        self.deferred_b1_up_pending = false;
+        self.next_frame_queue.clear();
+        self.handle_press = false;
+    }
+
+    /// Reconciles `deferred_b1_up_pending` after processing active-viewport pointer events.
+    /// Any deferred `Button1Up` from the previous frame has already been moved into `queue`
+    /// by `prepare_plugin_ui_flush`, so unless a new tap deferred a release *this* frame,
+    /// the pending flag must clear regardless of whether `primary_down` is currently held.
+    fn reconcile_deferred_b1_up_active(&mut self, defer_b1_up: bool, primary_down: bool) {
+        if self.deferred_b1_up_pending && !defer_b1_up {
+            self.deferred_b1_up_pending = false;
+            if !primary_down {
+                self.view_buttons[0] = false;
+            }
+        }
+    }
+
+    /// Reconciles held viewport buttons when the pointer leaves the viewport, enters
+    /// interactive CoreGui, or the active plugin deactivates. Suppresses a duplicate
+    /// `Button1Up` if one was already deferred from a quick tap, and unconditionally
+    /// clears `deferred_b1_up_pending` so it can never linger into a future press.
+    fn reconcile_viewport_release_outside(
+        &mut self,
+        buttons_down: [bool; 2],
+        pointer_present: bool,
+        prev_xy: Option<[f32; 2]>,
+    ) {
+        for i in 0..2 {
+            if self.view_buttons[i] && !buttons_down[i] {
+                self.view_buttons[i] = false;
+                if i == 0 && std::mem::take(&mut self.deferred_b1_up_pending) {
+                    continue;
+                }
+                self.queue
+                    .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                if !pointer_present {
+                    let last_xy = prev_xy.unwrap_or([0.0, 0.0]);
+                    self.queue.push(In::Uis {
+                        state: "End",
+                        uit: if i == 0 { "MouseButton1" } else { "MouseButton2" },
+                        key: "Unknown".into(),
+                        pos: [last_xy[0], last_xy[1], 0.0],
+                        delta: [0.0; 2],
+                        gp: false,
+                    });
+                }
+            }
+        }
+        self.deferred_b1_up_pending = false;
+    }
+
     /// The input queue of the VM a widget of `at` lives in.
     fn q(&mut self, at: Where) -> &mut Vec<In> {
         match at {
@@ -659,12 +682,10 @@ impl PluginUi {
     }
 }
 
-/// A Gui for plugin GUIs (no top bar inset; programmatic CaptureFocus never
-/// pops the mobile soft keyboard).
+/// A Gui for plugin GUIs (no top bar inset).
 fn plugin_gui() -> Gui {
     let mut g = Gui::default();
     g.input_inset = Some(0.0);
-    g.suppress_script_ime = true;
     g
 }
 
@@ -692,50 +713,9 @@ fn str_prop(d: &Document, r: Ref, name: &str) -> String {
 
 /// Whether widget `r` still has a panel: a widget the plugin destroyed
 /// stays in the DataModel (Lua may still hold it) with no parent, and its
-/// panel goes, as in Studio. Rojo's sync confirmation destroys its enabled
-/// widget when Abort / Accept / × unmounts it; it stayed up, emptied.
+/// panel goes, as in Studio.
 fn widget_alive(d: &Document, r: Ref) -> bool {
     r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-}
-
-/// Maps a Roblox `KeyCode` name to the legacy single-character string delivered
-/// by `PluginMouse.KeyDown` / `PluginMouse.KeyUp` (parity with Roblox Studio's
-/// `KeyCode.Value < 256` ASCII mapping).
-fn plugin_mouse_key_char(name: &str) -> Option<String> {
-    if name.len() == 1 {
-        return Some(name.to_ascii_lowercase());
-    }
-    let ch = match name {
-        "Zero" => "0",
-        "One" => "1",
-        "Two" => "2",
-        "Three" => "3",
-        "Four" => "4",
-        "Five" => "5",
-        "Six" => "6",
-        "Seven" => "7",
-        "Eight" => "8",
-        "Nine" => "9",
-        "Space" => " ",
-        "Return" => "\r",
-        "Tab" => "\t",
-        "Backspace" => "\x08",
-        "Escape" => "\x1b",
-        "Minus" => "-",
-        "Equals" => "=",
-        "LeftBracket" => "[",
-        "RightBracket" => "]",
-        "BackSlash" => "\\",
-        "Semicolon" => ";",
-        "Quote" => "'",
-        "Backquote" => "`",
-        "Comma" => ",",
-        "Period" => ".",
-        "Slash" => "/",
-        "Plus" => "+",
-        _ => return None,
-    };
-    Some(ch.to_string())
 }
 
 fn key_name(k: egui::Key) -> Option<&'static str> {
@@ -820,6 +800,46 @@ fn key_name(k: egui::Key) -> Option<&'static str> {
     })
 }
 
+fn mouse_key_char(name: &str) -> Option<String> {
+    if name.len() == 1 {
+        return Some(name.to_lowercase());
+    }
+    Some(
+        match name {
+            "Zero" => "0",
+            "One" => "1",
+            "Two" => "2",
+            "Three" => "3",
+            "Four" => "4",
+            "Five" => "5",
+            "Six" => "6",
+            "Seven" => "7",
+            "Eight" => "8",
+            "Nine" => "9",
+            "Space" => " ",
+            "Return" => "\r",
+            "Tab" => "\t",
+            "Backspace" => "\x08",
+            "Escape" => "\x1b",
+            "Delete" => "\x7f",
+            "Minus" => "-",
+            "Plus" => "+",
+            "Equals" => "=",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "BackSlash" => "\\",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "LeftBracket" => "[",
+            "RightBracket" => "]",
+            "Backquote" => "`",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 impl Editor {
     fn plugins_on(&self) -> bool {
         !self.plugins.is_idle()
@@ -835,126 +855,22 @@ impl Editor {
         }
     }
 
-    /// All currently wanted plugin dock/floating widget slots for the front
-    /// DataModel (used by Mobile UI to present `DockWidgetPluginGui` panels as
-    /// touch-friendly floating windows).
-    /// Returns the `Tab::Plugin(slot)` index for a loaded modular native plugin
-    /// (e.g. `anim_editor::host::PLUGIN_ID`), if a widget slot is registered.
-    pub fn native_plugin_slot(&self, native_id: &str) -> Option<u32> {
-        self.plugin_ui
-            .slots
-            .iter()
-            .position(|s| s.native_id == Some(native_id))
-            .map(|i| i as u32)
-    }
-
-    pub fn active_plugin_widget_slots(&self) -> Vec<(u32, String, [f32; 2])> {
-        let r = reg();
-        let mut out = Vec::new();
-        for (i, s) in self.plugin_ui.slots.iter().enumerate() {
-            if !s.want {
-                continue;
-            }
-            let (title, float) = r
-                .slots
-                .get(i)
-                .map(|rs| {
-                    let t = if rs.title.trim().is_empty() {
-                        "Plugin Widget".to_string()
-                    } else {
-                        rs.title.clone()
-                    };
-                    (t, rs.float)
-                })
-                .unwrap_or_else(|| ("Plugin Widget".to_string(), [320.0, 260.0]));
-            out.push((i as u32, title, float));
-        }
-        out
-    }
-
     /// The user clicked the panel's ×.
     pub fn plugin_widget_close(&mut self, n: u32) {
-        if let Some(s) = self.plugin_ui.slots.get_mut(n as usize) {
-            if let Some(native_id) = s.native_id {
-                s.want = false;
-                s.enabled = false;
-                s.asked = Some(false);
-                self.plugins.native_mut().request_widget_close(native_id);
-                self.ui.panel_requests.push((Tab::Plugin(n), Some(false)));
-            } else if s.r.is_some() {
+        if let Some(s) = self.plugin_ui.slots.get(n as usize) {
+            if s.r.is_some() {
                 let (r, at) = (s.r, s.at);
                 self.plugin_ui.q(at).push(In::Close(r));
             }
         }
     }
 
-    /// Synchronizes dock widget slots for modular native Rust plugins hosted in
-    /// `self.plugins.native()`. Runs even when no Luau plugins are loaded so
-    /// native plugins never require booting the Luau `EditVm`.
-    pub fn sync_native_plugin_widgets(&mut self) {
-        let views = self.plugins.native().widget_views();
-        let mut seen: HashSet<usize> = HashSet::new();
-        for v in &views {
-            let key = format!("native_{}_{}", v.native_id, v.spec.id);
-            let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
-                Some(i) => i,
-                None => {
-                    let full: &'static str = Box::leak(format!("{KEY_PREFIX}{key}").into_boxed_str());
-                    reg().slots.push(RegSlot {
-                        key: full,
-                        state: v.spec.dock_state.to_string(),
-                        placement_key: v.spec.placement_key,
-                        title: v.spec.title.to_string(),
-                        float: v.spec.float_size,
-                    });
-                    self.plugin_ui.slots.push(Slot {
-                        key: key.clone(),
-                        at: Where::Edit,
-                        r: Ref::none(),
-                        native_id: Some(v.native_id),
-                        plugin: Some(v.plugin_id),
-                        state: v.spec.dock_state.to_string(),
-                        gui: plugin_gui(),
-                        open: false,
-                        want: v.want_open,
-                        enabled: v.want_open,
-                        asked: None,
-                        drawn: 0,
-                        rect: None,
-                        focused: false,
-                        fix_left: 4,
-                        win: None,
-                        last_fix_rect: None,
-                        hover_stale: false,
-                        synced_visible: false,
-                    });
-                    self.plugin_ui.slots.len() - 1
-                }
-            };
-            seen.insert(idx);
-            let s = &mut self.plugin_ui.slots[idx];
-            s.native_id = Some(v.native_id);
-            s.plugin = Some(v.plugin_id);
-            s.enabled = v.want_open;
-            s.want = v.want_open;
-            s.state = v.spec.dock_state.to_string();
-            if let Some(rs) = reg().slots.get_mut(idx) {
-                rs.title = v.spec.title.to_string();
-                rs.state = v.spec.dock_state.to_string();
-                rs.placement_key = v.spec.placement_key;
-                rs.float = v.spec.float_size;
-            }
-        }
-        // Any native plugin that was unloaded closes its dock tab cleanly.
-        for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-            if s.native_id.is_some() && !seen.contains(&i) {
-                s.plugin = None;
-                s.enabled = false;
-                s.want = false;
-            }
-            if s.native_id.is_some() && s.want != s.open && s.asked != Some(s.want) {
-                s.asked = Some(s.want);
-                self.ui.panel_requests.push((Tab::Plugin(i as u32), Some(s.want)));
+    /// Re-enables a closed plugin panel widget from the bottom recovery tray.
+    pub fn plugin_widget_show(&mut self, n: u32) {
+        if let Some(s) = self.plugin_ui.slots.get(n as usize) {
+            if s.r.is_some() {
+                let (r, at) = (s.r, s.at);
+                self.plugin_ui.q(at).push(In::Show(r));
             }
         }
     }
@@ -987,12 +903,15 @@ impl Editor {
             let doc: *mut Document = edit_doc(self);
             // SAFETY: as in plugin_widget_ui.
             let doc = unsafe { &mut *doc };
-            self.plugins.with_edit(doc, |rt| fire_inputs(rt, late, active_mouse, None));
+            self.plugins.with_edit(doc, |rt| {
+                fire_inputs(rt, late, active_mouse, None);
+                rt.spawn_global("__rs_input_frame_end", vec![Value::Number(0.0)]);
+            });
         }
         let play_now = self.game.play.is_some();
         let ui_rev = self.plugins.ui_rev();
         static PLUGIN_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let debug_on = *PLUGIN_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some());
+        let debug_on = *PLUGIN_DEBUG.get_or_init(|| { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some()) });
         if !play_now
             && !self.plugin_ui.had_play
             && self.plugin_ui.slots.is_empty()
@@ -1008,113 +927,130 @@ impl Editor {
             self.plugin_ui.core.sync_plugin(doc, &marks);
             return;
         }
+        let discover = ui_rev != self.plugin_ui.ui_rev_seen || play_now || self.plugin_ui.had_play;
         self.plugin_ui.ui_rev_seen = ui_rev;
         self.plugin_ui.had_play = play_now;
-        let items = self.plugins.ui_items();
-        // RUSTUDIO_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
-        if debug_on {
-            for it in &items {
-                if let UiKind::Button { id, text, .. } = &it.kind {
-                    let line = format!("[plugin-debug] button id={id:?} text={text:?}");
-                    if self.plugin_ui.debug_seen.insert(line.clone()) {
-                        eprintln!("{line}");
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut contexts: Vec<Where> = vec![Where::Edit];
+        if discover || debug_on {
+            let items = self.plugins.ui_items();
+            // RUSTUDIO_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
+            if debug_on {
+                for it in &items {
+                    if let UiKind::Button { id, text, .. } = &it.kind {
+                        let line = format!("[plugin-debug] button id={id:?} text={text:?}");
+                        if self.plugin_ui.debug_seen.insert(line.clone()) {
+                            eprintln!("{line}");
+                        }
                     }
                 }
             }
-        }
-        let names: HashMap<PluginId, String> = self.plugins.loaded().into_iter().map(|p| (p.id, p.name)).collect();
-        // Every DataModel's widgets: the edit VM's, and the Play copies'.
-        let mut sets: Vec<(Where, Vec<super::UiItem>)> = vec![(Where::Edit, items)];
-        for side in self.game.play_sides() {
-            let its = if self.game.has_play_worker() {
-                self.plugins.play_widgets(side)
-            } else {
-                self.game.play_side_lua(side)
-                    .and_then(|l| l.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui.clone()))
-                    .unwrap_or_default()
-            };
-            sets.push((Where::Play(side), its));
-        }
-        if self.game.play.is_none() {
-            // (a session ended: its widgets' state goes with it)
-            self.plugin_ui.play_q = Default::default();
-            self.plugin_ui.play_sent = Default::default();
-            *play_laid() = None;
-        }
-        let mut seen: HashSet<usize> = HashSet::new();
-        for (at, items) in &sets {
-            let at = *at;
-            for it in items {
-                let (id, state) = match &it.kind {
-                    UiKind::DockWidget { id, info } => (id.clone(), info.initial_dock_state.clone()),
-                    UiKind::QWidget { id, .. } => (id.clone(), "Float".to_string()),
-                    _ => continue,
-                };
-                let Some(pname) = names.get(&it.plugin) else { continue };
-                let key = format!("{}_{pname}_{id}", context_prefix(at));
-                let float = match &it.kind {
-                    UiKind::DockWidget { info, .. } => [info.float_x as f32, info.float_y as f32],
-                    UiKind::QWidget { float_x, float_y, .. } => [*float_x as f32, *float_y as f32],
-                    _ => [0.0, 0.0],
-                };
-                let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
-                    Some(i) => i,
-                    None => {
-                        let full: &'static str = Box::leak(format!("{KEY_PREFIX}{key}").into_boxed_str());
-                        reg().slots.push(RegSlot {
-                            key: full,
-                            state: state.clone(),
-                            placement_key: studio_plugin_placement_key(pname),
-                            title: String::new(),
-                            float,
-                        });
-                        self.plugin_ui.slots.push(Slot {
-                            key: key.clone(),
-                            at,
-                            r: Ref::none(),
-                            native_id: None,
-                            plugin: None,
-                            state: state.clone(),
-                            gui: plugin_gui(),
-                            open: false,
-                            want: false,
-                            enabled: false,
-                            asked: None,
-                            drawn: 0,
-                            rect: None,
-                            focused: false,
-                            fix_left: 4,
-                            win: None,
-                            last_fix_rect: None,
-                            hover_stale: false,
-                            synced_visible: false,
-                        });
-                        self.plugin_ui.slots.len() - 1
+            if discover {
+                let names: HashMap<PluginId, String> = self.plugins.loaded().into_iter().map(|p| (p.id, p.name)).collect();
+                // Every DataModel's widgets: the edit VM's, and the Play copies'.
+                let mut sets: Vec<(Where, Vec<super::UiItem>)> = vec![(Where::Edit, items)];
+                for side in self.game.play_sides() {
+                    let its = if self.game.has_play_worker() {
+                        self.plugins.play_widgets(side)
+                    } else {
+                        self.game.play_side_lua(side)
+                            .and_then(|l| l.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui.clone()))
+                            .unwrap_or_default()
+                    };
+                    sets.push((Where::Play(side), its));
+                }
+                if self.game.play.is_none() {
+                    // (a session ended: its widgets' state goes with it)
+                    self.plugin_ui.play_q = Default::default();
+                    self.plugin_ui.play_sent = Default::default();
+                    *play_laid() = None;
+                }
+                for (at, items) in &sets {
+                    let at = *at;
+                    for it in items {
+                        let (id, state) = match &it.kind {
+                            UiKind::DockWidget { id, info } => (id.clone(), info.initial_dock_state.clone()),
+                            UiKind::QWidget { id, .. } => (id.clone(), "Float".to_string()),
+                            _ => continue,
+                        };
+                        let Some(pname) = names.get(&it.plugin) else { continue };
+                        let key = format!("{}_{pname}_{id}", context_prefix(at));
+                        let float = match &it.kind {
+                            UiKind::DockWidget { info, .. } => [info.float_x as f32, info.float_y as f32],
+                            UiKind::QWidget { float_x, float_y, .. } => [*float_x as f32, *float_y as f32],
+                            _ => [0.0, 0.0],
+                        };
+                        let min_size = match &it.kind {
+                            UiKind::DockWidget { info, .. } => {
+                                let mw = info.min_width as f32;
+                                let mh = info.min_height as f32;
+                                [
+                                    if mw.is_finite() { mw.max(0.0) } else { 0.0 },
+                                    if mh.is_finite() { mh.max(0.0) } else { 0.0 },
+                                ]
+                            }
+                            _ => [0.0, 0.0],
+                        };
+                        let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
+                            Some(i) => i,
+                            None => {
+                                let full: &'static str = Box::leak(format!("{KEY_PREFIX}{key}").into_boxed_str());
+                                reg().slots.push(RegSlot {
+                                    key: full,
+                                    state: state.clone(),
+                                    title: String::new(),
+                                    float,
+                                    min_size,
+                                });
+                                self.plugin_ui.slots.push(Slot {
+                                    key: key.clone(),
+                                    at,
+                                    r: Ref::none(),
+                                    plugin: None,
+                                    state: state.clone(),
+                                    gui: plugin_gui(),
+                                    open: false,
+                                    want: false,
+                                    enabled: false,
+                                    asked: None,
+                                    drawn: 0,
+                                    rect: None,
+                                    focused: false,
+                                    fix_left: 4,
+                                    win: None,
+                                    last_fix_rect: None,
+                                    hover_stale: false,
+                                    synced_visible: false,
+                                });
+                                self.plugin_ui.slots.len() - 1
+                            }
+                        };
+                        seen.insert(idx);
+                        let s = &mut self.plugin_ui.slots[idx];
+                        if s.r != it.r {
+                            // (a reloaded plugin's new widget, or a new Play
+                            // session's: same panel, fresh GUI state)
+                            reg().live.remove(&s.r);
+                            s.r = it.r;
+                            s.gui = plugin_gui();
+                            s.focused = false;
+                            s.synced_visible = false;
+                        }
+                        s.plugin = Some(it.plugin);
+                        s.state = state.clone();
+                        if let Some(rs) = reg().slots.get_mut(idx) {
+                            rs.state = state;
+                            rs.float = float;
+                            rs.min_size = min_size;
+                        }
                     }
-                };
-                seen.insert(idx);
-                let s = &mut self.plugin_ui.slots[idx];
-                if s.r != it.r {
-                    // (a reloaded plugin's new widget, or a new Play
-                    // session's: same panel, fresh GUI state)
-                    reg().live.remove(&s.r);
-                    s.r = it.r;
-                    s.gui = plugin_gui();
-                    s.focused = false;
-                    s.synced_visible = false;
                 }
-                s.plugin = Some(it.plugin);
-                s.state = state.clone();
-                if let Some(rs) = reg().slots.get_mut(idx) {
-                    rs.state = state;
-                    rs.float = float;
-                }
+                contexts = sets.iter().map(|(a, _)| *a).collect();
             }
         }
         let front = self.plugin_front();
         let mut titles: Vec<(usize, String, bool)> = Vec::new();
-        for (at, _) in &sets {
-            let at = *at;
+        for &at in &contexts {
             let Some(doc) = self.plugin_context_doc(at) else {
                 for slot in self.plugin_ui.slots.iter_mut().filter(|s| s.at == at) {
                     slot.want = false;
@@ -1126,10 +1062,10 @@ impl Editor {
             let doc = unsafe { &mut *doc };
             let marks = doc.marks_for(rustudio_core::doc::Reader::PluginGui);
             for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-                if s.native_id.is_some() || s.at != at {
+                if s.at != at {
                     continue;
                 }
-                if !seen.contains(&i) {
+                if discover && !seen.contains(&i) {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
@@ -1156,8 +1092,7 @@ impl Editor {
             }
         }
         // Widgets of a DataModel that is gone (a Play session stopped).
-        let contexts: Vec<Where> = sets.iter().map(|(a, _)| *a).collect();
-        for s in self.plugin_ui.slots.iter_mut().filter(|s| s.native_id.is_none() && !contexts.contains(&s.at)) {
+        for s in self.plugin_ui.slots.iter_mut().filter(|s| !contexts.contains(&s.at)) {
             if s.r.is_some() {
                 reg().live.remove(&s.r);
             }
@@ -1182,7 +1117,8 @@ impl Editor {
                 if s.r.is_some() && s.at == Where::Edit {
                     let docked = s.state != "Float";
                     let next = Saved { enabled: en, docked };
-                    if r.now.get(&s.key) != Some(&next) {
+                    let prev = r.now.get(&s.key);
+                    if prev.is_none_or(|p| p.enabled != next.enabled || p.docked != next.docked) {
                         r.now.insert(s.key.clone(), next);
                         layout_changed = true;
                     }
@@ -1208,15 +1144,8 @@ impl Editor {
             }
         }
         // Panels to open / close (the dock does it at the end of the frame).
-        // On Mobile UI, plugin widgets are rendered as floating windows by
-        // `mobile_plugin_widgets_ui` rather than desktop `egui_dock` tabs.
-        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-        let cur_frame = self.plugin_ui.frame;
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-            if s.focused && cur_frame.saturating_sub(s.drawn) > 1 {
-                s.focused = false;
-            }
-            if !mobile_on && s.want != s.open && s.asked != Some(s.want) {
+            if s.want != s.open && s.asked != Some(s.want) {
                 s.asked = Some(s.want);
                 self.ui.panel_requests.push((Tab::Plugin(i as u32), Some(s.want)));
             }
@@ -1247,9 +1176,9 @@ impl Editor {
             }
             s.fix_left -= 1;
             let c = float_client(rs.float[0], rs.float[1]);
-            let want = egui::vec2(c[0], c[1]);
+            let want = egui::vec2(c[0].max(rs.min_size[0]), c[1].max(rs.min_size[1]));
             let d = want - rect.size();
-            if std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some() {
+            if { static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *DBG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some()) } {
                 eprintln!("[plugin-float] {} content {:?} want {want:?} win {:?} area {:?}", s.key, rect.size(), s.win, r.dock_area);
             }
             // (the last correction changed nothing: the window is held by the
@@ -1262,7 +1191,12 @@ impl Editor {
             if d.length() > 0.5 && want.x > 0.0 && want.y > 0.0 {
                 // (the window's content size as last set: float_size at first)
                 let base = s.win.or(sizes[i].map(|v| egui::vec2(v[0], v[1]))).unwrap_or(rect.size());
-                let size = (base + d).min(r.dock_area - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0));
+                let min_win = egui::vec2(
+                    if rs.min_size[0] > 0.0 { (rs.min_size[0] + WINDOW_FRAME[0]).max(60.0) } else { 60.0 },
+                    if rs.min_size[1] > 0.0 { (rs.min_size[1] + WINDOW_FRAME[1]).max(40.0) } else { 40.0 },
+                );
+                let max_win = (r.dock_area - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0));
+                let size = (base + d).max(min_win).min(max_win);
                 s.win = Some(size);
                 out.push((Tab::Plugin(i as u32), size));
             }
@@ -1272,43 +1206,36 @@ impl Editor {
 
     /// Which plugin panels the dock holds now (after its requests ran).
     pub fn plugin_ui_note_open(&mut self, is_open: impl Fn(&Tab) -> bool) {
-        let mut native_updates: Vec<(&'static str, bool, bool)> = Vec::new();
+        #[cfg(target_os = "android")]
+        {
+            self.plugin_ui.surrender_widget_focus = false;
+            if crate::android::keyboard::take_textbox_released() {
+                self.plugin_ui.release_all_text_focus();
+                self.plugin_ui.surrender_widget_focus = true;
+            }
+        }
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
             let open = is_open(&Tab::Plugin(i as u32));
-            let was_open = s.open;
             if open != s.open || s.asked == Some(open) {
                 s.asked = None;
             }
             s.open = open;
-            if let Some(nid) = s.native_id {
-                native_updates.push((nid, open, was_open));
-            }
         }
-        for (nid, open, was_open) in native_updates {
-            self.plugins.native_mut().note_widget_open(nid, open);
-            // If a native plugin tab disappeared externally (e.g., popped OS
-            // window closed or layout reset), keep `want_open` in sync so it
-            // does not unexpectedly reopen on the next frame.
-            if was_open && !open {
-                self.plugins.native_mut().request_widget_close(nid);
-            }
+        if self
+            .plugin_ui
+            .text_focus
+            .is_some_and(|n| self.plugin_ui.slots.get(n as usize).is_none_or(|s| !s.open))
+        {
+            self.plugin_ui.text_focus = None;
         }
     }
 
     /// A plugin widget's panel content (`Tab::Plugin(n)`).
     pub fn plugin_widget_ui(&mut self, ui: &mut egui::Ui, n: u32) {
-        let idx = n as usize;
-        if let Some(native_id) = self.plugin_ui.slots.get(idx).and_then(|s| s.native_id) {
-            let rect = ui.available_rect_before_wrap();
-            self.plugin_ui.slots[idx].drawn = self.plugin_ui.frame;
-            self.plugin_ui.slots[idx].rect = Some(rect);
-            self.native_plugin_render_widget(native_id, ui);
-            return;
-        }
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
-        let n = idx;
+        let n = n as usize;
         let Some(r) = self.plugin_ui.slots.get(n).map(|s| s.r).filter(|r| r.is_some()) else {
             return;
         };
@@ -1321,16 +1248,22 @@ impl Editor {
         let state = self.plugin_ui.slots[n].state.clone();
         // Explorer instances dragged over the widget (see explorer_drag_widget).
         let xd = crate::explorer::explorer_drag_active(&ctx);
+        let live_ptr = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+        if let Some(p) = live_ptr {
+            self.plugin_ui.last_pointer_pos = Some(p);
+        }
+        let eff_ptr = live_ptr.or(self.plugin_ui.last_pointer_pos);
         {
             let mut g = reg();
             g.dock_sizes.insert(state, [rect.width(), rect.height()]);
-            // Return true widget-local coordinates whenever a pointer exists
-            // (including signed outside-widget offsets so plugins checking
-            // `0 <= p.x < size.x && 0 <= p.y < size.y` accurately detect when
-            // the pointer moved out to the 3D viewport). Only falls back to
-            // `(0, 0)` when no pointer position exists yet (F47).
-            let rel = ctx
-                .input(|i| i.pointer.latest_pos())
+            let rel = eff_ptr
+                .filter(|p| {
+                    rect.contains(*p)
+                        && (resp.hovered()
+                            || live_ptr.is_none()
+                            || self.plugin_ui.drag_over == Some(r)
+                            || xd)
+                })
                 .map(|p| [(p.x - rect.min.x).floor(), (p.y - rect.min.y).floor()]);
             g.live.insert(
                 r,
@@ -1350,6 +1283,10 @@ impl Editor {
             game: Game { cam, assets, render_state, fixed_dt, .. },
             ..
         } = self;
+        #[cfg(target_os = "android")]
+        if plugin_ui.surrender_widget_focus {
+            resp.surrender_focus();
+        }
         let slot = &mut plugin_ui.slots[n];
         slot.gui.draw(
             &ctx,
@@ -1366,56 +1303,50 @@ impl Editor {
                 roots: Roots::Widget(r),
             },
         );
+        if cfg!(target_os = "android") {
+            let drag_rects = slot.gui.direct_drag_rects(rect);
+            if !drag_rects.is_empty() {
+                ctx.data_mut(|d| {
+                    d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_plugin_direct_drag_rects"))
+                        .extend(drag_rects);
+                });
+            }
+        }
         let mut q: Vec<In> = Vec::new();
         match explorer_drag_widget(&ctx, rect, r, xd, &mut plugin_ui.xdrag_over, plugin_ui.xdrag_dead, slot, &mut q) {
             XGui::Normal => {
                 let _took = slot.gui.input(&ctx, &resp, rect);
             }
             XGui::Over(p) => {
-                // Plugins read Selection:Get() during PluginDrag* (no instance list in the event).
-                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
-                    if doc.selection != refs {
-                        doc.selection = refs;
-                    }
-                }
                 // (egui hovers only the dragged row: the GUI hears the pointer as given)
                 slot.gui.pointer_override = Some(p);
                 let _took = slot.gui.input(&ctx, &resp, rect);
                 slot.gui.pointer_override = None;
             }
-            XGui::Drop(p) => {
-                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
-                    if doc.selection != refs {
-                        doc.selection = refs;
-                    }
-                }
-                slot.gui.drop_release(p, rect);
-            }
+            XGui::Drop(p) => slot.gui.drop_release(p, rect),
             XGui::Skip => {}
         }
-        slot.gui.suppress_script_ime = true;
         let typing = slot.gui.keyboard(&ctx, doc);
         let events = std::mem::take(&mut slot.gui.events);
         // Window focus: a press in the panel focuses it; elsewhere releases.
-        // On touchscreens `resp.hovered()` can be false on touch-down, so also
-        // check `is_pointer_button_down_on` and `interact_pos` inside `rect`.
-        let (any_pressed, interact_pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
-        let in_panel = resp.hovered()
+        let interact_pos = ctx.input(|i| i.pointer.interact_pos());
+        let in_rect = resp.hovered()
             || resp.is_pointer_button_down_on()
-            || interact_pos.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p) == Some(resp.layer_id));
-        let pressed_in = any_pressed && in_panel;
-        let pressed_out = any_pressed && !in_panel;
+            || interact_pos.is_some_and(|p| {
+                rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
+            });
+        let any_pressed = ctx.input(|i| i.pointer.any_pressed());
+        let pressed_in = in_rect && any_pressed;
+        let pressed_out = any_pressed && !in_rect;
         if pressed_in && !slot.focused {
             slot.focused = true;
             q.push(In::Focus(r, true));
         } else if pressed_out && slot.focused {
             slot.focused = false;
             q.push(In::Focus(r, false));
-            if at == Where::Edit {
-                plugin_ui.need_viewport_refocus = true;
-            }
         }
-        if typing {
+        let wants_kbd = typing && slot.gui.focused_textbox_wants_soft_keyboard(doc, Some(rect));
+        if wants_kbd {
             plugin_ui.text_focus = Some(n as u32);
             // (egui's keyboard focus: the editor's shortcuts leave the keys alone)
             resp.request_focus();
@@ -1428,7 +1359,7 @@ impl Editor {
         }
         // (UserInputService hears nothing of input inside a widget: Studio
         // 0.747, captures/studio-widgets.txt)
-        if slot.gui.layout.len() > 0 || plugin_ui.drag_over.is_some() || xd {
+        if !q.is_empty() || plugin_ui.drag_over.is_some() || xd {
             ctx.request_repaint();
         }
         plugin_ui.q(at).extend(q);
@@ -1438,181 +1369,218 @@ impl Editor {
     /// then its input, the pointer for PluginMouse, and whether the
     /// editor's tools must leave this press alone (a CoreGui button, a
     /// handle, or an active plugin with the exclusive mouse took it).
-    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response) -> bool {
+    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool, allow_input: bool) -> bool {
         if !self.plugins_on() || self.game.play.is_some() {
-            self.plugin_ui.view = ViewIn::default();
-            // A press that was down when Play started ended in Play, not here.
-            self.plugin_ui.uis_left_held = false;
+            self.plugin_ui.reset_viewport_pointer_state();
             return false;
         }
         reg().view = [rect.width(), rect.height()];
         let _ch = rustudio_engine::gui::share_channel(1);
         let doc_dir = self.game.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         // (a Toolbox card dragged in and inserted: the plugin drags it, so
-        // its mouse follows the pointer though egui's drag owns it;
-        // on touchscreens `resp.hover_pos()` is `None` on touch-down and
-        // touch-release, so fall back to `resp.interact_pointer_pos()` and
-        // raw PointerButton / Touch positions when the viewport is interactive.)
-        let (os_focused, btn_or_touch_pos) = ctx.input(|i| {
-            let bp = i.events.iter().rev().find_map(|e| match *e {
-                egui::Event::PointerButton { pos, .. } => Some(pos),
-                egui::Event::Touch { pos, .. } => Some(pos),
+        // its mouse follows the pointer though egui's drag owns it)
+        // On Android/touchscreens, a tap or drag often arrives without hover
+        // and before `view_buttons[0]` flips true, so also read `interact_pos()`
+        // and raw PointerButton/Touch positions inside `rect`.
+        let primary_press_pos = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if rect.contains(*pos) => Some(*pos),
                 _ => None,
-            });
-            (i.focused, bp)
+            })
         });
-        let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
-        let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
-        let exclusive_user_plugin = self.plugins.has_exclusive_user_plugin();
-        let allow_joy_pass = !self.mobile_ui.joystick_active;
-        self.plugin_ui.core.pass_through_layers.clear();
-        if allow_joy_pass {
-            self.plugin_ui.core.pass_through_layers.push(joy_layer);
-            self.plugin_ui.core.pass_through_layers.push(alt_layer);
-        }
+        let event_pos = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, .. } => Some(*pos),
+                egui::Event::Touch { pos, .. } => Some(*pos),
+                _ => None,
+            })
+        });
         let vp_layer = resp.layer_id;
         let on_vp_layer = |p: Pos2| {
             ctx.layer_id_at(p).is_none_or(|l| {
-                l == vp_layer
-                    || l.order == egui::Order::Background
-                    || (allow_joy_pass
-                        && (l == joy_layer || l == alt_layer)
-                        && ((exclusive_user_plugin && self.mobile_ui.altitude_touch.is_none())
-                            || self.plugin_ui.core_gui_at(p)
-                            || self.plugin_ui.core_adornment_at(p, 14.0)))
+                l == vp_layer || l.order == egui::Order::Background
             })
         };
-        let pointer = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+        let pointer = primary_press_pos
+            .filter(|p| on_vp_layer(*p))
+            .or_else(|| resp.hover_pos())
+            .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .or_else(|| {
-                if resp.sense.interactive() {
-                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
+                if self.plugin_ui.view_buttons[0]
+                    || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+                {
+                    ctx.input(|i| i.pointer.interact_pos()).filter(|p| on_vp_layer(*p))
                 } else {
                     None
                 }
             })
-            .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
+            .or_else(|| event_pos.filter(|p| on_vp_layer(*p)))
             .filter(|p| rect.contains(*p));
-        // Fire UserInputService.WindowFocused / WindowFocusReleased on OS
-        // focus transitions, and re-fire WindowFocused when returning to the
-        // 3D viewport after a DockWidgetPluginGui released focus (plugins like
-        // Eclipse Animator mark the viewport unfocused on widget blur until
-        // UIS.WindowFocused fires).
-        if self.plugin_ui.os_focused != Some(os_focused) {
-            if self.plugin_ui.os_focused.is_some() {
-                self.plugin_ui.queue.push(In::UisWindowFocus(os_focused));
-            }
-            self.plugin_ui.os_focused = Some(os_focused);
-        }
-        if self.plugin_ui.need_viewport_refocus && os_focused && pointer.is_some() {
-            self.plugin_ui.need_viewport_refocus = false;
-            self.plugin_ui.queue.push(In::UisWindowFocus(true));
-        }
         let prev_xy = self.plugin_ui.view.xy;
         let was_over = prev_xy.is_some();
         let now_over = pointer.is_some();
         if was_over != now_over {
             self.plugin_ui.queue.push(In::ViewportHover(now_over));
         }
-        let mouse_buttons = ctx.input(|i| {
-            [
-                i.pointer.primary_down(),
-                i.pointer.secondary_down(),
-                i.pointer.middle_down(),
-            ]
-        });
-        let ray = pointer.map(|p| self.game.cam.ray(rect, p));
-        let hit = ray.as_ref().and_then(|r| self.plugin_pick(r).map(|(t, d)| (t, r.at(d))));
-        self.plugin_ui.view = ViewIn {
-            rect: Some(rect),
-            xy: pointer.map(|p| [p.x - rect.min.x, p.y - rect.min.y]),
-            mouse_buttons,
-            ray: ray.as_ref().map(|r| (r.origin, r.dir)).unwrap_or_default(),
-            hit,
-        };
+        let active_plugin = self.plugins.active_plugin().is_some();
+        if let Some(p) = pointer {
+            let ray = self.game.cam.ray(rect, p);
+            let core_scale = self.plugin_ui.core.core_scale();
+            let xy_rel = [(p.x - rect.min.x) / core_scale, (p.y - rect.min.y) / core_scale];
+            let camera_orbiting = !allow_input
+                || self.game.look_grab.is_some()
+                || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);
+            let primary_active = ctx.input(|i| {
+                i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+            });
+            let need_pick = !camera_orbiting && (active_plugin || primary_active);
+            let hit = if need_pick {
+                let filter = self.plugins.edit_mouse_target_filter();
+                let cam_sig = {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for v in [ray.origin.x, ray.origin.y, ray.origin.z, ray.dir.x, ray.dir.y, ray.dir.z] {
+                        h ^= v.to_bits() as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h
+                };
+                let doc_rev = self.game.doc.journal_end();
+                match &self.plugin_ui.cached_plugin_pick {
+                    Some((cr, cc, cxy, cf, ch)) if *cr == doc_rev && *cc == cam_sig && *cxy == xy_rel && *cf == filter => *ch,
+                    _ => {
+                        let computed = self.plugin_pick(&ray).map(|(t, d)| (t, ray.at(d)));
+                        self.plugin_ui.cached_plugin_pick = Some((doc_rev, cam_sig, xy_rel, filter, computed));
+                        computed
+                    }
+                }
+            } else {
+                None
+            };
+            self.plugin_ui.view = ViewIn {
+                rect: Some(rect),
+                xy: Some(xy_rel),
+                ray: (ray.origin, ray.dir),
+                hit,
+            };
+        } else if (!self.plugin_ui.next_frame_queue.is_empty() || self.plugin_ui.deferred_b1_up_pending)
+            && self.plugin_ui.view.xy.is_some()
+        {
+            // Preserve tap coordinates/ray for the 1-frame deferred Button1Up
+            // after a quick touchscreen tap so PluginMouse/UIS still see the hit.
+            let prev = self.plugin_ui.view;
+            let ray = rustudio_core::math::Ray { origin: prev.ray.0, dir: prev.ray.1 };
+            let hit = if ray.dir.length_squared() > 1e-8 {
+                self.plugin_pick(&ray).map(|(t, d)| (t, ray.at(d)))
+            } else {
+                prev.hit
+            };
+            self.plugin_ui.view = ViewIn { rect: Some(rect), xy: prev.xy, ray: prev.ray, hit };
+        } else {
+            self.plugin_ui.view = ViewIn {
+                rect: Some(rect),
+                xy: None,
+                ray: Default::default(),
+                hit: None,
+            };
+        }
         let Editor {
             plugin_ui,
             game: Game { doc, cam, assets, render_state, fixed_dt, .. },
             ..
         } = self;
-        plugin_ui.core.defer_screen_shapes = true;
-        if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
-            plugin_ui.core.draw(
-                ctx,
-                painter,
-                rustudio_engine::gui::DrawIn {
-                    render_state: render_state.as_ref(),
-                    doc,
-                    cam,
-                    rect,
-                    store: assets,
-                    doc_dir: doc_dir.as_deref(),
-                    playing: false,
-                    fixed_step: fixed_dt.is_some(),
-                    roots: Roots::CoreGui,
-                },
-            );
-        }
-        plugin_ui.core.suppress_script_ime = true;
-        let gui_took = plugin_ui.core.input(ctx, resp, rect);
-        plugin_ui.core.keyboard(ctx, doc);
-        let events = std::mem::take(&mut plugin_ui.core.events);
-        if !events.is_empty() {
-            plugin_ui.queue.push(In::Gui(events));
-        }
-        let over_gui = pointer.is_some_and(|p| plugin_ui.core.core_hit_at(p).is_some());
-        let is_touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device()
-            || ctx.input(|i| {
-                i.any_touches()
-                    || i.events
-                        .iter()
-                        .any(|ev| matches!(ev, egui::Event::Touch { .. }))
-            });
-        let touch_slop = if is_touch { 14.0 } else { 4.0 };
-        let sync_handle_hit =
-            !over_gui && pointer.is_some_and(|p| plugin_ui.core.hit_test_handle_adorn(p, is_touch));
-        let over_adorn =
-            sync_handle_hit || pointer.is_some_and(|p| plugin_ui.core.adornment_at(p, touch_slop));
-        let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
-        // The active plugin's PluginMouse (F57: not over CoreGui GUI).
-        let active = self.plugins.active_plugin().is_some();
-        let (mut adorn_hot, mut adorn_handles) = {
-            let s = rustudio_engine::gui::share();
-            (s.adorn_hot, s.adorn_handles)
+        let gui_took = if show_gui {
+            if { static NO_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); !*NO_GUI.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GUI").is_some()) } {
+                plugin_ui.core.draw(
+                    ctx,
+                    painter,
+                    rustudio_engine::gui::DrawIn {
+                        render_state: render_state.as_ref(),
+                        doc,
+                        cam,
+                        rect,
+                        store: assets,
+                        doc_dir: doc_dir.as_deref(),
+                        playing: false,
+                        fixed_step: fixed_dt.is_some(),
+                        roots: Roots::CoreGui,
+                    },
+                );
+            }
+            if allow_input {
+                let gt = plugin_ui.core.input(ctx, resp, rect);
+                plugin_ui.core.keyboard(ctx, doc);
+                plugin_ui.core_text_focus_visible =
+                    plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
+                let mut events = std::mem::take(&mut plugin_ui.core.events);
+                if !plugin_ui.core.pointer_over_sink() {
+                    events.retain(|ev| !matches!(
+                        ev,
+                        GuiEvent::Fire(_, "MouseMoved" | "InputChanged", _)
+                    ));
+                }
+                if !events.is_empty() {
+                    plugin_ui.queue.push(In::Gui(events));
+                    ctx.request_repaint();
+                }
+                gt
+            } else {
+                false
+            }
+        } else {
+            plugin_ui.core_text_focus_visible = false;
+            false
         };
-        let (primary_pressed, primary_down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
-        // On touch-down (or a fast press without a prior hover frame), Lua's
-        // `step_adorns` has not yet run for the new pointer position. Evaluate
-        // the synchronous screen-space handle hit immediately on frame 1 so
-        // `PluginMouse.Button1Down` is suppressed and `UIS.InputBegan` is
-        // deferred with `gp = true` (preventing plugins such as Eclipse
-        // Animator from drawing a selection box instead of dragging the handle).
-        if (primary_pressed || self.plugin_ui.handle_press) && sync_handle_hit {
-            adorn_hot = true;
-            adorn_handles = true;
-        } else if primary_pressed && is_touch && !over_adorn && !self.plugin_ui.handle_press {
-            // Clear stale touch-lift hover state when tapping empty viewport
-            // space so camera orbit is not falsely blocked.
-            adorn_hot = false;
-            adorn_handles = false;
+        if !allow_input {
+            return false;
         }
-        let mut took = gui_took || over_gui || sync_handle_hit || (adorn_hot && pointer.is_some());
-        let direct_plugin_control = gui_took
-            || over_gui
-            || over_adorn
+        // Only interactive CoreGui objects (Active, GuiButton, TextBox, ScrollingFrame,
+        // UIDragDetector) sink pointer input; transparent/non-Active CoreGui containers
+        // (e.g. Eclipse Animator's full-screen layout Frame) pass clicks and drags straight
+        // through to 3D models, HandleAdornments, PluginMouse, and UserInputService.
+        let over_gui = show_gui && (gui_took || plugin_ui.core.pointer_over_sink());
+        let wheel_over_gui = show_gui && pointer.is_some_and(|p| plugin_ui.core.sinks_wheel_at(p));
+        let pos_changed = prev_xy != plugin_ui.view.xy && plugin_ui.view.xy.is_some();
+        let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
+        // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
+        let active = self.plugins.active_plugin().is_some();
+        let exclusive = self.plugins.active_plugin_exclusive_mouse();
+        let camera_orbiting = !allow_input
+            || self.game.look_grab.is_some()
+            || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);
+        let (sync_adorn_hit, sync_handles_hit) = if self.plugins.is_idle() || camera_orbiting {
+            (false, false)
+        } else if let Some(p) = pointer {
+            let xy_key = [p.x, p.y];
+            match self.plugin_ui.cached_adorn_hit {
+                Some((f, k, a, h)) if f == self.game.frame_no && k == xy_key => (a, h),
+                _ => {
+                    let (a, h) = self.plugin_touch_hits_adornment_detail(rect, p);
+                    self.plugin_ui.cached_adorn_hit = Some((self.game.frame_no, xy_key, a, h));
+                    (a, h)
+                }
+            }
+        } else {
+            (false, false)
+        };
+        let (adorn_hot, adorn_handles) = {
+            let s = rustudio_engine::gui::share();
+            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_handles_hit)
+        };
+        let mut took = gui_took
+            || (over_gui && ctx.input(|i| {
+                i.pointer.primary_down()
+                    || i.pointer.primary_pressed()
+                    || i.pointer.secondary_down()
+                    || i.pointer.secondary_pressed()
+            }))
             || (adorn_hot && pointer.is_some())
-            || adorn_handles
-            || self.plugin_ui.handle_press;
-        if primary_pressed {
-            self.plugin_ui.adorn_or_gui_taken = direct_plugin_control;
-        } else if !primary_down {
-            self.plugin_ui.adorn_or_gui_taken = false;
-        } else if direct_plugin_control && self.mobile_ui.look_touch.is_none() {
-            self.plugin_ui.adorn_or_gui_taken = true;
-        }
+            || (exclusive && pointer.is_some());
+        let mut defer_b1_up = false;
         if active && pointer.is_some() && !over_gui {
             let q = &mut self.plugin_ui.queue;
             let (presses, moved) = ctx.input(|i| {
@@ -1624,14 +1592,19 @@ impl Editor {
                         _ => None,
                     })
                     .collect();
-                (p, i.pointer.delta() != egui::Vec2::ZERO || prev_xy != self.plugin_ui.view.xy)
+                (p, i.pointer.delta() != egui::Vec2::ZERO)
             });
             // A press on a handle is the handle's: the PluginMouse gets no
             // Button1Down, only the Button1Up (captures/studio-core.txt).
             let handle = adorn_handles;
-            if moved {
+            if moved || pos_changed {
                 q.push(In::Mouse("Move", None));
+                self.plugin_ui.last_mouse_moved = true;
+            } else if self.plugin_ui.last_mouse_moved {
+                q.push(In::Mouse("Idle", None));
+                self.plugin_ui.last_mouse_moved = false;
             }
+            let mut saw_b1_down = false;
             for (b, down) in presses {
                 let (ev, i) = match (b, down) {
                     (egui::PointerButton::Primary, true) => ("Button1Down", 0),
@@ -1641,17 +1614,38 @@ impl Editor {
                     _ => continue,
                 };
                 self.plugin_ui.view_buttons[i] = down;
+                if down && i == 0 {
+                    self.plugin_ui.deferred_b1_up_pending = false;
+                }
                 if handle && down && i == 0 {
                     self.plugin_ui.handle_press = true;
                 } else if !down && i == 0 && std::mem::take(&mut self.plugin_ui.handle_press) {
                     // (after the handle's MouseButton1Up, which its step fires)
                     self.plugin_ui.late.push(In::Mouse(ev, None));
+                } else if !down && i == 0 && saw_b1_down {
+                    // Quick tap queued both Button1Down and Button1Up in the same
+                    // frame: defer Button1Up by 1 frame so stateful RenderStepped/
+                    // Heartbeat brush/stamp plugins observe Button1Down active.
+                    self.plugin_ui.view_buttons[0] = true;
+                    self.plugin_ui.deferred_b1_up_pending = true;
+                    self.plugin_ui.next_frame_queue.push(In::Mouse(ev, None));
+                    defer_b1_up = true;
+                    ctx.request_repaint();
                 } else {
+                    if down && i == 0 {
+                        saw_b1_down = true;
+                    }
                     self.plugin_ui.queue.push(In::Mouse(ev, None));
+                    ctx.request_repaint();
                 }
-                // exclusive mouse: the editor's selection tool leaves it
-                took = true;
+                if exclusive {
+                    // exclusive mouse: the editor's selection tool leaves it
+                    took = true;
+                }
             }
+            let primary_down = ctx.input(|i| i.pointer.primary_down());
+            self.plugin_ui
+                .reconcile_deferred_b1_up_active(defer_b1_up, primary_down);
             let wheel: f32 = ctx.input(|i| {
                 i.raw
                     .events
@@ -1662,22 +1656,14 @@ impl Editor {
                     })
                     .sum()
             });
-            if wheel > 0.0 {
-                self.plugin_ui.queue.push(In::Mouse("WheelForward", None));
-            } else if wheel < 0.0 {
-                self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
+            if !wheel_over_gui {
+                if wheel > 0.0 {
+                    self.plugin_ui.queue.push(In::Mouse("WheelForward", None));
+                } else if wheel < 0.0 {
+                    self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
+                }
             }
-            if wheel != 0.0 {
-                self.plugin_ui.queue.push(In::Uis {
-                    state: "Change",
-                    uit: "MouseWheel",
-                    key: "Unknown".into(),
-                    pos: [xy[0], xy[1], wheel.signum()],
-                    delta: [0.0, 0.0],
-                    gp: over_gui,
-                });
-            }
-            if ctx.input(|i| i.pointer.primary_down()) {
+            if exclusive && ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
             }
         }
@@ -1696,66 +1682,91 @@ impl Editor {
         // UserInputService after the PluginMouse (F57: Button1Down came
         // before UIS.InputBegan); gameProcessed over CoreGui GUI.
         if pointer.is_some() {
-            // Pointer motion over the view: UserInputService.InputBegan
-            // (MouseMovement) as it comes in (checks/plugins/ref/captures/
-            // ui.txt), then InputChanged (MouseMovement) at each move.
-            // Roblox's UIEditor moves and resizes GUIs only from these: its
-            // onInputChanged (UIEditor.rbxm main, line 279) runs Move /
-            // Resize :updateDrag(Vector2(io.Position.x, io.Position.y)) for
-            // MouseMovement, and nothing else feeds a drag.
-            if let Some(m) = mouse_motion(prev_xy, xy) {
+            if !defer_b1_up {
+                let quick_tap = ctx.input(|i| {
+                    let mut saw_down = false;
+                    for e in &i.events {
+                        if let egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } = e
+                        {
+                            if *pressed {
+                                saw_down = true;
+                            } else if saw_down {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if quick_tap {
+                    defer_b1_up = true;
+                    ctx.request_repaint();
+                }
+            }
+            let deferred = if defer_b1_up {
+                Some(&mut self.plugin_ui.next_frame_queue)
+            } else {
+                None
+            };
+            let (delta, uis_wheel) = ctx.input(|i| {
+                let w: f32 = i
+                    .raw
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum();
+                (i.pointer.delta(), w)
+            });
+            let gp = over_gui || adorn_handles;
+            let any_btn_active = ctx.input(|i| {
+                i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()
+            });
+            let want_uis_move = !camera_orbiting && (active || any_btn_active || over_gui);
+            if want_uis_move && (delta != egui::Vec2::ZERO || !was_over || pos_changed) {
+                let d = if delta != egui::Vec2::ZERO {
+                    [delta.x, delta.y]
+                } else if let Some(old) = prev_xy {
+                    [xy[0] - old[0], xy[1] - old[1]]
+                } else {
+                    [0.0, 0.0]
+                };
                 self.plugin_ui.queue.push(In::Uis {
-                    state: m.0,
+                    state: "Change",
                     uit: "MouseMovement",
                     key: "Unknown".into(),
                     pos: [xy[0], xy[1], 0.0],
-                    delta: m.1,
-                    gp: over_gui,
+                    delta: d,
+                    gp,
                 });
             }
-            // (a press on a handle: after the handle's MouseButton1Down)
-            let q = if adorn_hot && !over_gui {
+            if uis_wheel != 0.0 {
+                self.plugin_ui.queue.push(In::Uis {
+                    state: "Change",
+                    uit: "MouseWheel",
+                    key: "Unknown".into(),
+                    pos: [xy[0], xy[1], uis_wheel.signum()],
+                    delta: [0.0; 2],
+                    gp,
+                });
+            }
+            let btn_q = if adorn_handles && !over_gui {
                 &mut self.plugin_ui.late
             } else {
                 &mut self.plugin_ui.queue
             };
-            push_buttons(ctx, q, over_gui || adorn_handles, xy);
-            if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
-                self.plugin_ui.uis_left_held = true;
-            }
-            if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
-                self.plugin_ui.uis_left_held = false;
-            }
-        } else if self.plugin_ui.uis_left_held && !ctx.input(|i| i.pointer.primary_down()) {
-            // (let go outside the view: where the pointer was last over it)
-            self.plugin_ui.uis_left_held = false;
-            let last = prev_xy.unwrap_or(xy);
-            self.plugin_ui.queue.push(In::Uis {
-                state: "End",
-                uit: "MouseButton1",
-                key: "Unknown".into(),
-                pos: [last[0], last[1], 0.0],
-                delta: [0.0; 2],
-                gp: false,
-            });
+            push_buttons(ctx, btn_q, deferred, gp, xy);
         }
         if !(active && pointer.is_some() && !over_gui) {
             // (a release outside still ends a press the mouse had)
-            for i in 0..2 {
-                let down = ctx.input(|inp| {
-                    if i == 0 {
-                        inp.pointer.primary_down()
-                    } else {
-                        inp.pointer.secondary_down()
-                    }
-                });
-                if self.plugin_ui.view_buttons[i] && !down {
-                    self.plugin_ui.view_buttons[i] = false;
-                    self.plugin_ui
-                        .queue
-                        .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
-                }
-            }
+            let buttons_down = ctx.input(|inp| [inp.pointer.primary_down(), inp.pointer.secondary_down()]);
+            self.plugin_ui
+                .reconcile_viewport_release_outside(buttons_down, pointer.is_some(), prev_xy);
         }
         took
     }
@@ -1767,60 +1778,8 @@ impl Editor {
             return;
         }
         let text_box = self.plugin_ui.has_text_focus();
-        let mods = ctx.input(|i| i.modifiers);
-        let mod_keys = [
-            (mods.shift, "LeftShift"),
-            (mods.ctrl || mods.command, "LeftControl"),
-            (mods.alt, "LeftAlt"),
-        ];
-        // (keys typed into a widget aren't UserInputService's either — except
-        // when the user is hovering/working in the 3D viewport with an active
-        // exclusive user plugin and no widget TextBox has keyboard focus, or
-        // when the Mobile/Tablet Virtual Keyboard injected keys this frame)
-        let vp_exclusive = !text_box
-            && self.plugins.has_exclusive_user_plugin()
-            && self.plugin_ui.view.xy.is_some();
-        let vk_active = !text_box && self.mobile_ui.virtual_keyboard.frame_has_virtual_keys;
-        let in_widget = !vp_exclusive && !vk_active && self.plugin_ui.slots.iter().any(|s| s.focused);
         if ctx.egui_wants_keyboard_input() && !text_box {
-            // Release any modifier that went up while an egui text field had
-            // focus so plugins don't see Alt/Ctrl/Shift stuck down afterward.
-            for (down, name) in mod_keys {
-                if !down && self.plugin_ui.keys_down.remove(name) && !in_widget {
-                    self.plugin_ui.queue.push(In::Uis {
-                        state: "End",
-                        uit: "Keyboard",
-                        key: name.to_string(),
-                        pos: [0.0; 3],
-                        delta: [0.0; 2],
-                        gp: false,
-                    });
-                }
-            }
             return;
-        }
-        // egui does not emit `Event::Key` for standalone modifier press/release
-        // transitions; synthesize them from `modifiers` so edit plugins (such as
-        // Roblox's Draggers) observe LeftAlt/LeftControl/LeftShift cleanly.
-        for (down, name) in mod_keys {
-            let was_down = self.plugin_ui.keys_down.contains(name);
-            if down != was_down {
-                if down {
-                    self.plugin_ui.keys_down.insert(name.to_string());
-                } else {
-                    self.plugin_ui.keys_down.remove(name);
-                }
-                if !in_widget {
-                    self.plugin_ui.queue.push(In::Uis {
-                        state: if down { "Begin" } else { "End" },
-                        uit: "Keyboard",
-                        key: name.to_string(),
-                        pos: [0.0; 3],
-                        delta: [0.0; 2],
-                        gp: false,
-                    });
-                }
-            }
         }
         let keys: Vec<(egui::Key, bool)> = ctx.input(|i| {
             i.raw
@@ -1845,16 +1804,16 @@ impl Editor {
             } else {
                 self.plugin_ui.keys_down.remove(name);
             }
+            if text_box {
+                continue;
+            }
             // The PluginMouse's KeyDown before UserInputService's InputBegan.
-            if active && !text_box && !in_widget {
-                if let Some(ch) = plugin_mouse_key_char(name) {
+            if active {
+                if let Some(ch) = mouse_key_char(name) {
                     self.plugin_ui
                         .queue
                         .push(In::Mouse(if down { "KeyDown" } else { "KeyUp" }, Some(ch)));
                 }
-            }
-            if in_widget {
-                continue;
             }
             self.plugin_ui.queue.push(In::Uis {
                 state: if down { "Begin" } else { "End" },
@@ -1951,74 +1910,75 @@ impl Editor {
     pub(super) fn prepare_plugin_ui_flush(&mut self) -> PluginUiFlush {
         self.plugin_ui.frame += 1;
         let frame = self.plugin_ui.frame;
-        let has_edit_slots = self
-            .plugin_ui
-            .slots
-            .iter()
-            .any(|s| s.at == Where::Edit && (s.drawn + 2 >= frame || s.open || s.enabled) && !s.gui.layout.is_empty());
+        let mut any_layout_changed = self.plugin_ui.core.take_layout_change();
+        let world = self.game.play.is_none() && !self.game.gui.layout.is_empty();
+        if self.game.play.is_none() && self.game.gui.take_layout_change() {
+            any_layout_changed = true;
+        }
+        let mut has_edit_slots = false;
+        let mut active_sig: u64 = u64::from(world);
+        for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
+            if s.at != Where::Edit {
+                continue;
+            }
+            if s.gui.take_layout_change() {
+                any_layout_changed = true;
+            }
+            if (s.drawn + 2 >= frame || s.open || s.enabled) && !s.gui.layout.is_empty() {
+                has_edit_slots = true;
+                active_sig = active_sig.wrapping_mul(31).wrapping_add(i as u64 + 2);
+            }
+        }
+        if active_sig != self.plugin_ui.layout_sources_sig {
+            self.plugin_ui.layout_sources_sig = active_sig;
+            any_layout_changed = true;
+        }
         // Layout of every GUI drawn in the edit viewport (world SurfaceGui /
         // BillboardGui and StarterGui from `game.gui`), overlaid with CoreGui
         // and open plugin dock widgets.
-        let world = self.game.play.is_none() && !self.game.gui.layout.is_empty();
-        let layout = if !has_edit_slots && !world {
-            if self.plugin_ui.core.layout != self.plugin_ui.layout_sent {
-                let l = self.plugin_ui.core.layout.clone();
-                self.plugin_ui.layout_sent = l.clone();
-                Some(l)
+        let layout = if !any_layout_changed {
+            None
+        } else if !has_edit_slots && !world {
+            let sig = layout_fingerprint(&self.plugin_ui.core.layout);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
+                Some(self.plugin_ui.core.layout.clone())
             } else {
                 None
             }
         } else {
-            let mut l: HashMap<Ref, GuiBox> = if world { self.game.gui.layout.clone() } else { HashMap::new() };
+            let mut cap = self.plugin_ui.core.layout.len();
+            if world {
+                cap += self.game.gui.layout.len();
+            }
+            for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
+                if s.drawn + 2 >= frame || s.open || s.enabled {
+                    cap += s.gui.layout.len();
+                }
+            }
+            let mut l: HashMap<Ref, GuiBox> = HashMap::with_capacity(cap);
+            if world {
+                l.extend(self.game.gui.layout.iter().map(|(k, v)| (*k, *v)));
+            }
             l.extend(self.plugin_ui.core.layout.iter().map(|(k, v)| (*k, *v)));
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
                 if s.drawn + 2 >= frame || s.open || s.enabled {
                     l.extend(s.gui.layout.iter().map(|(k, v)| (*k, *v)));
                 }
             }
-            if l != self.plugin_ui.layout_sent {
-                self.plugin_ui.layout_sent = l.clone();
+            let sig = layout_fingerprint(&l);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
                 Some(l)
             } else {
                 None
             }
         };
-        let raw_queue = std::mem::take(&mut self.plugin_ui.queue);
-        let view = self.plugin_ui.view;
-        // Order same-frame focus transitions like Roblox Studio: when a
-        // DockWidgetPluginGui blurs because the user clicked in the 3D
-        // viewport (or another widget), fire widget WindowFocusReleased first,
-        // then UserInputService.WindowFocused, and only then the viewport's
-        // MouseButton1 Begin / widget click. Otherwise a docked widget drawn
-        // after the viewport in egui_dock fires WindowFocusReleased *after*
-        // StartDrag and immediately cancels the drag on the press frame.
-        let need_refocus = self.plugin_ui.need_viewport_refocus
-            && self.plugin_ui.os_focused == Some(true)
-            && view.xy.is_some();
-        if need_refocus {
-            self.plugin_ui.need_viewport_refocus = false;
+        let queue = std::mem::take(&mut self.plugin_ui.queue);
+        if !self.plugin_ui.next_frame_queue.is_empty() {
+            self.plugin_ui.queue.append(&mut self.plugin_ui.next_frame_queue);
         }
-        let has_widget_blur = raw_queue.iter().any(|e| matches!(e, In::Focus(_, false)));
-        let queue = if has_widget_blur || need_refocus {
-            let mut blurs = Vec::new();
-            let mut vp_focus = Vec::new();
-            let mut rest = Vec::with_capacity(raw_queue.len());
-            for ev in raw_queue {
-                match ev {
-                    In::Focus(_, false) => blurs.push(ev),
-                    In::UisWindowFocus(true) => vp_focus.push(ev),
-                    other => rest.push(other),
-                }
-            }
-            if need_refocus && vp_focus.is_empty() {
-                vp_focus.push(In::UisWindowFocus(true));
-            }
-            blurs.extend(vp_focus);
-            blurs.extend(rest);
-            blurs
-        } else {
-            raw_queue
-        };
+        let view = self.plugin_ui.view;
         let active_mouse = self.plugins.active_mouse();
         let keys = if self.plugin_ui.keys_down != self.plugin_ui.keys_sent {
             let k = self.plugin_ui.keys_down.clone();
@@ -2047,7 +2007,6 @@ impl Editor {
             cam_sent,
             dt,
             vp_rect,
-            device: self.game.device_input(),
         }
     }
 
@@ -2151,9 +2110,6 @@ pub(super) struct PluginUiFlush {
     pub(super) cam_sent: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
     dt: f32,
     vp_rect: Option<Rect>,
-    /// The simulated device: edit-mode scripts and plugins see its input
-    /// flags too (measured: a phone makes TouchEnabled true in edit mode).
-    device: rustudio_engine::runtime::ext::DeviceInput,
 }
 
 pub(super) fn apply_plugin_ui_flush(
@@ -2167,25 +2123,27 @@ pub(super) fn apply_plugin_ui_flush(
     let had_queue = !flush.queue.is_empty();
     let view = flush.view;
     let mut mouse_changed = false;
+    let mut view_size_changed = false;
+    let hit_rot = crate::plugin_host::api::mouse::ray_look_rot(view.ray.1);
     if let Ok(mut w) = rustudio_engine::runtime::world(lua) {
         if let Some(rect) = view.rect.or(flush.vp_rect) {
-            w.input.view_size = [rect.width(), rect.height()];
+            let next_vs = [rect.width(), rect.height()];
+            view_size_changed = w.input.view_size != next_vs;
+            w.input.view_size = next_vs;
         }
-        w.input.device = flush.device;
         let next_xy = view.xy.unwrap_or([-1.0, -1.0]);
         mouse_changed = w.input.mouse_xy != next_xy;
         w.input.mouse_xy = next_xy;
-        w.input.mouse_buttons = view.mouse_buttons;
         w.input.mouse_ray = view.ray;
         w.input.mouse_target = view.hit.map(|h| h.0);
         w.input.mouse_hit = view.hit.map(|h| rustudio_core::math::Xform {
             pos: h.1,
-            rot: glam::Mat3::IDENTITY,
+            rot: hit_rot,
         });
         if view.hit.is_none() && view.xy.is_some() {
             w.input.mouse_hit = Some(rustudio_core::math::Xform {
                 pos: view.ray.0 + view.ray.1 * 10000.0,
-                rot: glam::Mat3::IDENTITY,
+                rot: hit_rot,
             });
         }
         if let Some(layout) = flush.layout {
@@ -2197,13 +2155,16 @@ pub(super) fn apply_plugin_ui_flush(
     }
     crate::plugin_host::api::mouse::set_pointer_in_view(lua, view.xy.is_some());
     if let Some(now) = flush.cam_now {
-        if cam_sent.is_none_or(|s| !same_cam(&s, &now)) {
+        let dom_stale = rustudio_engine::runtime::world(lua)
+            .ok()
+            .and_then(|w| read_camera(w.d()))
+            .is_none_or(|dom_cam| !same_cam(&dom_cam, &now));
+        if cam_sent.is_none_or(|s| !same_cam(&s, &now)) || dom_stale {
             write_camera(rt, &now);
             *cam_sent = Some(now);
         }
     }
-    let _ = rustudio_engine::runtime::ext::fire_device_changes(lua);
-    if layout_changed {
+    if layout_changed || view_size_changed {
         let _ = rustudio_engine::runtime::ext::fire_layout_changes(lua);
     }
     if had_queue {
@@ -2214,7 +2175,7 @@ pub(super) fn apply_plugin_ui_flush(
         fire_inputs(rt, flush.queue, flush.active_mouse, gui_service);
     }
     crate::play::game::step_smooth_scrolls(rt, flush.dt);
-    if had_queue || had_keys || mouse_changed {
+    if had_queue || had_keys || (mouse_changed && flush.active_mouse.is_some()) {
         rt.spawn_global("__rs_input_frame_end", vec![Value::Number(0.0)]);
     }
 }
@@ -2291,11 +2252,53 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
 }
 
 /// Fires queued input in the entered edit VM, in order.
+fn layout_fingerprint(map: &HashMap<Ref, GuiBox>) -> (usize, u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for (r, b) in map {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        r.hash(&mut h);
+        b.pos[0].to_bits().hash(&mut h);
+        b.pos[1].to_bits().hash(&mut h);
+        b.size[0].to_bits().hash(&mut h);
+        b.size[1].to_bits().hash(&mut h);
+        b.rot.to_bits().hash(&mut h);
+        b.text.map(|t| [t[0].to_bits(), t[1].to_bits()]).hash(&mut h);
+        b.text_fits.hash(&mut h);
+        b.canvas.map(|c| [c[0].to_bits(), c[1].to_bits()]).hash(&mut h);
+        b.window.map(|w| [w[0].to_bits(), w[1].to_bits()]).hash(&mut h);
+        b.canvas_fit
+            .map(|f| [f.basis[0].to_bits(), f.basis[1].to_bits(), f.floor[0].to_bits(), f.floor[1].to_bits(), f.scale.to_bits()])
+            .hash(&mut h);
+        let v = h.finish();
+        xor_acc ^= v;
+        sum_acc = sum_acc.wrapping_add(v);
+    }
+    (map.len(), xor_acc, sum_acc)
+}
+
 fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mouse: Option<Ref>, gui_service: Option<Ref>) {
     let lua = &rt.lua;
+    let mut pending = false;
     for ev in queue {
-        match ev {
-            In::Gui(evs) => crate::play::game::fire_gui_events(rt, evs, gui_service),
+        let boundary = match ev {
+            In::Gui(evs) => {
+                let has_boundary = evs.iter().any(|e| match e {
+                    rustudio_engine::gui::GuiEvent::Fire(_, name, args) => match *name {
+                        "MouseMoved" | "MouseEnter" | "MouseLeave" => false,
+                        "InputBegan" | "InputChanged" | "InputEnded" => !matches!(
+                            args.first(),
+                            Some(rustudio_engine::gui::GuiArg::Input { button: 0, .. })
+                        ),
+                        _ => true,
+                    },
+                    rustudio_engine::gui::GuiEvent::GuiStateChanged(_) => false,
+                    _ => true,
+                });
+                crate::play::game::fire_gui_events(rt, evs, gui_service);
+                has_boundary
+            }
             In::Uis {
                 state,
                 uit,
@@ -2304,39 +2307,30 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                 delta,
                 gp,
             } => {
-                if let Some(btn) = match uit {
-                    "MouseButton1" => Some(0),
-                    "MouseButton2" => Some(1),
-                    "MouseButton3" => Some(2),
-                    _ => None,
-                } {
-                    if let Some(mut w) = rt.world_mut() {
-                        match state {
-                            "Begin" => w.input.mouse_buttons[btn] = true,
-                            "End" | "Cancel" => w.input.mouse_buttons[btn] = false,
-                            _ => {}
-                        }
+                let Ok(s_state) = lua.create_string(state) else {
+                    if pending {
+                        rt.dispatch();
                     }
-                } else if uit == "Keyboard" {
-                    if let Some(mut w) = rt.world_mut() {
-                        match state {
-                            "Begin" => {
-                                w.keys_down.insert(key.clone());
-                            }
-                            "End" | "Cancel" => {
-                                w.keys_down.remove(&key);
-                            }
-                            _ => {}
-                        }
+                    return;
+                };
+                let Ok(s_uit) = lua.create_string(uit) else {
+                    if pending {
+                        rt.dispatch();
                     }
-                }
-                let s = |x: &str| Value::String(lua.create_string(x).expect("lua string"));
+                    return;
+                };
+                let Ok(s_key) = lua.create_string(&key) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
                 rt.spawn_global(
                     "__rs_input_event",
                     vec![
-                        s(state),
-                        s(uit),
-                        s(&key),
+                        Value::String(s_state),
+                        Value::String(s_uit),
+                        Value::String(s_key),
                         Value::Number(pos[0] as f64),
                         Value::Number(pos[1] as f64),
                         Value::Number(pos[2] as f64),
@@ -2345,22 +2339,50 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         Value::Boolean(gp),
                     ],
                 );
+                uit != "MouseMovement"
             }
             In::Mouse(name, key) => {
                 if let Some(m) = active_mouse {
                     let args = match key {
-                        Some(k) => vec![Value::String(lua.create_string(&k).expect("lua string"))],
+                        Some(k) => {
+                            let Ok(s) = lua.create_string(&k) else {
+                                if pending {
+                                    rt.dispatch();
+                                }
+                                return;
+                            };
+                            vec![Value::String(s)]
+                        }
                         None => vec![],
                     };
                     rt.fire(m, name, args);
                 }
+                !matches!(name, "Move" | "Idle")
             }
-            In::Close(r) => W::close(rt, r),
-            In::Show(r) => rt.set(r, "Enabled", Value::Boolean(true)),
-            In::Focus(r, on) => rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]),
-            In::Drag(r, name) => W::drag_fire(rt, r, name),
-            In::XDrag(r, name) => W::explorer_drag_fire(rt, r, name),
-            In::DragEnd => W::drag_end(lua),
+            In::Close(r) => {
+                W::close(rt, r);
+                true
+            }
+            In::Show(r) => {
+                rt.set(r, "Enabled", Value::Boolean(true));
+                true
+            }
+            In::Focus(r, on) => {
+                rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]);
+                true
+            }
+            In::Drag(r, name) => {
+                W::drag_fire(rt, r, name);
+                true
+            }
+            In::XDrag(r, name) => {
+                W::explorer_drag_fire(rt, r, name);
+                true
+            }
+            In::DragEnd => {
+                W::drag_end(lua);
+                true
+            }
             In::MouseDragEnter(refs) => {
                 if let Some(m) = active_mouse {
                     let alive: Vec<Ref> = match rt.world_mut() {
@@ -2377,6 +2399,7 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         rt.fire(m, "DragEnter", vec![Value::Table(t)]);
                     }
                 }
+                true
             }
             In::ViewportHover(entered) => {
                 let svc = rt.world_mut().and_then(|w| {
@@ -2390,21 +2413,16 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         vec![],
                     );
                 }
+                false
             }
-            In::UisWindowFocus(focused) => {
-                let svc = rt.world_mut().and_then(|w| {
-                    let d = w.d();
-                    d.find_child(d.dom.root_ref(), "UserInputService")
-                });
-                if let Some(uis) = svc {
-                    rt.fire(
-                        uis,
-                        if focused { "WindowFocused" } else { "WindowFocusReleased" },
-                        vec![],
-                    );
-                }
-            }
+        };
+        pending = true;
+        if boundary {
+            rt.dispatch();
+            pending = false;
         }
+    }
+    if pending {
         rt.dispatch();
     }
 }
@@ -2496,21 +2514,15 @@ fn explorer_drag_widget(
     XGui::Drop(p)
 }
 
-/// UserInputService's MouseMovement input for the pointer now at `now`
-/// over the view (`prev`: where it was last frame, None when it was not
-/// over the view): InputBegan as it comes in, InputChanged when it moved
-/// (state, delta); None when it stayed put.
-fn mouse_motion(prev: Option<[f32; 2]>, now: [f32; 2]) -> Option<(&'static str, [f32; 2])> {
-    match prev {
-        None => Some(("Begin", [0.0, 0.0])),
-        Some(p) if p != now => Some(("Change", [now[0] - p[0], now[1] - p[1]])),
-        Some(_) => None,
-    }
-}
-
 /// UserInputService's InputBegan / InputEnded for mouse buttons pressed
 /// this frame (gameProcessed: over GUI).
-fn push_buttons(ctx: &egui::Context, q: &mut Vec<In>, gp: bool, xy: [f32; 2]) {
+fn push_buttons(
+    ctx: &egui::Context,
+    q: &mut Vec<In>,
+    mut defer_b1_up: Option<&mut Vec<In>>,
+    gp: bool,
+    xy: [f32; 2],
+) {
     let presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
         i.events
             .iter()
@@ -2527,14 +2539,21 @@ fn push_buttons(ctx: &egui::Context, q: &mut Vec<In>, gp: bool, xy: [f32; 2]) {
             egui::PointerButton::Middle => "MouseButton3",
             _ => continue,
         };
-        q.push(In::Uis {
+        let ev = In::Uis {
             state: if down { "Begin" } else { "End" },
             uit,
             key: "Unknown".into(),
             pos: [xy[0], xy[1], 0.0],
             delta: [0.0; 2],
             gp,
-        });
+        };
+        if !down && b == egui::PointerButton::Primary {
+            if let Some(next_q) = defer_b1_up.as_deref_mut() {
+                next_q.push(ev);
+                continue;
+            }
+        }
+        q.push(ev);
     }
 }
 
@@ -2551,23 +2570,433 @@ pub fn set_persist_dir(dir: Option<PathBuf>) {
 }
 
 impl Editor {
-    /// The nearest part along a ray, locked ones too (Mouse.Target: Studio
-    /// reports the locked Baseplate, F57).
+    /// The nearest part (or Workspace.Terrain) along a ray, locked ones too
+    /// (Mouse.Target: Studio reports the locked Baseplate, F57), skipping
+    /// `Mouse.TargetFilter` and its descendants.
     fn plugin_pick(&self, ray: &rustudio_core::math::Ray) -> Option<(Ref, f32)> {
+        let filter = self.plugins.edit_mouse_target_filter();
         let mut best: Option<(f32, Ref)> = None;
         for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
+            if let Some(f) = filter {
+                if sp.r == f || self.game.doc.is_ancestor(f, sp.r) {
+                    continue;
+                }
+            }
             let oc = b.truncate() - ray.origin;
             let along = oc.dot(ray.dir);
             if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
                 continue;
             }
-            if let Some((t, _)) = self.ray_part(ray, sp) {
+            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
                 if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                 }
             }
         }
+        if let Some(terrain_ref) = self
+            .game
+            .doc
+            .workspace()
+            .and_then(|ws| self.game.doc.find_child(ws, "Terrain"))
+        {
+            let skipped = filter.is_some_and(|f| terrain_ref == f || self.game.doc.is_ancestor(f, terrain_ref));
+            if !skipped {
+                let max_d = best.map_or(10000.0, |(bt, _)| bt);
+                if let Some((_, _, v)) = self.game.terrain_drawn.as_ref() {
+                    if v.count() > 0 {
+                        if let Some((hit_pos, _)) = crate::terrain_editor::ray_voxels(v, ray.origin, ray.dir, max_d, false) {
+                            let t = (hit_pos - ray.origin).dot(ray.dir);
+                            if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+                                best = Some((t, terrain_ref));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         best.map(|(t, r)| (r, t))
+    }
+
+    /// True when a touch landing at `pos` inside `rect` hits any visible 3D
+    /// plugin adornment (`Handles`, `ArcHandles`, `SphereHandleAdornment`,
+    /// `CylinderHandleAdornment`, `ConeHandleAdornment`, `LineHandleAdornment`,
+    /// `BoxHandleAdornment`, `ImageHandleAdornment`, `PyramidHandleAdornment`)
+    /// under `Workspace` or `CoreGui`, including adornments whose `Adornee` is
+    /// a `Model` (resolved via its world bounding box).
+    pub(crate) fn plugin_touch_hits_adornment_cached(&mut self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        if self.plugins.is_idle() {
+            return false;
+        }
+        let xy_key = [pos.x, pos.y];
+        if let Some((f, k, a, _)) = self.plugin_ui.cached_adorn_hit {
+            if f == self.game.frame_no && k == xy_key {
+                return a;
+            }
+        }
+        let (a, h) = self.plugin_touch_hits_adornment_detail(rect, pos);
+        self.plugin_ui.cached_adorn_hit = Some((self.game.frame_no, xy_key, a, h));
+        a
+    }
+
+    pub(crate) fn plugin_touch_hits_adornment(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        self.plugin_touch_hits_adornment_detail(rect, pos).0
+    }
+
+    pub(crate) fn plugin_touch_hits_adornment_detail(&self, rect: egui::Rect, pos: egui::Pos2) -> (bool, bool) {
+        const ADORN_TOUCH_PX: f32 = 32.0;
+        const HANDLE_R: f32 = 0.55;
+        let doc = &self.game.doc;
+        let root = doc.dom.root_ref();
+        let resolve_adornee = |r: Ref, inst: &rbx_dom_weak::Instance| -> Option<(rustudio_core::math::Xform, glam::Vec3)> {
+            let target_ref = match doc.prop(r, "Adornee") {
+                Some(Variant::Ref(a)) if doc.exists(a) => Some(a),
+                _ => {
+                    let par = inst.parent();
+                    doc.exists(par).then_some(par)
+                }
+            }?;
+            let target_cls = doc.class_of(target_ref)?;
+            if target_cls == "Terrain" {
+                return Some((
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::ZERO,
+                        rot: glam::Mat3::IDENTITY,
+                    },
+                    glam::Vec3::ZERO,
+                ));
+            }
+            if target_cls == "Bone" {
+                return Some((rustudio_core::attachment::world(doc, target_ref, true)?, glam::Vec3::ZERO));
+            }
+            if rustudio_core::doc::is_a(&target_cls, "Attachment") {
+                return Some((rustudio_core::attachment::world(doc, target_ref, false)?, glam::Vec3::ZERO));
+            }
+            if target_cls == "Model" {
+                let basis_rot = match doc.prop(target_ref, "PrimaryPart") {
+                    Some(Variant::Ref(pp)) if pp.is_some() && doc.exists(pp) => {
+                        match doc.prop(pp, "CFrame") {
+                            Some(Variant::CFrame(pcf)) => rustudio_core::math::Xform::from_cframe(&pcf).rot,
+                            _ => glam::Mat3::IDENTITY,
+                        }
+                    }
+                    _ => glam::Mat3::IDENTITY,
+                };
+                let inv_rot = basis_rot.transpose();
+                let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+                for sub in doc.subtree(target_ref) {
+                    if doc.class_of(sub).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                        if let (Some(Variant::CFrame(c)), Some(Variant::Vector3(s))) =
+                            (doc.prop(sub, "CFrame"), doc.prop(sub, "Size"))
+                        {
+                            let x = rustudio_core::math::Xform::from_cframe(&c);
+                            let sv = rustudio_core::math::v3(s);
+                            let local_pos = inv_rot * x.pos;
+                            let local_rot = inv_rot * x.rot;
+                            let e = local_rot.x_axis.abs() * sv.x * 0.5
+                                + local_rot.y_axis.abs() * sv.y * 0.5
+                                + local_rot.z_axis.abs() * sv.z * 0.5;
+                            lo = lo.min(local_pos - e);
+                            hi = hi.max(local_pos + e);
+                        }
+                    }
+                }
+                if lo.x <= hi.x {
+                    return Some((
+                        rustudio_core::math::Xform {
+                            pos: basis_rot * ((lo + hi) * 0.5),
+                            rot: basis_rot,
+                        },
+                        hi - lo,
+                    ));
+                }
+                return None;
+            }
+            if let Some(Variant::CFrame(cf)) = doc.prop(target_ref, "CFrame") {
+                let ad_xf = rustudio_core::math::Xform::from_cframe(&cf);
+                let ad_size = match doc.prop(target_ref, "Size") {
+                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                    _ => glam::Vec3::ZERO,
+                };
+                return Some((ad_xf, ad_size));
+            }
+            None
+        };
+        let seg_hit = |p0: glam::Vec3, p1: glam::Vec3| -> bool {
+            match (self.game.cam.project(rect, p0), self.game.cam.project(rect, p1)) {
+                (Some(a), Some(b)) => {
+                    let ab = b - a;
+                    let len2 = ab.length_sq();
+                    let t = if len2 > 1e-4 {
+                        ((pos - a).dot(ab) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (a + ab * t).distance(pos) <= ADORN_TOUCH_PX
+                }
+                (Some(a), None) => a.distance(pos) <= ADORN_TOUCH_PX,
+                (None, Some(b)) => b.distance(pos) <= ADORN_TOUCH_PX,
+                (None, None) => false,
+            }
+        };
+        let sphere_hit = |center: glam::Vec3, radius: f32| -> bool {
+            self.game.cam.project(rect, center).is_some_and(|sp| {
+                let screen_r = radius / self.game.cam.world_per_px(rect, center).max(1e-4);
+                sp.distance(pos) <= (screen_r + ADORN_TOUCH_PX * 0.5).max(ADORN_TOUCH_PX)
+            })
+        };
+        let cached_refs = self.plugin_ui.core.adorn_refs();
+        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() && !self.plugin_ui.core.has_synced() {
+            let mut out = Vec::new();
+            for top in [doc.find_child(root, "CoreGui"), doc.workspace()].into_iter().flatten() {
+                out.extend(
+                    doc.dom
+                        .descendants_of(top)
+                        .filter(|i| {
+                            matches!(
+                                i.class.as_str(),
+                                "BoxHandleAdornment"
+                                    | "SphereHandleAdornment"
+                                    | "CylinderHandleAdornment"
+                                    | "ConeHandleAdornment"
+                                    | "LineHandleAdornment"
+                                    | "ImageHandleAdornment"
+                                    | "PyramidHandleAdornment"
+                                    | "Handles"
+                                    | "ArcHandles"
+                                    | "WireframeHandleAdornment"
+                            )
+                        })
+                        .map(|i| i.referent()),
+                );
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let adorn_iter: Box<dyn Iterator<Item = Ref> + '_> = if !cached_refs.is_empty() {
+            Box::new(cached_refs.iter().copied())
+        } else if !fallback_refs.is_empty() {
+            Box::new(fallback_refs.iter().copied())
+        } else {
+            return (false, false);
+        };
+        let mut hit_any = false;
+        let mut hit_handles = false;
+        for r in adorn_iter {
+            let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                let cls = inst.class.as_str();
+                if matches!(
+                    cls,
+                    "BoxHandleAdornment"
+                        | "SphereHandleAdornment"
+                        | "CylinderHandleAdornment"
+                        | "ConeHandleAdornment"
+                        | "LineHandleAdornment"
+                        | "ImageHandleAdornment"
+                        | "PyramidHandleAdornment"
+                        | "Handles"
+                        | "ArcHandles"
+                        | "WireframeHandleAdornment"
+                ) {
+                    let visible = match doc.prop(r, "Visible") {
+                        Some(Variant::Bool(b)) => b,
+                        _ => true,
+                    };
+                    if visible {
+                        if let Some((ad_xf, ad_size)) = resolve_adornee(r, inst) {
+                            let hit = match cls {
+                                "Handles" => {
+                                    let faces = match doc.prop(r, "Faces") {
+                                        Some(Variant::Faces(f)) => f,
+                                        _ => rbx_dom_weak::types::Faces::all(),
+                                    };
+                                    use rbx_dom_weak::types::Faces as F;
+                                    [
+                                        (F::RIGHT, glam::Vec3::X),
+                                        (F::LEFT, -glam::Vec3::X),
+                                        (F::TOP, glam::Vec3::Y),
+                                        (F::BOTTOM, -glam::Vec3::Y),
+                                        (F::BACK, glam::Vec3::Z),
+                                        (F::FRONT, -glam::Vec3::Z),
+                                    ]
+                                    .into_iter()
+                                    .any(|(flag, n)| {
+                                        if !faces.contains(flag) {
+                                            return false;
+                                        }
+                                        let out = (n * ad_size).abs().max_element() * 0.5 + 2.0;
+                                        sphere_hit(ad_xf.apply(n * out), HANDLE_R)
+                                    })
+                                }
+                                "ArcHandles" => {
+                                    let radius = (ad_size * 0.5).length() + 2.0;
+                                    let axes = match doc.prop(r, "Axes") {
+                                        Some(Variant::Axes(x)) => x,
+                                        _ => rbx_dom_weak::types::Axes::all(),
+                                    };
+                                    use rbx_dom_weak::types::Axes as A;
+                                    const SEGMENTS: usize = 32;
+                                    [
+                                        (A::X, glam::Vec3::Y, glam::Vec3::Z),
+                                        (A::Y, glam::Vec3::X, glam::Vec3::Z),
+                                        (A::Z, glam::Vec3::X, glam::Vec3::Y),
+                                    ]
+                                    .into_iter()
+                                    .any(|(flag, u, v)| {
+                                        if !axes.contains(flag) {
+                                            return false;
+                                        }
+                                        (0..SEGMENTS).any(|i| {
+                                            let t0 = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                                            let t1 = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                                            let p0 = ad_xf.apply((u * t0.cos() + v * t0.sin()) * radius);
+                                            let p1 = ad_xf.apply((u * t1.cos() + v * t1.sin()) * radius);
+                                            seg_hit(p0, p1)
+                                        })
+                                    })
+                                }
+                                _ => {
+                                    let rel = match doc.prop(r, "SizeRelativeOffset") {
+                                        Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                                        _ => glam::Vec3::ZERO,
+                                    };
+                                    let local = match doc.prop(r, "CFrame") {
+                                        Some(Variant::CFrame(lcf)) => rustudio_core::math::Xform::from_cframe(&lcf),
+                                        _ => rustudio_core::math::Xform {
+                                            pos: glam::Vec3::ZERO,
+                                            rot: glam::Mat3::IDENTITY,
+                                        },
+                                    };
+                                    let off_xf = rustudio_core::math::Xform {
+                                        pos: ad_xf.apply(ad_size * rel * 0.5),
+                                        rot: ad_xf.rot,
+                                    };
+                                    let base = rustudio_core::math::Xform {
+                                        pos: off_xf.apply(local.pos),
+                                        rot: off_xf.rot * local.rot,
+                                    };
+                                    let num_prop = |k: &str, def: f32| match doc.prop(r, k) {
+                                        Some(Variant::Float32(v)) => v,
+                                        Some(Variant::Float64(v)) => v as f32,
+                                        _ => def,
+                                    };
+                                    match cls {
+                                        "SphereHandleAdornment" => {
+                                            sphere_hit(base.pos, num_prop("Radius", 1.0))
+                                        }
+                                        "ConeHandleAdornment" | "PyramidHandleAdornment" => {
+                                            let h = num_prop("Height", 1.0);
+                                            seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -h)))
+                                        }
+                                        "CylinderHandleAdornment" => {
+                                            let h = num_prop("Height", 1.0) * 0.5;
+                                            let r_ad = num_prop("Radius", 1.0);
+                                            let r_ad = if r_ad.is_finite() && r_ad > 0.0 { r_ad } else { 0.0 };
+                                            let inner_r = num_prop("InnerRadius", 0.0).clamp(0.0, r_ad);
+                                            let ring_r = if inner_r > 1e-4 { (r_ad + inner_r) * 0.5 } else { r_ad };
+                                            const RING_SEGS: usize = 16;
+                                            let ring_hit = (0..RING_SEGS).any(|i| {
+                                                let t0 = i as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                let t1 = (i + 1) as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                seg_hit(
+                                                    base.apply(glam::Vec3::new(t0.cos() * ring_r, t0.sin() * ring_r, 0.0)),
+                                                    base.apply(glam::Vec3::new(t1.cos() * ring_r, t1.sin() * ring_r, 0.0)),
+                                                )
+                                            });
+                                            ring_hit
+                                                || (inner_r <= 1e-4
+                                                    && seg_hit(
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, -h)),
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, h)),
+                                                    ))
+                                        }
+                                        "LineHandleAdornment" => {
+                                            let l = num_prop("Length", 5.0);
+                                            seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -l)))
+                                        }
+                                        "BoxHandleAdornment" => {
+                                            let sz = match doc.prop(r, "Size") {
+                                                Some(Variant::Vector3(v)) => rustudio_core::math::v3(v) * 0.5,
+                                                _ => glam::Vec3::splat(0.5),
+                                            };
+                                            seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, 0.0, -sz.z)),
+                                                base.apply(glam::Vec3::new(0.0, 0.0, sz.z)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(-sz.x, 0.0, 0.0)),
+                                                base.apply(glam::Vec3::new(sz.x, 0.0, 0.0)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, -sz.y, 0.0)),
+                                                base.apply(glam::Vec3::new(0.0, sz.y, 0.0)),
+                                            )
+                                        }
+                                        _ => self
+                                            .game
+                                            .cam
+                                            .project(rect, base.pos)
+                                            .is_some_and(|sp| sp.distance(pos) <= ADORN_TOUCH_PX),
+                                    }
+                                }
+                            };
+                            if hit {
+                                hit_any = true;
+                                if matches!(cls, "Handles" | "ArcHandles") {
+                                    hit_handles = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        (hit_any, hit_handles)
+    }
+
+    /// True when a touch landing at `pos` inside `rect` hits an interactive
+    /// plugin target (CoreGui sink, 3D Handles/ArcHandles/HandleAdornment
+    /// including Eclipse Animator's CurrentCamera Axis gizmos, or an unlocked
+    /// 3D part such as a rig body part). Empty sky and locked background parts
+    /// like Baseplate return false so 1-finger drags smoothly orbit/look the
+    /// camera even while an exclusive-mouse plugin is active.
+    pub(crate) fn plugin_touch_hits_3d_target(&self, rect: Rect, pos: Pos2) -> bool {
+        if self.ui.show_gui
+            && (self.plugin_ui.core.pointer_over_sink()
+                || self.plugin_ui.core_pointer_over_interactive_or_opaque(pos))
+        {
+            return true;
+        }
+        if rustudio_engine::gui::share().adorn_hot {
+            return true;
+        }
+        {
+            let _ch = rustudio_engine::gui::share_channel(1);
+            if rustudio_engine::gui::share().adorn_hot {
+                return true;
+            }
+        }
+        if self.plugin_touch_hits_adornment(rect, pos) {
+            return true;
+        }
+        // When an animation editor plugin (e.g. Roblox's AnimationClipEditor) is open,
+        // joint selection uses taps (always Primary click) and posing uses 3D handle
+        // adornments (caught above). Never hijack 1-finger drags on arbitrary unlocked
+        // 3D parts (floors, walls, or rig body away from handles) so users can always
+        // orbit/look the camera smoothly around their rig.
+        if self.plugin_ui.has_open_animation_widget() {
+            return false;
+        }
+        // Unlocked 3D parts (e.g. character rig limbs/body parts, models) route 1-finger
+        // drags to the active plugin; locked background parts (e.g. Baseplate) fall
+        // through to camera look so users can always look left/right around their scene.
+        let doc = &self.game.doc;
+        let ray = self.game.cam.ray(rect, pos);
+        if let Some((hit_ref, _)) = self.plugin_pick(&ray) {
+            let locked = matches!(doc.prop(hit_ref, "Locked"), Some(Variant::Bool(true)));
+            if !locked {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2826,7 +3255,7 @@ impl Editor {
                 .show(ctx, |ui| {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                     child.set_clip_rect(rect);
-                    child.painter().rect_filled(rect, 0.0, rustudio_engine::theme::bg());
+                    child.painter().rect_filled(rect, 0.0, rustudio_engine::theme::BG);
                     self.plugin_widget_ui(&mut child, i as u32);
                 });
         }
@@ -2987,40 +3416,6 @@ mod tests {
         assert!(new.contains_key(&w) && !new.contains_key(&game));
     }
 
-    /// Pointer motion over the edit view reaches the edit DataModel's
-    /// UserInputService: InputBegan (MouseMovement) as the pointer comes in,
-    /// then InputChanged (MouseMovement) at each move, positions in view
-    /// pixels. Roblox's UIEditor moves / resizes GUIs only from InputChanged
-    /// (UIEditor.rbxm main onInputChanged), so without it dragging a Frame
-    /// or its handles did nothing.
-    #[test]
-    fn view_pointer_motion_reaches_user_input_service() {
-        assert_eq!(mouse_motion(None, [5.0, 6.0]), Some(("Begin", [0.0, 0.0])));
-        assert_eq!(mouse_motion(Some([5.0, 6.0]), [5.0, 6.0]), None);
-        assert_eq!(mouse_motion(Some([5.0, 6.0]), [8.0, 2.0]), Some(("Change", [3.0, -4.0])));
-        let (mut h, mut doc) = host_with(
-            r#"
-            local UIS = game:GetService("UserInputService")
-            UIS.InputBegan:Connect(function(io, gp) print("[T] began", io.UserInputType.Name, io.Position.X, io.Position.Y, gp) end)
-            UIS.InputChanged:Connect(function(io, gp) print("[T] changed", io.UserInputType.Name, io.Position.x, io.Position.y, io.Delta.X, io.Delta.Y, gp) end)
-            "#,
-        );
-        run(&mut h, &mut doc, 2);
-        let mut q = Vec::new();
-        let mut prev = None;
-        for xy in [[350.0, 250.0], [360.0, 255.0], [360.0, 255.0]] {
-            if let Some((state, delta)) = mouse_motion(prev, xy) {
-                q.push(In::Uis { state, uit: "MouseMovement", key: "Unknown".into(), pos: [xy[0], xy[1], 0.0], delta, gp: false });
-            }
-            prev = Some(xy);
-        }
-        assert_eq!(q.len(), 2);
-        h.with_edit(&mut doc, |rt| fire_inputs(rt, q, None, None));
-        let out = run(&mut h, &mut doc, 2);
-        assert!(out.iter().any(|l| l == "[T] began MouseMovement 350 250 false"), "{out:#?}");
-        assert!(out.iter().any(|l| l.starts_with("[T] changed MouseMovement 360 255 ")), "{out:#?}");
-    }
-
     #[test]
     fn dock_states_place_as_studio() {
         use crate::panels::{plugin_placement, Spot};
@@ -3099,26 +3494,6 @@ mod tests {
         assert!(!log.iter().any(|(_, t)| t.contains("attempt to index nil")), "{log:#?}");
     }
 
-    /// Rojo's sync confirmation: the plugin destroys its enabled widget
-    /// (the × runs BindToClose → Abort → the Roact portal unmounts); the
-    /// widget is left parentless in the DataModel and must lose its panel.
-    #[test]
-    fn a_destroyed_widget_has_no_panel() {
-        let (mut h, mut doc) = host_with(
-            r#"
-            local w = plugin:CreateDockWidgetPluginGui("D", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 200, 200))
-            w:BindToClose(function() w:Destroy() end)
-            "#,
-        );
-        run(&mut h, &mut doc, 4);
-        let items = h.ui_items();
-        let w = items.iter().find(|u| matches!(&u.kind, UiKind::DockWidget { id, .. } if id == "D")).map(|u| u.r).unwrap();
-        assert!(widget_alive(&doc, w));
-        h.with_edit(&mut doc, |rt| W::close(rt, w));
-        run(&mut h, &mut doc, 2);
-        assert!(!widget_alive(&doc, w));
-    }
-
     #[test]
     fn create_dock_widget_yields_a_frame() {
         let (mut h, mut doc) = host_with(
@@ -3134,40 +3509,335 @@ mod tests {
     }
 
     #[test]
-    fn restored_prefers_in_session_state_and_skips_bundled_on_mobile() {
-        let bundled = "edit_rustudio___test_StyleEditor_StyleEditor";
-        let user = "edit_user___test_Plug_Panel";
-        {
-            let mut r = reg();
-            let saved = r.saved.get_or_insert_with(HashMap::new);
-            saved.insert(bundled.to_string(), Saved { enabled: true, docked: true });
-            saved.insert(user.to_string(), Saved { enabled: true, docked: true });
-            r.now.remove(bundled);
-            r.now.remove(user);
-        }
-        // Desktop restores both from saved state; Mobile skips desktop bundled Studio panels.
-        assert_eq!(restored_for_ui(bundled, false), Some(true));
-        assert_eq!(restored_for_ui(bundled, true), None);
-        assert_eq!(restored_for_ui(user, true), Some(true));
+    fn deferred_b1_up_pending_clears_without_duplication_or_loss() {
+        // 1. Active viewport next frame with primary button released: clears flag and button state
+        // without emitting a duplicate Button1Up.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_deferred_b1_up_active(false, false);
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(!ui.view_buttons[0]);
+        assert!(ui.queue.is_empty());
 
-        // Closing widgets in-session updates `r.now`; switching places must honor `r.now`
-        // rather than snapping back to stale `r.saved`.
-        {
-            let mut r = reg();
-            r.now.insert(bundled.to_string(), Saved { enabled: false, docked: true });
-            r.now.insert(user.to_string(), Saved { enabled: false, docked: true });
-        }
-        assert_eq!(restored_for_ui(bundled, false), Some(false));
-        assert_eq!(restored_for_ui(user, false), Some(false));
-        assert_eq!(restored_for_ui(user, true), Some(false));
+        // 2. Active viewport next frame when primary button is held again without a new tap:
+        // flag still clears so a subsequent release outside viewport is never lost.
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_deferred_b1_up_active(false, true);
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(ui.view_buttons[0]);
+        ui.reconcile_viewport_release_outside([false, false], false, Some([12.0, 24.0]));
+        assert!(!ui.view_buttons[0]);
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Mouse("Button1Up", None))),
+            "subsequent real Button1Up must not be swallowed"
+        );
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Uis { state: "End", uit: "MouseButton1", .. })),
+            "paired Uis End(MouseButton1) must fire on outside release"
+        );
 
-        // Clean up global registry entries used by this test.
-        let mut r = reg();
-        if let Some(saved) = r.saved.as_mut() {
-            saved.remove(bundled);
-            saved.remove(user);
+        // 3. Pointer leaves viewport (or plugin deactivates) right after a quick tap:
+        // suppresses duplicate Button1Up because it is already queued, and clears both flags.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_viewport_release_outside([false, false], false, Some([5.0, 6.0]));
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(!ui.view_buttons[0]);
+        assert!(ui.queue.is_empty(), "deferred Button1Up must not be doubled on pointer leave");
+
+        // 4. Plugin deactivation / pointer leave while primary_down is still true:
+        // deferred_b1_up_pending clears unconditionally so a later release is never swallowed.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_viewport_release_outside([true, false], false, Some([5.0, 6.0]));
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(ui.view_buttons[0]);
+        ui.reconcile_viewport_release_outside([false, false], false, Some([5.0, 6.0]));
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Mouse("Button1Up", None))),
+            "release after deactivation/leave must not be lost"
+        );
+
+        // 5. Full reset (Play start / plugin idle) clears deferred state and queued events.
+        let mut ui = PluginUi::default();
+        ui.view_buttons = [true, true];
+        ui.deferred_b1_up_pending = true;
+        ui.next_frame_queue.push(In::Mouse("Button1Up", None));
+        ui.reset_viewport_pointer_state();
+        assert!(!ui.deferred_b1_up_pending);
+        assert_eq!(ui.view_buttons, [false, false]);
+        assert!(ui.next_frame_queue.is_empty());
+    }
+
+    #[test]
+    fn plugin_widget_in_rect_layer_check_does_not_deadlock_with_concurrent_repaint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(640.0, 480.0));
+        let panel_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::Vec2::new(300.0, 200.0));
+        let cover_rect = Rect::from_min_size(Pos2::new(100.0, 50.0), egui::Vec2::new(160.0, 120.0));
+        let covered_pos = Pos2::new(150.0, 100.0);
+        let uncovered_pos = Pos2::new(40.0, 40.0);
+
+        // Warm-up frame so egui populates layer areas for `ctx.layer_id_at`.
+        let warmup_input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(covered_pos)],
+            ..Default::default()
+        };
+        let mut warmup_out = ctx.run_ui(warmup_input, |ui| {
+            let ui_ctx = ui.ctx();
+            egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                .order(egui::Order::Middle)
+                .fixed_pos(panel_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(panel_rect, Sense::click_and_drag());
+                });
+            egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(cover_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                });
+        });
+        warmup_out.textures_delta.clear();
+
+        // Hammer `ctx.request_repaint()` (write-lock on `egui::Context`) from a background
+        // thread while the main thread repeatedly runs the `interact_pos` + `layer_id_at`
+        // sequence. A nested `ctx.layer_id_at` inside `ctx.input` deadlocks immediately
+        // under `parking_lot::RwLock`'s write-preferring fairness.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        let bg_ctx = ctx.clone();
+        let repainter = std::thread::spawn(move || {
+            while !bg_stop.load(Ordering::Relaxed) {
+                bg_ctx.request_repaint();
+            }
+        });
+
+        let start = Instant::now();
+        for frame in 0..40 {
+            let covered = frame % 2 == 0;
+            let pos = if covered { covered_pos } else { uncovered_pos };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let mut frame_out = ctx.run_ui(input, |ui| {
+                let ui_ctx = ui.ctx();
+                let resp = egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(panel_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(panel_rect, Sense::click_and_drag())
+                    })
+                    .inner;
+                egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(cover_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                    });
+
+                for _ in 0..200 {
+                    let interact_pos = ui_ctx.input(|i| i.pointer.interact_pos());
+                    let layer_hit = interact_pos.is_some_and(|p| {
+                        panel_rect.contains(p)
+                            && ui_ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
+                    });
+                    let in_rect =
+                        resp.hovered() || resp.is_pointer_button_down_on() || layer_hit;
+                    if covered {
+                        assert!(!layer_hit, "foreground layer must occlude covered pointer");
+                        assert!(!in_rect, "occluded pointer must not report in_rect");
+                    } else {
+                        assert!(layer_hit, "uncovered pointer in panel_rect must hit base layer");
+                        assert!(in_rect, "uncovered pointer must report in_rect");
+                    }
+                }
+            });
+            frame_out.textures_delta.clear();
         }
-        r.now.remove(bundled);
-        r.now.remove(user);
+
+        stop.store(true, Ordering::Relaxed);
+        repainter.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected non-deadlocking interact_pos + layer_id_at loop to finish quickly, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn animation_clip_editor_allows_camera_look_on_unlocked_parts_but_still_hits_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("UnlockedFloorOrLimb")
+                .with_property("Locked", false)
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(10.0, 10.0, 10.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        // Open a mock AnimationClipEditor widget slot.
+        ed.plugin_ui.slots.push(Slot {
+            key: "edit_AnimationClipEditor_main".into(),
+            at: Where::Edit,
+            r: Ref::none(),
+            plugin: None,
+            state: String::new(),
+            gui: Gui::default(),
+            open: true,
+            want: true,
+            enabled: true,
+            asked: None,
+            drawn: 0,
+            rect: None,
+            focused: false,
+            fix_left: 0,
+            win: None,
+            last_fix_rect: None,
+            hover_stale: false,
+            synced_visible: true,
+        });
+        assert!(ed.plugin_ui.has_open_animation_widget());
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+        // Dragging on an unlocked 3D part without a handle adornment must allow camera look/orbit.
+        assert!(
+            !ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor must not hijack 1-finger camera look on unlocked 3D parts"
+        );
+
+        // Adding a visible SphereHandleAdornment at the same spot MUST still hit for joint dragging.
+        let _adorn = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("SphereHandleAdornment")
+                .with_name("JointHandle")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Radius", 1.5f32)
+                .with_property("Visible", true),
+        );
+        assert!(
+            ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor 3D handle adornments must remain draggable"
+        );
+    }
+
+    #[test]
+    fn plugin_touch_hits_adornment_detail_distinguishes_handles_from_handle_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("RigPart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+
+        let cone = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ConeHandleAdornment")
+                .with_name("GizmoCone")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Height", 2.0f32)
+                .with_property("Radius", 0.5f32)
+                .with_property("Visible", true),
+        );
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, center), (true, false));
+        assert!(ed.plugin_touch_hits_adornment(rect, center));
+
+        ed.game.doc.dom.destroy(cone);
+        let handles = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("Handles")
+                .with_name("MoveHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let handle_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(3.0, 2.0, 0.0))
+            .expect("projected Handles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, handle_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, handle_pos));
+
+        ed.game.doc.dom.destroy(handles);
+        let _arc = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ArcHandles")
+                .with_name("RotateHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let radius = (glam::Vec3::new(2.0, 2.0, 2.0) * 0.5).length() + 2.0;
+        let arc_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(0.0, 2.0 + radius, 0.0))
+            .expect("projected ArcHandles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, arc_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, arc_pos));
+    }
+}
+
+impl PluginUi {
+    /// True when an interactive animation plugin widget (such as Roblox's
+    /// AnimationClipEditor) is currently open.
+    pub fn has_open_animation_widget(&self) -> bool {
+        self.slots.iter().any(|s| s.open && s.key.contains("Animation"))
     }
 }

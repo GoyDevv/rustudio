@@ -2,17 +2,15 @@
 //! result at once or an operation the editor polls every frame.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use serde_json::{json, Value as J};
 
 use super::server::ToolResult;
-#[cfg(not(target_arch = "wasm32"))]
-use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{clip_text, tree, Op, ProfileGuard, Step};
+use super::{project_apply, sessions, tree, Op, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -68,27 +66,26 @@ impl Editor {
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
-            "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
-            "screenshot" => Ok(Step::Wait(
-                Op::Shot {
-                    save: s(a, "path").map(PathBuf::from),
-                    requested: false,
-                    settled: false,
-                    asked: Instant::now(),
-                    #[cfg(target_arch = "wasm32")]
-                    readback: None,
-                },
-                Duration::from_secs(40),
-            )),
-            #[cfg(not(target_arch = "wasm32"))]
+            "clear_output" => {
+                self.game.log.clear();
+                self.mcp.output.lines.clear();
+                Ok(ToolResult::text("Output cleared").into())
+            }
+            "get_selection" => Ok(self.mcp_get_selection().into()),
+            "set_selection" => self.mcp_set_selection(a).map(Into::into),
+            "get_camera" => Ok(self.mcp_get_camera().into()),
+            "screenshot" => {
+                let save = s(a, "path").map(PathBuf::from);
+                if save.is_some() && !self.mcp.settings.groups.edit {
+                    Err("Saving a screenshot to disk (`path`) requires the Edit tool group to be enabled.".into())
+                } else {
+                    Ok(Step::Wait(Op::Shot { save, requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(40)))
+                }
+            }
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => Ok(ToolResult::json(&self.mcp_live_status()).into()),
-            "capture_profile" => self.mcp_capture_profile(a),
-            #[cfg(not(target_arch = "wasm32"))]
-            "profile_diff" => self.mcp_profile_diff(a).map(Into::into),
-            "inspect_pixel" => self.mcp_inspect_pixel(a),
             "run_luau" => self.mcp_run_luau(a),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
@@ -96,51 +93,37 @@ impl Editor {
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
             "insert_model" => self.mcp_writable().and_then(|_| self.mcp_insert_model(a)).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
             "apply_project" => self.mcp_apply_project(a).map(Into::into),
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
             "ui_action" => self.mcp_ui_action(a).map(Into::into),
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
-            #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
             "join_team_create" => self.mcp_join(a),
-            #[cfg(not(target_arch = "wasm32"))]
             "save_place" => self.mcp_save_place(a).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
-            "upload_asset" => self.mcp_upload_asset(a),
-            #[cfg(not(target_arch = "wasm32"))]
-            "upload_assets" => self.mcp_upload_assets(a),
             "team_create_commit_drafts" => self.mcp_drafts(a, true).map(Into::into),
             "team_create_discard_drafts" => self.mcp_drafts(a, false).map(Into::into),
             "team_create_wait" => self.mcp_tc_wait(a),
-            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_status" => Ok(ToolResult::json(&self.file_sync_mcp_status(a)).into()),
-            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_diff" => self.file_sync_mcp_diff(a).map(|j| ToolResult::json(&j).into()),
-            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_attach" => self.mcp_writable().and_then(|_| self.file_sync_mcp_attach(a)).map(|j| ToolResult::json(&j).into()),
-            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_apply" => self.mcp_writable().and_then(|_| self.file_sync_mcp_apply(a)).map(|j| ToolResult::json(&j).into()),
-            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_detach" => self.file_sync_mcp_detach(a).map(|j| ToolResult::json(&j).into()),
-            _ => Err(format!("Unknown tool {tool}")),
+            // Eclipse Animator tools: the plugin's handlers, run as Luau in the edit DataModel.
+            t if t.starts_with("eclipse_") => super::eclipse::luau_args(t, a).and_then(|args| self.mcp_run_luau(&args)),
+            _ => self.mcp_call_extra(tool, a),
         };
         r.unwrap_or_else(|e| Step::Done(ToolResult::error(e)))
     }
-
     /// Edit-DataModel writes need edit mode.
     fn mcp_writable(&self) -> R<()> {
-        if self.game.play.is_some() {
-            return Err("Play is running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err("Play is starting or running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
         }
         if self.place_loading() {
             return Err("A place is still loading; try again when it has opened.".into());
@@ -163,45 +146,17 @@ impl Editor {
 
     fn mcp_session_info(&self) -> ToolResult {
         let doc = &self.game.doc;
-        #[cfg(not(target_arch = "wasm32"))]
         let me = std::process::id() as u64;
-        #[cfg(target_arch = "wasm32")]
-        let me = 0u64;
-        #[cfg(not(target_arch = "wasm32"))]
         let others: Vec<J> = sessions::list().into_iter().filter(|v| v.get("pid").and_then(|p| p.as_u64()) != Some(me)).collect();
-        #[cfg(target_arch = "wasm32")]
-        let others: Vec<J> = Vec::new();
         let groups: Vec<&str> = super::settings::Group::ALL.iter().filter(|g| self.mcp.settings.groups.allows(**g)).map(|g| g.key()).collect();
         let live = self.mcp_live_activity().map(|l| if l.joined { "connected" } else { "joining" });
-        #[cfg(not(target_arch = "wasm32"))]
-        let project = self.project.as_ref().map(|p| p.file.display().to_string());
-        #[cfg(target_arch = "wasm32")]
-        let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
-            "platform": if cfg!(target_arch = "wasm32") {
-                "web"
-            } else if cfg!(target_os = "ios") {
-                "ios"
-            } else if cfg!(target_os = "android") {
-                "android"
-            } else {
-                "desktop"
-            },
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
-            "roblox_place": doc.cloud.as_ref().map(|o| {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version, "local_copy": o.local_copy })
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version })
-                }
-            }),
+            "roblox_place": doc.cloud.as_ref().map(|o| json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version, "local_copy": o.local_copy })),
             "team_create": live,
-            "project": project,
+            "project": self.project.as_ref().map(|p| p.file.display().to_string()),
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
@@ -269,7 +224,6 @@ impl Editor {
                         }
                     }
                 }
-                #[cfg(not(target_arch = "wasm32"))]
                 if self.game.play.is_none() {
                     let ea = &self.game.edit_audio;
                     if class == "Sound"
@@ -328,204 +282,6 @@ impl Editor {
         Ok(ToolResult::text(out))
     }
 
-    fn mcp_get_bytecode(&self, a: &J) -> R<ToolResult> {
-        use rustudio_engine::bytecode_dump::{self, BytecodeDumpOptions, NativeTarget};
-
-        let (script_label, chunk_name, src) = if let Some(inline) = s(a, "source") {
-            let label = s(a, "path").unwrap_or("<inline>").to_string();
-            let chunk = label.rsplit('.').next().unwrap_or("inline").to_string();
-            (label, chunk, inline.to_string())
-        } else {
-            let p = req(a, "path")?;
-            let r = self.mcp_resolve(p)?;
-            let doc = &self.game.doc;
-            let full = tree::path(doc, r);
-            let name = doc
-                .dom
-                .get_by_ref(r)
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "Script".to_string());
-            let text = if let Some(buf) = self.scripts.bufs.get(&r) {
-                buf.text.clone()
-            } else if let Some(Variant::String(s)) = doc.prop(r, "Source") {
-                s
-            } else {
-                return Err(format!(
-                    "{full} has no Source (a {})",
-                    doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()
-                ));
-            };
-            (full, name, text)
-        };
-
-        let mode = s(a, "mode").unwrap_or("bytecode");
-        if !matches!(mode, "bytecode" | "remarks" | "ir" | "asm" | "hex") {
-            return Err(format!(
-                "unknown mode \"{mode}\" (expected bytecode, remarks, ir, asm, or hex)"
-            ));
-        }
-
-        let opt_level = num(a, "opt_level").map_or(2, |n| (n.round() as i64).clamp(0, 2) as u8);
-        let debug_level = num(a, "debug_level").map_or(1, |n| (n.round() as i64).clamp(0, 2) as u8);
-        let type_info_level =
-            num(a, "type_info_level").map_or(1, |n| (n.round() as i64).clamp(0, 1) as u8);
-        let target = match s(a, "target").unwrap_or("host") {
-            "host" => NativeTarget::Host,
-            "x64_sysv" => NativeTarget::X64SystemV,
-            "x64_win" => NativeTarget::X64Windows,
-            "arm64" => NativeTarget::Arm64,
-            other => {
-                return Err(format!(
-                    "unknown target \"{other}\" (expected host, x64_sysv, x64_win, or arm64)"
-                ));
-            }
-        };
-
-        let opts = BytecodeDumpOptions {
-            opt_level,
-            debug_level,
-            type_info_level,
-            dump_code: true,
-            dump_lines: true,
-            dump_source: flag(a, "include_source", true),
-            dump_locals: flag(a, "include_locals", false),
-            dump_remarks: flag(a, "include_remarks", true),
-            dump_types: flag(a, "include_types", false),
-            dump_constants: flag(a, "include_constants", false),
-        };
-
-        let o0_insns = if opt_level > 0 {
-            let o0_opts = BytecodeDumpOptions {
-                opt_level: 0,
-                debug_level,
-                type_info_level,
-                dump_code: false,
-                dump_lines: false,
-                dump_source: false,
-                dump_locals: false,
-                dump_remarks: false,
-                dump_types: false,
-                dump_constants: false,
-            };
-            bytecode_dump::compile_dump(&src, &o0_opts)
-                .ok()
-                .map(|o| o.instruction_count)
-        } else {
-            None
-        };
-
-        let compiled = match mode {
-            "bytecode" => bytecode_dump::compile_dump(&src, &opts).map(|out| {
-                let text = out.dump.clone();
-                (out, text)
-            }),
-            "remarks" => {
-                let mut r_opts = opts;
-                r_opts.dump_source = true;
-                r_opts.dump_remarks = true;
-                bytecode_dump::compile_dump(&src, &r_opts).map(|out| {
-                    let text = out.remarks.clone();
-                    (out, text)
-                })
-            }
-            "hex" => bytecode_dump::compile_dump(&src, &opts).map(|out| {
-                let text = bytecode_dump::format_hex_dump(&out.bytecode);
-                (out, text)
-            }),
-            "ir" | "asm" => {
-                let include_ir = mode == "ir";
-                let include_asm = mode == "asm";
-                match bytecode_dump::compile_native_disasm_annotated(
-                    &src,
-                    &opts,
-                    &chunk_name,
-                    target,
-                    include_ir,
-                    include_asm,
-                    opts.dump_types || include_ir,
-                ) {
-                    Ok((out, Ok(text))) => Ok((out, text)),
-                    Ok((_, Err(err))) => return Err(err),
-                    Err(e) => Err(e),
-                }
-            }
-            _ => unreachable!(),
-        };
-
-        let (out, raw_text) = match compiled {
-            Ok(v) => v,
-            Err(err) => {
-                return Ok(ToolResult::json(&json!({
-                    "ok": false,
-                    "script": script_label,
-                    "mode": mode,
-                    "opt_level": opt_level,
-                    "error": {
-                        "line": err.line,
-                        "message": err.message,
-                    }
-                })));
-            }
-        };
-
-        // Discover function headers and optionally slice to matching functions.
-        let is_header = |line: &str| {
-            line.starts_with("Function ") || line.starts_with("; function ")
-        };
-        let functions: Vec<&str> = raw_text.lines().filter(|l| is_header(l)).collect();
-
-        let filtered_lines: Vec<&str> = if let Some(fn_q) = s(a, "function").map(str::trim).filter(|q| !q.is_empty()) {
-            let needle = fn_q.to_ascii_lowercase();
-            let mut keep = false;
-            let mut acc = Vec::new();
-            for line in raw_text.lines() {
-                if is_header(line) {
-                    keep = line.to_ascii_lowercase().contains(&needle);
-                }
-                if keep {
-                    acc.push(line);
-                }
-            }
-            acc
-        } else {
-            raw_text.lines().collect()
-        };
-
-        let max_lines = num(a, "max_lines").map_or(400, |n| (n.round() as usize).clamp(1, 10000));
-        let total_lines = filtered_lines.len();
-        let truncated = total_lines > max_lines;
-        let output = filtered_lines
-            .into_iter()
-            .take(max_lines)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let mut stats = json!({
-            "bytecode_bytes": out.bytecode.len(),
-            "functions": out.function_count,
-            "instructions": out.instruction_count,
-            "compile_us": out.compile_us,
-        });
-        if let Some(o0) = o0_insns {
-            stats["o0_instructions"] = json!(o0);
-            stats["o0_delta"] = json!(out.instruction_count as isize - o0 as isize);
-        }
-
-        Ok(ToolResult::json(&json!({
-            "ok": true,
-            "script": script_label,
-            "mode": mode,
-            "opt_level": opt_level,
-            "debug_level": debug_level,
-            "target": if matches!(mode, "ir" | "asm") { Some(target.label()) } else { None },
-            "stats": stats,
-            "functions": functions,
-            "total_lines": total_lines,
-            "truncated": truncated,
-            "output": output,
-        })))
-    }
-
     fn mcp_grep(&self, a: &J) -> R<ToolResult> {
         let pattern = req(a, "pattern")?;
         let limit = num(a, "limit").map_or(200, |l| l.clamp(1.0, 2000.0) as usize);
@@ -546,7 +302,10 @@ impl Editor {
                     total += 1;
                     if hits.len() < limit {
                         let mut t = l.trim().to_string();
-                        clip_text(&mut t, 200);
+                        if t.len() > 200 {
+                            t.truncate(t.floor_char_boundary(200));
+                            t.push('…');
+                        }
                         hits.push(format!("{p}:{}: {t}", n + 1));
                     }
                 }
@@ -600,37 +359,30 @@ impl Editor {
         };
         let done = match side {
             None => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    return Err("Edit-mode Luau eval isn't available in Rustudio Web yet. Use set_properties / set_source / create_instance in edit mode, or start play and pass target \"server\" or \"client\".".into());
+                if self.game.play.is_some() || self.game.is_starting_play() {
+                    return Err("Play is starting or running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if self.game.play.is_some() {
-                        return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
-                    }
-                    if self.place_loading() {
-                        return Err("A place is still loading; try again when it has opened.".into());
-                    }
-                    let identity = rustudio_engine::runtime::security::COMMAND;
-                    self.edit_audio_tick();
-                    let ea_len = self.game.edit_audio.lengths.clone();
-                    let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
-                        if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
-                            for (&r, &len) in &ea_len {
-                                w.input.sound_len.insert(r, len);
-                            }
+                if self.place_loading() {
+                    return Err("A place is still loading; try again when it has opened.".into());
+                }
+                let identity = rustudio_engine::runtime::security::COMMAND;
+                self.edit_audio_tick();
+                let ea_len = self.game.edit_audio.lengths.clone();
+                let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
+                    if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
+                        for (&r, &len) in &ea_len {
+                            w.input.sound_len.insert(r, len);
                         }
-                        rustudio_player::luau_eval::start(&rt.lua, &code, id, identity)?;
-                        rt.dispatch();
-                        Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
-                    })??;
-                    self.edit_audio_tick();
-                    if sync_done.is_some() {
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
                     }
-                    sync_done.map(|v| (v, 0))
+                    rustudio_player::luau_eval::start(&rt.lua, &code, id, identity)?;
+                    rt.dispatch();
+                    Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
+                })??;
+                self.edit_audio_tick();
+                if sync_done.is_some() {
+                    self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
                 }
+                sync_done.map(|v| (v, 0))
             }
             Some(side) => {
                 if !self.game.is_playing() {
@@ -648,20 +400,10 @@ impl Editor {
 
     fn mcp_eval_poll(&mut self, side: Option<Side>, id: u64) -> Option<J> {
         match side {
-            None => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
-                        Ok(r) => r,
-                        Err(e) => Some(json!({ "ok": false, "error": e })),
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = id;
-                    Some(json!({ "ok": false, "error": "Edit-mode Luau eval is unavailable on web" }))
-                }
-            }
+            None => match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
+                Ok(r) => r,
+                Err(e) => Some(json!({ "ok": false, "error": e })),
+            },
             Some(side) => self.game.mcp_eval_poll(side, id),
         }
     }
@@ -841,7 +583,6 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_insert_model(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
         let parent = match s(a, "parent") {
@@ -854,7 +595,6 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>() })))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_apply_project(&mut self, a: &J) -> R<ToolResult> {
         let dry = flag(a, "dry_run", true);
         if !dry {
@@ -891,7 +631,6 @@ impl Editor {
         Ok(ToolResult::text(format!("{} {label}", if undo { "Undid" } else { "Redid" })))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_plugin(&mut self, tool: &str, a: &J) -> R<ToolResult> {
         if tool == "load_plugin" {
             let file = path_arg(a, "file")?;
@@ -920,7 +659,6 @@ impl Editor {
 
     fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
         let name = req(a, "action")?;
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = crate::plugin_host::Trigger::parse(name) {
             match t {
                 crate::plugin_host::Trigger::Button(tb, b) => self.plugin_harness_click(&tb, &b),
@@ -940,26 +678,20 @@ impl Editor {
 
     fn mcp_play(&mut self, a: &J) -> R<Step> {
         use crate::studio_ui::RunType;
-        if self.game.play.is_some() {
-            return Err(format!("Already running ({}); call stop first", self.mcp_mode()));
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err(format!("Already running or starting ({}); call stop first", self.mcp_mode()));
         }
         let t = match s(a, "mode").unwrap_or("play") {
             "play" => RunType::Test,
             "run" => RunType::Run,
-            "server_clients" => {
-                if let Some(n) = a.get("clients").and_then(|v| v.as_u64()) {
-                    self.ui.server_client_count = n.min(8) as u8;
-                }
-                RunType::ServerClients
-            }
-            m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
+            m => return Err(format!("mode must be play or run (not {m:?})")),
         };
         self.start_run(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
     }
 
     fn mcp_stop(&mut self) -> R<Step> {
-        if self.game.play.is_none() {
+        if self.game.play.is_none() && !self.game.is_starting_play() {
             return Ok(Step::Done(ToolResult::text("Not playing")));
         }
         self.stop_play();
@@ -974,7 +706,6 @@ impl Editor {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
@@ -1033,6 +764,38 @@ impl Editor {
         Ok(ToolResult::text("Camera moved"))
     }
 
+    fn mcp_get_selection(&self) -> ToolResult {
+        let paths: Vec<String> = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .map(|&r| tree::path(&self.game.doc, r))
+            .collect();
+        ToolResult::json(&json!({ "paths": paths }))
+    }
+
+    fn mcp_set_selection(&mut self, a: &J) -> R<ToolResult> {
+        let arr = a.get("paths").and_then(|v| v.as_array()).ok_or("paths: array of instance paths")?;
+        let mut refs = Vec::with_capacity(arr.len());
+        for v in arr {
+            let p = v.as_str().ok_or("each path must be a string")?;
+            refs.push(self.mcp_resolve(p)?);
+        }
+        self.select(refs);
+        Ok(self.mcp_get_selection())
+    }
+
+    fn mcp_get_camera(&self) -> ToolResult {
+        let cam = &self.game.cam;
+        ToolResult::json(&json!({
+            "position": [cam.pos.x, cam.pos.y, cam.pos.z],
+            "yaw": cam.yaw.to_degrees(),
+            "pitch": cam.pitch.to_degrees(),
+            "fov": cam.fov_deg,
+        }))
+    }
+
     // ---------------------------------------------------------------- places
 
     fn mcp_may_replace(&self, a: &J) -> R<()> {
@@ -1050,7 +813,6 @@ impl Editor {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_open_place(&mut self, a: &J) -> R<Step> {
         let file = path_arg(a, "file")?;
         if !file.exists() {
@@ -1095,11 +857,10 @@ impl Editor {
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_save_place(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
-        if self.game.play.is_some() {
-            return Err("Play is running: stop first (the edit DataModel is put away while Play runs)".into());
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err("Play is starting or running: stop first (the edit DataModel is put away while Play runs)".into());
         }
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let xml = match ext.as_str() {
@@ -1120,304 +881,6 @@ impl Editor {
         }
         self.game.doc.save_to(&file)?;
         Ok(ToolResult::text(format!("Saved to {} (now the place's file)", file.display())))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_upload_asset(&mut self, a: &J) -> R<Step> {
-        let file = path_arg(a, "file")?;
-        if !file.is_file() {
-            return Err(format!("{} doesn't exist or isn't a file", file.display()));
-        }
-        let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-            format!(
-                "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                file.display()
-            )
-        })?;
-        if let Some(name) = s(a, "display_name").map(str::trim).filter(|n| !n.is_empty()) {
-            item.display_name = name.to_string();
-        }
-        if let Some(desc) = s(a, "description") {
-            item.description = desc.to_string();
-        }
-        if let Some(at) = s(a, "asset_type") {
-            let (asset_type, kind) = parse_asset_type(at)?;
-            item.asset_type = asset_type;
-            item.kind = kind;
-        }
-        let group_id = match a.get("group_id") {
-            None | Some(J::Null) => None,
-            Some(v) => {
-                let g = v.as_u64().filter(|&id| id > 0).ok_or("group_id must be a positive integer")?;
-                Some(g)
-            }
-        };
-        let asset_id = match a.get("asset_id") {
-            None | Some(J::Null) => None,
-            Some(v) => {
-                let id = v.as_u64().filter(|&id| id > 0).ok_or("asset_id must be a positive integer")?;
-                Some(id)
-            }
-        };
-        let expected_price = match a.get("expected_price") {
-            None | Some(J::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or("expected_price must be a non-negative integer")?),
-        };
-        let resolve_image_id = flag(a, "resolve_image_id", true);
-        let (session, user_id) = if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
-            None
-        } else {
-            self.game
-                .account
-                .shared_client()
-                .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id()))))
-        }
-        .ok_or("Not signed in to a Roblox account (sign in via the account button in the top-right corner).")?;
-        let meta = UploadMeta {
-            display_name: item.display_name.clone(),
-            description: item.description.clone(),
-            asset_type: item.asset_type,
-            kind: item.kind,
-            group_id,
-            user_id,
-            updated: asset_id.is_some(),
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("rustudio-mcp-upload".into())
-            .spawn(move || {
-                let res = crate::asset_manager::api::upload_import_item_ex(
-                    &session,
-                    &item,
-                    group_id,
-                    asset_id,
-                    expected_price,
-                    resolve_image_id,
-                );
-                let _ = tx.send(res);
-            })
-            .map_err(|e| format!("Could not start upload thread: {e}"))?;
-        Ok(Step::Wait(Op::Upload { rx, meta }, Duration::from_secs(180)))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_upload_assets(&mut self, a: &J) -> R<Step> {
-        let (jobs, skipped) = collect_batch_upload_items(a)?;
-        if jobs.is_empty() {
-            return Err(format!(
-                "No supported asset files to upload{}",
-                if skipped.is_empty() { String::new() } else { format!(" (skipped {} unsupported file(s))", skipped.len()) }
-            ));
-        }
-        let group_id = match a.get("group_id") {
-            None | Some(J::Null) => None,
-            Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("group_id must be a positive integer")?),
-        };
-        let expected_price = match a.get("expected_price") {
-            None | Some(J::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or("expected_price must be a non-negative integer")?),
-        };
-        let resolve_image_id = flag(a, "resolve_image_id", true);
-        let concurrency = num(a, "concurrency").unwrap_or(12.0).clamp(1.0, 32.0) as usize;
-        let manifest_path = match a.get("manifest_path") {
-            None | Some(J::Null) => None,
-            Some(_) => Some(path_arg(a, "manifest_path")?),
-        };
-        let (session, user_id) = if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
-            None
-        } else {
-            self.game
-                .account
-                .shared_client()
-                .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id()))))
-        }
-        .ok_or("Not signed in to a Roblox account (sign in via the account button in the top-right corner).")?;
-
-        let total = jobs.len();
-        let timeout_secs = (total as u64 * 15).clamp(180, 1140);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("rustudio-mcp-upload-batch".into())
-            .spawn(move || {
-                use std::sync::atomic::{AtomicUsize, Ordering};
-                use std::sync::{Arc, Mutex};
-
-                let started = Instant::now();
-                let slots: Arc<Mutex<Vec<Option<BatchUploadEntry>>>> =
-                    Arc::new(Mutex::new((0..total).map(|_| None).collect()));
-                let jobs = Arc::new(jobs);
-
-                let run_one = |sess: &rustudio_account::session::Session, idx: usize| -> BatchUploadEntry {
-                    let (item, asset_id) = &jobs[idx];
-                    let t0 = Instant::now();
-                    let result = crate::asset_manager::api::upload_import_item_ex(
-                        sess,
-                        item,
-                        group_id,
-                        *asset_id,
-                        expected_price,
-                        resolve_image_id,
-                    );
-                    BatchUploadEntry {
-                        file: item.path.clone(),
-                        display_name: item.display_name.clone(),
-                        description: item.description.clone(),
-                        asset_type: item.asset_type,
-                        kind: item.kind,
-                        updated: asset_id.is_some(),
-                        ms: t0.elapsed().as_millis(),
-                        result,
-                    }
-                };
-
-                // Warm CSRF on the first item if the session doesn't hold a token yet so the
-                // worker pool doesn't all race into duplicate 403 uploads simultaneously.
-                let start_idx = if !session.csrf_token_held() && total > 1 {
-                    let entry = run_one(&session, 0);
-                    slots.lock().unwrap()[0] = Some(entry);
-                    1
-                } else {
-                    0
-                };
-
-                let remaining = total.saturating_sub(start_idx);
-                let workers = concurrency.min(remaining.max(1));
-                let next = Arc::new(AtomicUsize::new(start_idx));
-                let mut handles = Vec::with_capacity(workers);
-                for w in 0..workers {
-                    let sess = session.downloader();
-                    let jobs = jobs.clone();
-                    let slots = slots.clone();
-                    let next = next.clone();
-                    let builder = std::thread::Builder::new().name(format!("rustudio-mcp-up-{w}"));
-                    if let Ok(h) = builder.spawn(move || loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= jobs.len() {
-                            break;
-                        }
-                        let (item, asset_id) = &jobs[idx];
-                        let t0 = Instant::now();
-                        let result = crate::asset_manager::api::upload_import_item_ex(
-                            &sess,
-                            item,
-                            group_id,
-                            *asset_id,
-                            expected_price,
-                            resolve_image_id,
-                        );
-                        let entry = BatchUploadEntry {
-                            file: item.path.clone(),
-                            display_name: item.display_name.clone(),
-                            description: item.description.clone(),
-                            asset_type: item.asset_type,
-                            kind: item.kind,
-                            updated: asset_id.is_some(),
-                            ms: t0.elapsed().as_millis(),
-                            result,
-                        };
-                        slots.lock().unwrap()[idx] = Some(entry);
-                    }) {
-                        handles.push(h);
-                    }
-                }
-                for h in handles {
-                    let _ = h.join();
-                }
-
-                let entries: Vec<BatchUploadEntry> = slots
-                    .lock()
-                    .unwrap()
-                    .iter_mut()
-                    .filter_map(Option::take)
-                    .collect();
-                let _ = tx.send(BatchUploadOutcome {
-                    entries,
-                    skipped,
-                    elapsed_s: started.elapsed().as_secs_f64(),
-                    group_id,
-                    user_id,
-                    manifest_path,
-                });
-            })
-            .map_err(|e| format!("Could not start batch upload thread: {e}"))?;
-        Ok(Step::Wait(Op::UploadBatch { rx }, Duration::from_secs(timeout_secs)))
-    }
-
-    // ---------------------------------------------------------------- profiling
-
-    fn mcp_capture_profile(&mut self, a: &J) -> R<Step> {
-        if self.mcp.pending.iter().any(|p| matches!(p.op, Op::Profile { .. })) {
-            return Err("A profile capture is already in progress in this window.".into());
-        }
-        let seconds = num(a, "seconds").unwrap_or(3.0).clamp(0.2, 60.0);
-        let exact = flag(a, "exact", false);
-        let capture_scripts = flag(a, "scripts", true) || exact;
-        let sample_hz = num(a, "sample_hz").map(|h| h.clamp(50.0, 10_000.0) as u32);
-        let instr = flag(a, "instr", false);
-        let gpu = flag(a, "gpu", true);
-        let top = num(a, "top").unwrap_or(25.0).clamp(1.0, 200.0) as usize;
-        let spikes = num(a, "spikes").unwrap_or(5.0).clamp(0.0, 50.0) as usize;
-        let save_path = match a.get("save_path") {
-            None | Some(J::Null) => None,
-            Some(_) => Some(path_arg(a, "save_path")?),
-        };
-
-        let prev_cfg = rustudio_core::profiler::config();
-        let was_paused = rustudio_core::profiler::status().paused;
-        let prev_script_live = rustudio_engine::script_profiler::live();
-        let prev_script_recording = rustudio_engine::script_profiler::recording();
-        let prev_script_exact = rustudio_engine::script_profiler::exact();
-        let prev_sample_hz = rustudio_engine::script_profiler::sample_hz();
-
-        let mut cfg = prev_cfg.clone();
-        cfg.history_secs = cfg.history_secs.max(seconds as f32 + 2.0);
-        cfg.instr_mode = instr;
-        cfg.gpu_timing = gpu;
-        rustudio_core::profiler::set_context(&format!("{} · {}", self.mcp_mode(), self.game.doc.title));
-        rustudio_core::profiler::set_config(cfg);
-        rustudio_core::profiler::enable();
-        rustudio_core::profiler::resume();
-        rustudio_core::profiler::clear();
-
-        if capture_scripts {
-            if let Some(hz) = sample_hz {
-                rustudio_engine::script_profiler::set_sample_hz(hz);
-            }
-            if exact {
-                rustudio_engine::script_profiler::set_exact(true);
-                rustudio_engine::script_profiler::clear_recording();
-            } else {
-                rustudio_engine::script_profiler::set_exact(false);
-                rustudio_engine::script_profiler::start_recording(true);
-            }
-        }
-
-        let guard = ProfileGuard::new(
-            prev_cfg,
-            was_paused,
-            capture_scripts,
-            prev_script_live,
-            prev_script_recording,
-            prev_script_exact,
-            prev_sample_hz,
-        );
-        Ok(Step::Wait(
-            Op::Profile {
-                started: Instant::now(),
-                duration: Duration::from_secs_f64(seconds),
-                top,
-                spikes,
-                save_path,
-                capture_scripts,
-                guard,
-            },
-            Duration::from_secs_f64(seconds + 30.0),
-        ))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_profile_diff(&self, a: &J) -> R<ToolResult> {
-        profile_diff(a)
     }
 
     // ---------------------------------------------------------------- live
@@ -1509,12 +972,7 @@ impl Editor {
                 r.is_error = !ok;
                 Some(r)
             }
-            #[cfg(not(target_arch = "wasm32"))]
             Op::Shot { save, requested, settled, asked } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked),
-            #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
-            }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
                 if playing == *want && (!*want || !self.place_loading()) {
@@ -1524,10 +982,7 @@ impl Editor {
                 }
                 None
             }
-            #[cfg(not(target_arch = "wasm32"))]
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
-            #[cfg(target_arch = "wasm32")]
-            Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
                 if let Some(e) = self.cloud.open_error.clone() {
                     return Some(ToolResult::error(format!("The place didn't open: {e}")));
@@ -1564,199 +1019,6 @@ impl Editor {
                 r.is_error = !ok;
                 Some(r)
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            Op::Upload { rx, meta } => match rx.try_recv() {
-                Ok(Ok(uploaded)) => {
-                    let asset_id = uploaded.asset_id;
-                    self.asset_manager.record_upload(
-                        asset_id,
-                        meta.display_name.clone(),
-                        meta.description.clone(),
-                        meta.kind,
-                        meta.group_id,
-                    );
-                    self.info(format!(
-                        "{} \"{}\" (rbxassetid://{asset_id})",
-                        if meta.updated { "Updated" } else { "Uploaded" },
-                        meta.display_name
-                    ));
-                    let creator = match meta.group_id {
-                        Some(gid) => json!({ "group_id": gid }),
-                        None => json!({ "user_id": meta.user_id }),
-                    };
-                    let mut body = json!({
-                        "asset_id": asset_id,
-                        "content_id": format!("rbxassetid://{asset_id}"),
-                        "asset_type": meta.asset_type,
-                        "display_name": meta.display_name,
-                        "updated": meta.updated,
-                        "creator": creator,
-                    });
-                    if let Some(rev) = uploaded.revision_id {
-                        body["revision_id"] = json!(rev);
-                    }
-                    if let Some(img_id) = uploaded.image_asset_id {
-                        body["image_asset_id"] = json!(img_id);
-                        body["image_content_id"] = json!(format!("rbxassetid://{img_id}"));
-                    }
-                    Some(ToolResult::json(&body))
-                }
-                Ok(Err(e)) => {
-                    self.error(format!("Upload failed for \"{}\": {e}", meta.display_name));
-                    Some(ToolResult::error(e))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(ToolResult::error("Asset upload thread stopped unexpectedly"))
-                }
-            },
-            #[cfg(not(target_arch = "wasm32"))]
-            Op::UploadBatch { rx } => match rx.try_recv() {
-                Ok(outcome) => {
-                    let mut assets = Vec::new();
-                    let mut errors = Vec::new();
-                    for e in outcome.entries {
-                        match e.result {
-                            Ok(uploaded) => {
-                                self.asset_manager.record_upload(
-                                    uploaded.asset_id,
-                                    e.display_name.clone(),
-                                    e.description.clone(),
-                                    e.kind,
-                                    outcome.group_id,
-                                );
-                                let mut row = json!({
-                                    "file": e.file.display().to_string(),
-                                    "display_name": e.display_name,
-                                    "asset_type": e.asset_type,
-                                    "asset_id": uploaded.asset_id,
-                                    "content_id": format!("rbxassetid://{}", uploaded.asset_id),
-                                    "updated": e.updated,
-                                    "ms": e.ms,
-                                });
-                                if let Some(rev) = uploaded.revision_id {
-                                    row["revision_id"] = json!(rev);
-                                }
-                                if let Some(img_id) = uploaded.image_asset_id {
-                                    row["image_asset_id"] = json!(img_id);
-                                    row["image_content_id"] = json!(format!("rbxassetid://{img_id}"));
-                                }
-                                assets.push(row);
-                            }
-                            Err(err) => {
-                                errors.push(json!({
-                                    "file": e.file.display().to_string(),
-                                    "display_name": e.display_name,
-                                    "error": err,
-                                    "ms": e.ms,
-                                }));
-                            }
-                        }
-                    }
-                    let succeeded = assets.len();
-                    let failed = errors.len();
-                    let total = succeeded + failed;
-                    if failed == 0 {
-                        self.info(format!("Uploaded {succeeded}/{total} assets in {:.2}s", outcome.elapsed_s));
-                    } else {
-                        self.warn(format!("Uploaded {succeeded}/{total} assets ({failed} failed) in {:.2}s", outcome.elapsed_s));
-                    }
-                    let creator = match outcome.group_id {
-                        Some(gid) => json!({ "group_id": gid }),
-                        None => json!({ "user_id": outcome.user_id }),
-                    };
-                    let mut body = json!({
-                        "total": total,
-                        "succeeded": succeeded,
-                        "failed": failed,
-                        "skipped": outcome.skipped,
-                        "elapsed_s": (outcome.elapsed_s * 100.0).round() / 100.0,
-                        "creator": creator,
-                        "assets": assets,
-                        "errors": errors,
-                    });
-                    if let Some(p) = outcome.manifest_path.as_deref() {
-                        if let Some(dir) = p.parent() {
-                            if let Err(e) = std::fs::create_dir_all(dir) {
-                                return Some(ToolResult::error(format!("{}: {e}", dir.display())));
-                            }
-                        }
-                        match serde_json::to_string_pretty(&body)
-                            .map_err(|e| e.to_string())
-                            .and_then(|txt| std::fs::write(p, txt).map_err(|e| e.to_string()))
-                        {
-                            Ok(()) => body["manifest_path"] = json!(p.display().to_string()),
-                            Err(e) => body["manifest_error"] = json!(e),
-                        }
-                    }
-                    let mut r = ToolResult::json(&body);
-                    r.is_error = succeeded == 0 && failed > 0;
-                    Some(r)
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(ToolResult::error("Batch asset upload thread stopped unexpectedly"))
-                }
-            },
-            Op::Profile { started, duration, top, spikes, save_path, capture_scripts, guard } => {
-                ctx.request_repaint();
-                if started.elapsed() < *duration {
-                    return None;
-                }
-                rustudio_core::profiler::pause();
-                let mut cap = rustudio_core::profiler::snapshot();
-                if *capture_scripts && !cap.extensions.contains_key("scripts") {
-                    let snap = rustudio_engine::script_profiler::snapshot();
-                    if !snap.scripts.is_empty() || snap.samples > 0 {
-                        cap.extensions.insert("scripts".into(), snap.to_json());
-                    }
-                }
-                guard.restore();
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(p) = save_path.as_deref() {
-                    if let Some(dir) = p.parent() {
-                        if let Err(e) = std::fs::create_dir_all(dir) {
-                            return Some(ToolResult::error(format!("{}: {e}", dir.display())));
-                        }
-                    }
-                    if let Err(e) = rustudio_core::profiler::export::save(&cap, p) {
-                        return Some(ToolResult::error(format!("{}: {e}", p.display())));
-                    }
-                }
-                let mut report = rustudio_core::profiler::report::report_json(&cap, *top, *spikes);
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(p) = save_path.as_deref() {
-                    report["saved_to"] = json!(p.display().to_string());
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = save_path;
-                Some(ToolResult::json(&report))
-            }
-            Op::PixelInspect { uv, include_shader_probe, requested, start_seq } => {
-                if self.app_suspended {
-                    return Some(ToolResult::error(
-                        "inspect_pixel is unavailable while Rustudio is in the background",
-                    ));
-                }
-                if !*requested {
-                    *requested = true;
-                    rustudio_core::profiler::pixel_inspect::request_pick(
-                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
-                            uv: *uv,
-                            include_shader_probe: *include_shader_probe,
-                        },
-                    );
-                    ctx.request_repaint();
-                    return None;
-                }
-                if let Some(res) = rustudio_core::profiler::pixel_inspect::latest_result() {
-                    if res.seq > *start_seq {
-                        return Some(ToolResult::json(&json!(res)));
-                    }
-                }
-                ctx.request_repaint();
-                None
-            }
         }
     }
 
@@ -1765,11 +1027,8 @@ impl Editor {
             Op::Eval { side, id, out_from, .. } => {
                 match side {
                     None => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
-                            self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
-                        }
+                        let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
+                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
                     }
                     Some(side) if self.game.is_playing() => self.game.mcp_eval_forget(*side, *id),
                     Some(_) => {}
@@ -1779,11 +1038,7 @@ impl Editor {
                 r.is_error = true;
                 r
             }
-            Op::Shot { .. } => ToolResult::error(if self.app_suspended {
-                "The screenshot didn't come back because Rustudio is in the background; bring Rustudio to the foreground and retry"
-            } else {
-                "The screenshot didn't come back"
-            }),
+            Op::Shot { .. } => ToolResult::error("The screenshot didn't come back"),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
@@ -1796,62 +1051,10 @@ impl Editor {
                 r.is_error = true;
                 r
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            Op::Upload { .. } => ToolResult::error("Asset upload timed out after 3 minutes"),
-            #[cfg(not(target_arch = "wasm32"))]
-            Op::UploadBatch { .. } => ToolResult::error("Batch asset upload timed out"),
-            Op::Profile { .. } => ToolResult::error("Profile capture timed out"),
-            Op::PixelInspect { .. } => ToolResult::error(if self.app_suspended {
-                "Pixel inspect timed out because Rustudio is in the background"
-            } else {
-                "Pixel inspect timed out waiting for the viewport frame"
-            }),
         }
     }
 
-    fn mcp_inspect_pixel(&mut self, a: &J) -> R<Step> {
-        if self.app_suspended {
-            return Err("Rustudio is in the background; bring it to the foreground and retry".into());
-        }
-        let disp = self
-            .game
-            .renderer
-            .as_ref()
-            .and_then(|r| r.display_size());
-        let mut u = a.get("u").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-        let mut v = a.get("v").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-        if let Some(x) = a.get("x").and_then(|v| v.as_u64()) {
-            let [w, _] = disp.ok_or("The 3D viewport has not rendered yet")?;
-            u = ((x as f32 + 0.5) / w.max(1) as f32).clamp(0.0, 1.0);
-        }
-        if let Some(y) = a.get("y").and_then(|v| v.as_u64()) {
-            let [_, h] = disp.ok_or("The 3D viewport has not rendered yet")?;
-            v = ((y as f32 + 0.5) / h.max(1) as f32).clamp(0.0, 1.0);
-        }
-        let include_shader_probe = a
-            .get("include_shader_probe")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let start_seq = rustudio_core::profiler::pixel_inspect::latest_result()
-            .map_or(0, |r| r.seq);
-        Ok(Step::Wait(
-            Op::PixelInspect {
-                uv: [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)],
-                include_shader_probe,
-                requested: false,
-                start_seq,
-            },
-            Duration::from_secs(15),
-        ))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
-        // Never submit GPU readback / screenshot commands while iOS or Android
-        // is suspended with no surface.
-        if self.app_suspended {
-            return None;
-        }
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
@@ -1890,75 +1093,9 @@ impl Editor {
         }
         Some(shot_result(w as u32, h as u32, rgba, save.as_deref(), *settled))
     }
-
-    #[cfg(target_arch = "wasm32")]
-    fn mcp_poll_shot_web(
-        &mut self,
-        ctx: &egui::Context,
-        _save: Option<PathBuf>,
-        requested: &mut bool,
-        settled: &mut bool,
-        asked: Instant,
-        readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
-    ) -> Option<ToolResult> {
-        if !*requested {
-            let ready = self.game.viewport_rect.is_positive()
-                && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
-                && rustudio_core::assets::content_queue_size() == 0
-                && !self.game.assets.busy()
-                && !self.game.textures.decoding();
-            if !ready && asked.elapsed() < Duration::from_secs(12) {
-                ctx.request_repaint();
-                return None;
-            }
-            *requested = true;
-            *settled = ready;
-            let rx = self
-                .game
-                .renderer
-                .as_ref()
-                .zip(self.game.render_state.as_ref())
-                .and_then(|(r, rs)| r.read_frame_async(rs));
-            match rx {
-                Some(rx) => {
-                    *readback = Some(rx);
-                    ctx.request_repaint();
-                    return None;
-                }
-                None => {
-                    return Some(ToolResult::error(
-                        "No rendered 3D viewport frame yet (open a place so the 3D view is visible).",
-                    ));
-                }
-            }
-        }
-        if let Some(rs) = self.game.render_state.as_ref() {
-            let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
-        }
-        let rx = readback.as_ref()?;
-        match rx.try_recv() {
-            Ok(Ok((w, h, rgba))) => {
-                *readback = None;
-                Some(shot_result(w, h, rgba, None, *settled))
-            }
-            Ok(Err(e)) => {
-                *readback = None;
-                Some(ToolResult::error(e))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint();
-                None
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                *readback = None;
-                Some(ToolResult::error("GPU screenshot readback cancelled"))
-            }
-        }
-    }
 }
 
-/// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
+/// The view as an MCP image (scaled to at most 1600 wide), saved too when asked.
 fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
@@ -1966,23 +1103,14 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
         return ToolResult::error("The view's pixels didn't make an image");
     };
-    #[allow(unused_mut)]
     let mut note = format!("{w}x{h}{}", if settled { "" } else { " (taken before everything had loaded)" });
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(p) = save {
         match img.save(p) {
             Ok(()) => note += &format!(", saved to {}", p.display()),
             Err(e) => return ToolResult::error(format!("{}: {e}", p.display())),
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = save;
-    let max_w: u32 = if cfg!(target_arch = "wasm32") { 1280 } else { 1600 };
-    let img = if w > max_w {
-        image::imageops::resize(&img, max_w, (h as f32 * max_w as f32 / w as f32) as u32, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
+    let img = if w > 1600 { image::imageops::resize(&img, 1600, (h as f32 * 1600.0 / w as f32) as u32, image::imageops::FilterType::Triangle) } else { img };
     let mut png = std::io::Cursor::new(Vec::new());
     if let Err(e) = img.write_to(&mut png, image::ImageFormat::Png) {
         return ToolResult::error(format!("PNG: {e}"));
@@ -1993,129 +1121,8 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn profile_diff(a: &J) -> R<ToolResult> {
-    let before = path_arg(a, "before")?;
-    let after = path_arg(a, "after")?;
-    let top = num(a, "top").unwrap_or(25.0).clamp(1.0, 200.0) as usize;
-    let ca = rustudio_core::profiler::export::open(&before).map_err(|e| format!("{}: {e}", before.display()))?;
-    let cb = rustudio_core::profiler::export::open(&after).map_err(|e| format!("{}: {e}", after.display()))?;
-    Ok(ToolResult::json(&rustudio_core::profiler::report::diff_json(&ca, &cb, top)))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn collect_dir_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> R<()> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            if recursive {
-                collect_dir_files(&p, true, out)?;
-            }
-        } else if p.is_file() {
-            out.push(p);
-        }
-    }
-    Ok(())
-}
-
-/// Parses `dir` and/or `files` for `upload_assets` into `(upload_jobs, skipped_files)`.
-#[cfg(not(target_arch = "wasm32"))]
-fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem, Option<u64>)>, Vec<String>)> {
-    let has_dir = a.get("dir").is_some_and(|v| !v.is_null());
-    let has_files = a.get("files").is_some_and(|v| !v.is_null());
-    if !has_dir && !has_files {
-        return Err("Provide \"dir\" and/or \"files\" to upload_assets".into());
-    }
-    let mut jobs = Vec::new();
-    let mut skipped = Vec::new();
-    if has_dir {
-        let dir = path_arg(a, "dir")?;
-        if !dir.is_dir() {
-            return Err(format!("{} doesn't exist or isn't a directory", dir.display()));
-        }
-        let recursive = flag(a, "recursive", false);
-        let mut found = Vec::new();
-        collect_dir_files(&dir, recursive, &mut found)?;
-        for p in found {
-            match crate::asset_manager::api::classify_import_file(&p) {
-                Some(item) => jobs.push((item, None)),
-                None => skipped.push(p.display().to_string()),
-            }
-        }
-    }
-    if has_files {
-        let arr = a
-            .get("files")
-            .and_then(|v| v.as_array())
-            .ok_or("\"files\" must be an array of file paths or objects")?;
-        for entry in arr {
-            let (file, display_name, description, asset_type, asset_id) = match entry {
-                J::String(p) => {
-                    let pb = PathBuf::from(p);
-                    if !pb.is_absolute() {
-                        return Err(format!("{p:?} must be an absolute path"));
-                    }
-                    (pb, None, None, None, None)
-                }
-                J::Object(_) => {
-                    let pb = path_arg(entry, "file")?;
-                    let dn = s(entry, "display_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-                    let desc = s(entry, "description").map(str::to_string);
-                    let at = s(entry, "asset_type").map(str::to_string);
-                    let aid = match entry.get("asset_id") {
-                        None | Some(J::Null) => None,
-                        Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("asset_id must be a positive integer")?),
-                    };
-                    (pb, dn, desc, at, aid)
-                }
-                _ => return Err("Each entry in \"files\" must be a string path or an object with \"file\"".into()),
-            };
-            if !file.is_file() {
-                return Err(format!("{} doesn't exist or isn't a file", file.display()));
-            }
-            let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-                format!(
-                    "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                    file.display()
-                )
-            })?;
-            if let Some(name) = display_name {
-                item.display_name = name;
-            }
-            if let Some(desc) = description {
-                item.description = desc;
-            }
-            if let Some(at) = asset_type {
-                let (t, k) = parse_asset_type(&at)?;
-                item.asset_type = t;
-                item.kind = k;
-            }
-            jobs.push((item, asset_id));
-        }
-    }
-    Ok((jobs, skipped))
-}
-
-/// Maps an explicit `asset_type` override to the Roblox Assets API type and
-/// Asset Manager kind.
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind)> {
-    use crate::asset_manager::AssetKind;
-    match s {
-        "Decal" | "Image" => Ok(("Decal", AssetKind::Image)),
-        "Audio" => Ok(("Audio", AssetKind::Audio)),
-        "Model" => Ok(("Model", AssetKind::Model)),
-        "Animation" => Ok(("Animation", AssetKind::Animation)),
-        other => Err(format!("Unsupported asset_type {other:?} (expected Decal, Image, Audio, Model, or Animation)")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b""), "");
@@ -2123,158 +1130,5 @@ mod tests {
         assert_eq!(super::base64(b"fo"), "Zm8=");
         assert_eq!(super::base64(b"foo"), "Zm9v");
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn parse_asset_type_maps_known_types_and_rejects_unknown() {
-        use crate::asset_manager::AssetKind;
-        assert_eq!(super::parse_asset_type("Decal").unwrap(), ("Decal", AssetKind::Image));
-        assert_eq!(super::parse_asset_type("Image").unwrap(), ("Decal", AssetKind::Image));
-        assert_eq!(super::parse_asset_type("Audio").unwrap(), ("Audio", AssetKind::Audio));
-        assert_eq!(super::parse_asset_type("Model").unwrap(), ("Model", AssetKind::Model));
-        assert_eq!(super::parse_asset_type("Animation").unwrap(), ("Animation", AssetKind::Animation));
-        assert!(super::parse_asset_type("Place").is_err());
-    }
-
-    #[test]
-    fn profile_diff_compares_saved_rsprof_captures() {
-        let dir = std::env::temp_dir().join(format!("rustudio-mcp-prof-diff-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let a_path = dir.join("a.rsprof");
-        let b_path = dir.join("b.rsprof");
-        let cap = rustudio_core::profiler::Capture::new();
-        rustudio_core::profiler::export::save(&cap, &a_path).unwrap();
-        rustudio_core::profiler::export::save(&cap, &b_path).unwrap();
-
-        let res = super::profile_diff(&json!({
-            "before": a_path.display().to_string(),
-            "after": b_path.display().to_string(),
-            "top": 5
-        }))
-        .unwrap();
-        assert!(!res.is_error);
-        let text = res.summary();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["schema"].as_str(), Some("rustudio-profile-diff/1"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn profile_guard_restores_profiler_on_drop() {
-        let prev_cfg = rustudio_core::profiler::config();
-        let was_enabled = rustudio_core::profiler::is_enabled();
-        let was_paused = rustudio_core::profiler::status().paused;
-        let prev_live = rustudio_engine::script_profiler::live();
-        let prev_rec = rustudio_engine::script_profiler::recording();
-        let prev_exact = rustudio_engine::script_profiler::exact();
-        let prev_hz = rustudio_engine::script_profiler::sample_hz();
-
-        rustudio_core::profiler::enable();
-        rustudio_engine::script_profiler::set_sample_hz(500);
-        rustudio_engine::script_profiler::start_recording(true);
-        {
-            let _guard = super::ProfileGuard::new(
-                prev_cfg.clone(),
-                was_paused,
-                true,
-                prev_live,
-                prev_rec,
-                prev_exact,
-                prev_hz,
-            );
-            assert!(rustudio_core::profiler::is_enabled());
-            assert!(rustudio_engine::script_profiler::recording());
-        }
-        assert_eq!(rustudio_core::profiler::is_enabled(), was_enabled);
-        assert_eq!(rustudio_engine::script_profiler::recording(), prev_rec);
-        assert_eq!(rustudio_engine::script_profiler::live(), prev_live);
-        assert_eq!(rustudio_engine::script_profiler::exact(), prev_exact);
-        assert_eq!(rustudio_engine::script_profiler::sample_hz(), prev_hz);
-    }
-
-    #[test]
-    fn collect_batch_upload_items_scans_dir_and_parses_file_objects() {
-        let dir = std::env::temp_dir().join(format!("rustudio-mcp-batch-{}", std::process::id()));
-        let sub = dir.join("nested");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&sub).unwrap();
-        let a_png = dir.join("a.png");
-        let b_txt = dir.join("notes.txt");
-        let c_glb = sub.join("c.glb");
-        std::fs::write(&a_png, b"png").unwrap();
-        std::fs::write(&b_txt, b"ignore").unwrap();
-        std::fs::write(&c_glb, b"glb").unwrap();
-
-        // Non-recursive scan skips notes.txt and nested/c.glb
-        let (jobs, skipped) = super::collect_batch_upload_items(&json!({
-            "dir": dir.display().to_string(),
-        }))
-        .unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].0.display_name, "a");
-        assert_eq!(skipped.len(), 1);
-
-        // Recursive scan picks up nested/c.glb too
-        let (jobs, skipped) = super::collect_batch_upload_items(&json!({
-            "dir": dir.display().to_string(),
-            "recursive": true,
-        }))
-        .unwrap();
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(skipped.len(), 1);
-
-        // Explicit files array with object overrides
-        let (jobs, _) = super::collect_batch_upload_items(&json!({
-            "files": [
-                a_png.display().to_string(),
-                { "file": c_glb.display().to_string(), "display_name": "HeroMesh", "asset_id": 42 }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[1].0.display_name, "HeroMesh");
-        assert_eq!(jobs[1].1, Some(42));
-
-        assert!(super::collect_batch_upload_items(&json!({})).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mcp_get_bytecode_inline_filter_and_error() {
-        let ctx = egui::Context::default();
-        let app = crate::app::RustudioApp::new_in(
-            &ctx,
-            None,
-            None,
-            None,
-            crate::app::Harness::test_empty(),
-            false,
-        );
-        let src = "--!native\nlocal function add(a: number, b: number): number\n    return a + b\nend\nreturn add(2, 3)\n";
-        let res = app
-            .ed
-            .mcp_get_bytecode(&json!({
-                "source": src,
-                "mode": "bytecode",
-                "opt_level": 2,
-                "function": "add",
-            }))
-            .expect("ok");
-        assert!(!res.is_error);
-        let body: serde_json::Value =
-            serde_json::from_str(res.content[0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["ok"], true);
-        assert!(body["stats"]["instructions"].as_u64().unwrap() > 0);
-        assert!(body["output"].as_str().unwrap().contains("Function 0 (add):"));
-
-        // Syntax error returns structured ok: false with line number
-        let err_res = app
-            .ed
-            .mcp_get_bytecode(&json!({ "source": "local x = 1\nlocal y = )\n" }))
-            .expect("structured err");
-        let err_body: serde_json::Value =
-            serde_json::from_str(err_res.content[0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(err_body["ok"], false);
-        assert_eq!(err_body["error"]["line"], 2);
     }
 }

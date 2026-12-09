@@ -32,21 +32,6 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::runtime::*;
 
-thread_local! {
-    /// Animation assets decoding on the asset workers (`__rs_anim_asset`),
-    /// by asset id; None: the bytes didn't decode.
-    static DECODES: std::cell::RefCell<rustudio_core::asset_work::Jobs<Option<rbx_dom_weak::WeakDom>>> =
-        std::cell::RefCell::new(Default::default());
-    /// Non-KeyframeSequence clips (CurveAnimation) already decoded on a worker
-    /// by `anim_tracks`, handed straight to `__rs_anim_asset` without a second decode.
-    static STASHED_DOMS: std::cell::RefCell<HashMap<u64, rbx_dom_weak::WeakDom>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
-    STASHED_DOMS.with(|m| m.borrow_mut().insert(id, dom));
-}
-
 #[path = "anim_ik.rs"]
 mod anim_ik;
 #[path = "anim_types.rs"]
@@ -212,6 +197,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetAnimationClipAsync", "AnimationClipProvider"),
     ("GetAnimations", "AnimationClipProvider"),
     ("GetAnimationsAsync", "AnimationClipProvider"),
+    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
     ("GetAnimations", "KeyframeSequenceProvider"),
     ("GetAnimationsAsync", "KeyframeSequenceProvider"),
 ];
@@ -394,38 +380,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         (_, "Active") if rustudio_core::doc::is_a(class, "JointInstance") => {
             let w = world(lua)?;
-            if class == "VelocityMotor" {
-                return Ok(Some(Value::Boolean(false)));
-            }
-            if w.mode == RunMode::Edit && matches!(class, "Rotate" | "RotateV" | "RotateP") {
-                return Ok(Some(Value::Boolean(false)));
-            }
             let d = w.d();
             let part = |k: &str| match d.prop(r, k) {
-                Some(Variant::Ref(p))
-                    if p.is_some()
-                        && d.class_of(p)
-                            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) =>
-                {
-                    Some(p)
-                }
+                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
                 _ => None,
             };
-            let anchored = |p: Ref| {
-                matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
-                    || d.class_of(p).is_some_and(|c| c == "Terrain")
-            };
             let on = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)))
-                && match (d.workspace(), part("Part0"), part("Part1")) {
-                    (Some(ws), Some(p0), Some(p1)) => {
-                        p0 != p1
-                            && d.is_ancestor(ws, r)
-                            && d.is_ancestor(ws, p0)
-                            && d.is_ancestor(ws, p1)
-                            && !(anchored(p0) && anchored(p1))
-                    }
-                    _ => false,
-                };
+                && part("Part0").is_some()
+                && part("Part1").is_some()
+                && d.workspace().is_some_and(|ws| d.is_ancestor(ws, r));
             return Ok(Some(Value::Boolean(on)));
         }
         ("FloatCurve" | "MarkerCurve" | "RotationCurve", "Length")
@@ -442,7 +405,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match class {
-        "IKControl" | "Motor" | "Motor6D" => {
+        "IKControl" | "Motor" => {
             state(lua).dirty = true;
             Ok(false)
         }
@@ -457,7 +420,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
-        ("Motor" | "Motor6D", "DesiredAngle" | "MaxVelocity")
+        ("Motor", "DesiredAngle" | "MaxVelocity")
             | ("IKControl", _)
             | ("Motor6D", "Transform")
     )
@@ -491,50 +454,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     // An animation asset already downloaded (__rs_asset_ready said true),
     // decoded into a Model: the Animator loads clips itself, on either side,
-    // not through InsertService (server-only, and it yields). The decode
-    // runs on the asset workers, as Roblox's clips load asynchronously
-    // (an AnimationTrack's Length is 0 until its clip is in): returns
-    // (nil, true) until it is done. A character's dozen clips decoded in
-    // its arrival frame took hundreds of ms of one step.
+    // not through InsertService (server-only, and it yields).
     lua.globals().set(
         "__rs_anim_asset",
         lua.create_function(|lua, id: f64| {
-            let _s = rustudio_core::bench::scope("anim_asset_decode");
-            let id = id as u64;
-            let key = id.to_string();
-            let stashed = STASHED_DOMS.with(|m| m.borrow_mut().remove(&id));
-            let decoded = if let Some(dom) = stashed {
-                Some(Some(dom))
-            } else if rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic() {
-                None
-            } else {
-                let taken = DECODES.with(|j| {
-                    let mut j = j.borrow_mut();
-                    j.poll();
-                    j.take(&key)
-                });
-                match taken {
-                    Some(doc) => Some(doc),
-                    None => {
-                        if !DECODES.with(|j| j.borrow().running(&key)) {
-                            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(id) else {
-                                return Ok((Value::Nil, false));
-                            };
-                            DECODES.with(|j| j.borrow_mut().start(&key, move || rustudio_core::doc::Document::decode(&bytes).ok()));
-                        }
-                        return Ok((Value::Nil, true));
-                    }
-                }
+            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(id as u64) else {
+                return Ok(Value::Nil);
             };
-            let doc = match decoded {
-                Some(doc) => doc,
-                None => match rustudio_core::assets::public_prefetch(id) {
-                    rustudio_core::assets::Fetch::Ready(bytes) => rustudio_core::doc::Document::decode(&bytes).ok(),
-                    _ => None,
-                },
-            };
-            let Some(mut tmp) = doc else {
-                return Ok((Value::Nil, false));
+            let Ok(mut tmp) = rustudio_core::doc::Document::decode(&bytes) else {
+                return Ok(Value::Nil);
             };
             let r = super::super::ext::create_any(lua, "Model")?;
             {
@@ -543,7 +471,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     tmp.transfer(child, &mut w.dm().dom, r);
                 }
             }
-            Ok((inst_value(lua, r)?, false))
+            inst_value(lua, r)
         })?,
     )?;
     // StarterPlayer.AvatarJointUpgrade (rig.rs) and the upgraded joint
@@ -590,12 +518,12 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     let (motors, iks) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl"));
+        index.update(d, |c| c == "Motor" || c == "IKControl");
         let mut motors = Vec::new();
         let mut iks = Vec::new();
         for r in index.list() {
             match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor" | "Motor6D") => motors.push(*r),
+                Some("Motor") => motors.push(*r),
                 Some("IKControl") => iks.push(*r),
                 _ => {}
             }
@@ -628,11 +556,9 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_motors(lua, dt as f32)
 }
 
-/// Motor & Motor6D (Studio 0.744 P6, `Studio`/`Studio`):
-/// CurrentAngle moves to DesiredAngle at `|MaxVelocity| * dt * 60.0` around
-/// local Z of `C0`, and the unanchored side follows
-/// `Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`. For `Motor6D`, a non-identity
-/// `Transform` overrides `CurrentAngle` (P6 6c).
+/// Motor: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
+/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1), and Part1
+/// follows Part0 · C0 · Rz(CurrentAngle) · C1⁻¹. Motor6D doesn't step.
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let motors = state(lua).motors.clone();
     if motors.is_empty() {
@@ -641,39 +567,13 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
     {
         let w = world(lua)?;
-        // Networked clients receive stepped motor angles from the server;
-        // server worlds and standalone client worlds step directly.
-        if w.side != Side::Server && w.has_peer {
+        if w.side != Side::Server {
             return Ok(());
         }
         let d = w.d();
-        let Some(ws) = d.workspace() else { return Ok(()) };
         let f = |r: Ref, k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
-        let anchored = |p: Ref| {
-            matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
-                || d.class_of(p).is_some_and(|c| c == "Terrain")
-        };
-        let cf = |r: Ref, k: &str| match d.prop(r, k) {
-            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
-            _ => anim_ik::ident(),
-        };
         for m in motors {
-            let Some(inst) = d.dom.get_by_ref(m) else { continue };
-            if matches!(d.prop(m, "Enabled"), Some(Variant::Bool(false))) || !d.is_ancestor(ws, m) {
-                continue;
-            }
-            if inst.class == "Motor6D" {
-                let tr = cf(m, "Transform");
-                if tr.pos.length_squared() > 1e-10 || !tr.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5) {
-                    continue;
-                }
-            }
-            let part = |k: &str| match d.prop(m, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) && d.is_ancestor(ws, p) => Some(p),
-                _ => None,
-            };
-            let (Some(p0), Some(p1)) = (part("Part0"), part("Part1")) else { continue };
-            if p0 == p1 || (anchored(p0) && anchored(p1)) {
+            if !d.exists(m) {
                 continue;
             }
             let (cur, want, vel) = (f(m, "CurrentAngle"), f(m, "DesiredAngle"), f(m, "MaxVelocity").abs());
@@ -681,23 +581,28 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
                 continue;
             }
             let stepv = vel * 60.0 * dt;
+            if !stepv.is_finite() || stepv < 0.0 {
+                continue;
+            }
             let new = cur + (want - cur).clamp(-stepv, stepv);
-            let place = if !anchored(p1) {
-                let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
-                let xf = anim_ik::mul(
-                    &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
-                    &cf(m, "C1").inverse(),
-                );
-                Some((p1, xf))
-            } else if !anchored(p0) {
-                let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(-new) };
-                let xf = anim_ik::mul(
-                    &anim_ik::mul(&anim_ik::mul(&cf(p1, "CFrame"), &cf(m, "C1")), &rz),
-                    &cf(m, "C0").inverse(),
-                );
-                Some((p0, xf))
-            } else {
-                None
+            let part = |k: &str| match d.prop(m, k) {
+                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
+                _ => None,
+            };
+            let place = match (part("Part0"), part("Part1")) {
+                (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
+                    let cf = |r: Ref, k: &str| match d.prop(r, k) {
+                        Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
+                        _ => anim_ik::ident(),
+                    };
+                    let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
+                    let xf = anim_ik::mul(
+                        &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
+                        &cf(m, "C1").inverse(),
+                    );
+                    Some((p1, xf))
+                }
+                _ => None,
             };
             writes.push((m, new, place));
         }
@@ -947,100 +852,6 @@ print("anim-pass")
     }
 
     #[test]
-    fn disabled_duplicate_motor_never_steals_walk_channel() {
-        run(r#"
-local model = Instance.new("Model", workspace)
-local animator = Instance.new("Animator", Instance.new("AnimationController", model))
-local root = Instance.new("Part", model); root.Name = "Torso"
-local left = Instance.new("Part", model); left.Name = "Left Leg"
-local right = Instance.new("Part", model); right.Name = "Right Leg"
-local arm = Instance.new("Part", model); arm.Name = "Right Arm"
-local function motor(part, enabled)
-    local m = Instance.new("Motor6D", root)
-    m.Part0 = root; m.Part1 = part; m.Enabled = enabled
-    return m
-end
-local l, r = motor(left, true), motor(right, true)
-local disabled = motor(left, false)
-local shoulder = motor(arm, true)
-local seq = Instance.new("KeyframeSequence"); seq.Loop = true
-for _, frame in {0, 1} do
-    local k = Instance.new("Keyframe", seq); k.Time = frame
-    local p = Instance.new("Pose", k); p.Name = root.Name
-    local a = Instance.new("Pose", p); a.Name = left.Name; a.CFrame = CFrame.new(frame, 0, 0)
-    local b = Instance.new("Pose", p); b.Name = right.Name; b.CFrame = CFrame.new(-frame, 0, 0)
-end
-local a = Instance.new("Animation")
-a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
-local t = animator:LoadAnimation(a); t.Priority = Enum.AnimationPriority.Movement; t:Play(0, 1, 0)
-local swing = Instance.new("KeyframeSequence")
-local k = Instance.new("Keyframe", swing)
-local p = Instance.new("Pose", k); p.Name = root.Name
-local q = Instance.new("Pose", p); q.Name = arm.Name; q.CFrame = CFrame.new(0, 1, 0)
-local action = Instance.new("Animation")
-action.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(swing)
-local sword = animator:LoadAnimation(action); sword.Priority = Enum.AnimationPriority.Action
-for i = 1, 20 do
-    if i == 11 then sword:Play(0, 1, 1) end
-    local phase = (i % 5) / 5
-    t.TimePosition = phase
-    task.wait(0.05)
-    assert(math.abs(l.Transform.X - phase) < 0.02, tostring(l.Transform))
-    assert(math.abs(r.Transform.X + phase) < 0.02, tostring(r.Transform))
-    assert(math.abs(disabled.Transform.X) < 0.02, tostring(disabled.Transform))
-    if i >= 11 then assert(math.abs(shoulder.Transform.Y - 1) < 0.02, tostring(shoulder.Transform)) end
-end
-l.Enabled = false; disabled.Enabled = true; t.TimePosition = 0.75
-task.wait(0.1)
-assert(math.abs(disabled.Transform.X - 0.75) < 0.02, tostring(disabled.Transform))
-assert(math.abs(r.Transform.X + 0.75) < 0.02, tostring(r.Transform))
-print("anim-pass")
-"#, 120);
-    }
-
-    #[test]
-    fn replay_from_final_keyframe_is_not_stopped_by_old_playback() {
-        run_with(r#"
-local model = Instance.new("Model", workspace)
-local animator = Instance.new("Animator", Instance.new("AnimationController", model))
-local root = Instance.new("Part", model); root.Name = "Root"
-local limb = Instance.new("Part", model); limb.Name = "Limb"
-local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
-local seq = Instance.new("KeyframeSequence"); seq.Loop = false
-for _, time in {0, 0.1} do
-    local k = Instance.new("Keyframe", seq); k.Time = time
-    if time > 0 then k.Name = "Replay" end
-    local p = Instance.new("Pose", k); p.Name = root.Name
-    local q = Instance.new("Pose", p); q.Name = limb.Name
-end
-local a = Instance.new("Animation")
-a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
-local t = animator:LoadAnimation(a)
-local replays, stops = 0, 0
-t.KeyframeReached:Connect(function(name)
-    if name == "Replay" then
-        replays += 1
-        t:Play(0, 1, 1)
-    end
-end)
-t.Stopped:Connect(function() stops += 1 end)
-t:Play(0, 1, 1)
-task.wait(0.55)
-assert(replays >= 3, "replays: " .. replays)
-assert(t.IsPlaying and stops == 0, "old playback stopped the new track")
-print("anim-pass")
-"#, 50, |d| {
-            let ws = d.workspace().unwrap();
-            for key in ["SignalBehavior", "SignalBehavior2"] {
-                d.dom.get_by_ref_mut(ws).unwrap().properties.insert(
-                    rbx_dom_weak::ustr(key),
-                    rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
-                );
-            }
-        });
-    }
-
-    #[test]
     fn curve_animation_from_script_keys_plays() {
         run(r#"
 local model = Instance.new("Model", workspace)
@@ -1070,71 +881,6 @@ local kfs = Instance.new("KeyframeSequence"); local kf = Instance.new("Keyframe"
 assert(kfs.Length == 2 and #kfs:GetKeyframes() == 1)
 local p = Instance.new("Pose"); kf:AddPose(p); assert(#kf:GetPoses() == 1)
 kf:RemovePose(p); assert(p.Parent == nil)
-print("anim-pass")
-"#, 30);
-    }
-
-    /// Studio 0.747 (a playtest, the same clip on the character's Animator):
-    /// a one-keyframe KeyframeSequence (Length 0) fades in (WeightCurrent 0.542
-    /// at 0.054 s, 1 by 0.3 s), its TimePosition keeps growing, it keeps
-    /// playing without Stopped / Ended, Loop on or off, and holds its pose.
-    #[test]
-    fn one_keyframe_clip_fades_in_and_holds_its_pose() {
-        run(r#"
-local model = Instance.new("Model", workspace)
-local animator = Instance.new("Animator", Instance.new("AnimationController", model))
-local root = Instance.new("Part", model); root.Name = "Root"
-local limb = Instance.new("Part", model); limb.Name = "Limb"
-local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
-local seq = Instance.new("KeyframeSequence"); seq.Loop = false
-local kf = Instance.new("Keyframe", seq); kf.Time = 0
-local p = Instance.new("Pose", kf); p.Name = "Root"
-local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.Angles(math.rad(90), 0, 0)
-local a = Instance.new("Animation")
-a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
-local t = animator:LoadAnimation(a)
-local ended = false
-t.Stopped:Connect(function() ended = true end)
-t.Ended:Connect(function() ended = true end)
-t:Play()
-task.wait(0.5)
-assert(t.Length == 0, t.Length)
-assert(math.abs(t.WeightCurrent - 1) < 1e-4, t.WeightCurrent)
-assert(t.TimePosition > 0.3, t.TimePosition)
-assert(t.IsPlaying and not ended)
-assert(math.abs(motor.Transform.LookVector.Y - 1) < 1e-3, tostring(motor.Transform))
-print("anim-pass")
-"#, 60);
-    }
-
-    /// A scaled Model plays its animations scaled: each pose's offset is
-    /// multiplied by the Model's scale, for Motor6Ds and Bones alike
-    /// (Roblox's Model Scale API: "the Animator instance will scale any
-    /// joint offsets in an animation by the scale factor of the Model the
-    /// rig is rooted under").
-    #[test]
-    fn a_scaled_model_scales_its_animation_offsets() {
-        run(r#"
-local model = Instance.new("Model", workspace)
-local animator = Instance.new("Animator", Instance.new("AnimationController", model))
-local root = Instance.new("Part", model); root.Name = "Root"; root.Anchored = true
-local limb = Instance.new("Part", model); limb.Name = "Limb"
-local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
-local bone = Instance.new("Bone", root); bone.Name = "Spine"
-model:ScaleTo(0.5)
-assert(model:GetScale() == 0.5)
-local seq = Instance.new("KeyframeSequence")
-local kf = Instance.new("Keyframe", seq); kf.Time = 0
-local p = Instance.new("Pose", kf); p.Name = "Root"
-local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.new(2, 0, 0) * CFrame.Angles(0, math.rad(90), 0)
-local b = Instance.new("Pose", p); b.Name = "Spine"; b.CFrame = CFrame.new(0, 4, 0)
-local a = Instance.new("Animation")
-a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
-animator:LoadAnimation(a):Play(0)
-task.wait(0.2)
-assert(math.abs(motor.Transform.X - 1) < 1e-3, tostring(motor.Transform))
-assert(math.abs(motor.Transform.LookVector.X + 1) < 1e-3, tostring(motor.Transform))
-assert(math.abs(bone.Transform.Y - 2) < 1e-3, tostring(bone.Transform))
 print("anim-pass")
 "#, 30);
     }

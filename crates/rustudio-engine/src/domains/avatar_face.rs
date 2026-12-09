@@ -41,6 +41,13 @@ pub const CONTROLS: &[&str] = &[
 static RIGS: std::sync::LazyLock<Mutex<HashMap<u64, Option<Option<Arc<Facs>>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub fn clear_cache() {
+    if let Ok(mut g) = RIGS.lock() {
+        g.retain(|_, v| v.is_none());
+        g.shrink_to_fit();
+    }
+}
+
 fn rig_for(id: u64) -> Option<Arc<Facs>> {
     let mut g = RIGS.lock().unwrap_or_else(|e| e.into_inner());
     match g.get(&id) {
@@ -49,17 +56,6 @@ fn rig_for(id: u64) -> Option<Arc<Facs>> {
         None => {}
     }
     g.insert(id, None);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let r = rustudio_core::assets::public_cached(id)
-            .ok()
-            .and_then(|b| parse_mesh_facs(&b))
-            .map(Arc::new);
-        g.insert(id, Some(r.clone()));
-        return r;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     std::thread::spawn(move || {
         let r = rustudio_core::assets::public_cached(id)
             .ok()
@@ -70,7 +66,6 @@ fn rig_for(id: u64) -> Option<Arc<Facs>> {
         }
     });
     None
-    }
 }
 
 /// FaceControls whose values changed (or that wait for their mesh).

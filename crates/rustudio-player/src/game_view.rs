@@ -28,7 +28,14 @@ impl Game {
             index.list().to_vec()
         };
         let d = &self.doc;
+        let scene = &self.scene;
         let Some(ws) = d.workspace() else { return Vec::new() };
+        let cache = &mut self.draw_cache.highlight_adornees;
+        if cache.0 != d.id || cache.1 != d.tree_revision {
+            cache.0 = d.id;
+            cache.1 = d.tree_revision;
+            cache.2.clear();
+        }
         let color = |r: Ref, k: &str, dflt: [f32; 3]| match d.prop(r, k) {
             Some(V::Color3(c)) => [c.r, c.g, c.b],
             Some(V::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
@@ -54,10 +61,16 @@ impl Game {
             if adornee.is_none() || !d.is_ancestor(ws, adornee) {
                 continue;
             }
-            let items: Vec<Ref> = std::iter::once(adornee)
-                .chain(d.dom.descendants_of(adornee).map(|i| i.referent()))
-                .filter(|r| self.scene.get(*r).is_some())
-                .collect();
+            let items = cache
+                .2
+                .entry(adornee)
+                .or_insert_with(|| {
+                    std::iter::once(adornee)
+                        .chain(d.dom.descendants_of(adornee).map(|i| i.referent()))
+                        .filter(|r| scene.get(*r).is_some())
+                        .collect()
+                })
+                .clone();
             if items.is_empty() {
                 continue;
             }
@@ -71,8 +84,6 @@ impl Game {
                 fill: [fill[0], fill[1], fill[2], fa],
                 outline: [outline[0], outline[1], outline[2], oa],
                 on_top,
-                outline_px: 0.0,
-                include_invisible: false,
             });
             if out.len() >= rustudio_render::highlight::MAX {
                 break;
@@ -80,56 +91,7 @@ impl Game {
         }
         out
     }
-
-    /// This frame's visible `ForceField` instances under Workspace, maintained
-    /// incrementally from the document change journal so adding, removing, or
-    /// toggling `ForceField.Visible` updates live in both Edit and Play modes.
-    ///
-    /// Only collects draws when [`rustudio_render::forcefield::ForceFieldStyle::Enhanced`]
-    /// is active; the default [`ForceFieldStyle::Studio`] renders solely through
-    /// the particle pipeline in `effects.rs`.
-    fn forcefield_draws(&mut self) -> Vec<rustudio_render::forcefield::ForceFieldDraw> {
-        if rustudio_render::forcefield::style() != rustudio_render::forcefield::ForceFieldStyle::Enhanced {
-            return Vec::new();
-        }
-        let refs = {
-            let index = self
-                .forcefield_index
-                .get_or_insert_with(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::ForceFields));
-            index.update(&mut self.doc, |c| c == "ForceField");
-            if index.list().is_empty() {
-                return Vec::new();
-            }
-            index.list().to_vec()
-        };
-        rustudio_render::forcefield::collect_forcefields(&self.doc, &refs)
-    }
 }
-
-/// The corners of a box face's Decal / Texture quad in the part's unit box,
-/// for the face (Enum.NormalId) and its outward normal `n`: the face's own
-/// corners (±0.5 on every axis) in the image's order, top-left, top-right,
-/// bottom-right, bottom-left.
-fn decal_face_corners(face: u32, n: Vec3) -> [Vec3; 4] {
-    // (as decal_face_uv: the directions u and v grow in)
-    let (u, v) = match face {
-        0 => (-Vec3::Z, -Vec3::Y),
-        1 => (-Vec3::X, -Vec3::Z),
-        2 => (Vec3::X, -Vec3::Y),
-        3 => (Vec3::Z, -Vec3::Y),
-        4 => (Vec3::X, -Vec3::Z),
-        _ => (-Vec3::X, -Vec3::Y),
-    };
-    [(-u - v) * 0.5, (u - v) * 0.5, (u + v) * 0.5, (-u + v) * 0.5].map(|c| c + n * 0.5)
-}
-
-/// The decal quad's two triangles over `decal_face_corners`, wound
-/// counter-clockwise seen from outside the face. The image's u × v points
-/// into the part, so the corner order 0-1-2 faced inward: every Decal /
-/// Texture plane drew as a back face, fs_part turned its normal into the part
-/// (no sun, and the light grid read inside the part's own voxels: dark in the
-/// middle, lighter toward the edges).
-const DECAL_QUAD: [usize; 6] = [0, 2, 1, 0, 3, 2];
 
 /// A Texture's tiling on a MeshPart (uv scale and offset over the face's
 /// 0..1 image coordinates): Studio 0.747 anchors the tiles at the face's
@@ -147,23 +109,9 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
     }
 }
 
-/// A SurfaceAppearance's composite, made on an asset worker
-/// (TextureCache::composite): its colour map `base`; NormalMap xy,
-/// RoughnessMap and MetalnessMap (`maps` 0..3, absent ones flat) packed
-/// into one `w` × `h` map (`pack_surface_maps`) with its data mip chain;
-/// the emissive mask (`maps` 3).
-fn surface_composite(
-    base: rustudio_core::texture::Rgba,
-    maps: &[Option<std::sync::Arc<rustudio_core::texture::Rgba>>],
-    w: u32,
-    h: u32,
-) -> rustudio_core::assets::Composite {
-    let packed = pack_surface_maps(w, h, maps);
-    let mut c = rustudio_core::assets::Composite::new(base);
-    c.mask = maps.get(3).cloned().flatten();
-    c.packed = Some((w, h, rustudio_core::texture::data_mip_chain(w, h, &packed)));
-    c
-}
+/// Terrain water is drawn in pieces of this many consecutive triangles,
+/// each frustum-culled (sync_terrain).
+const WATER_PIECE_TRIS: usize = 4096;
 
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
 #[derive(Debug, Clone)]
@@ -174,45 +122,6 @@ pub struct LookGrab {
     frames: u32,
     /// Consecutive frames the pointer still moved while supposedly locked.
     moving: u32,
-}
-
-#[cfg(target_arch = "wasm32")]
-static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Which viewport owns HTML5 Pointer Lock on web: `0` for the main viewport
-/// (or unlocked), or `win.client_id` for a `PlayClient` tab/window. Prevents
-/// an unfocused client tab from cancelling the focused client's active lock.
-#[cfg(target_arch = "wasm32")]
-static WEB_POINTER_LOCK_OWNER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(target_arch = "wasm32")]
-fn web_set_pointer_lock(owner: u64, on: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if on {
-        WEB_POINTER_LOCK_OWNER.store(owner, Relaxed);
-        let prev = WEB_POINTER_LOCK_WANT.swap(true, Relaxed);
-        if !prev {
-            rustudio_core::studio_vfs::set_pointer_lock(true);
-        }
-    } else {
-        let cur = WEB_POINTER_LOCK_OWNER.load(Relaxed);
-        if cur == owner || cur == 0 {
-            WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-            if WEB_POINTER_LOCK_WANT.swap(false, Relaxed) {
-                rustudio_core::studio_vfs::set_pointer_lock(false);
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn web_release_any_pointer_lock() {
-    use std::sync::atomic::Ordering::Relaxed;
-    WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-    WEB_POINTER_LOCK_WANT.store(false, Relaxed);
-    rustudio_core::studio_vfs::set_pointer_lock(false);
-    rustudio_core::studio_vfs::set_cursor_visible(true);
 }
 
 /// Sum of raw (unaccelerated, unclamped) mouse motion this frame.
@@ -239,27 +148,27 @@ impl Game {
         if std::env::var_os("RUSTUDIO_CURSOR_LOG").is_some() {
             eprintln!("[cursor] {label} {cmd:?}");
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        ctx.send_viewport_cmd(cmd);
-        #[cfg(target_arch = "wasm32")]
+        // Android has no cursor: winit answers every grab / move with
+        // NotSupported (and egui-winit logs each), so the commands stay here;
+        // the grab's state above still tells the game the mouse is locked.
+        #[cfg(target_os = "android")]
         {
             let _ = ctx;
             match cmd {
-                egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None) => {
-                    web_set_pointer_lock(0, false);
+                egui::ViewportCommand::CursorGrab(mode) => {
+                    let want = !matches!(mode, egui::viewport::CursorGrab::None)
+                        && rustudio_engine::touch_input::kbm_active();
+                    rustudio_engine::mouse_lock::set_captured(want);
                 }
-                egui::ViewportCommand::CursorGrab(_) => {
-                    let want = rustudio_core::rustudio_settings::pointer_lock();
-                    web_set_pointer_lock(0, want);
-                }
-                egui::ViewportCommand::CursorVisible(vis) => {
-                    if vis || rustudio_core::rustudio_settings::pointer_lock() || label.starts_with("game-cursor:") {
-                        rustudio_core::studio_vfs::set_cursor_visible(vis);
-                    }
+                egui::ViewportCommand::CursorVisible(visible) => {
+                    rustudio_engine::mouse_lock::set_cursor_visible(visible);
                 }
                 _ => {}
             }
+            return;
         }
+        #[cfg(not(target_os = "android"))]
+        ctx.send_viewport_cmd(cmd);
     }
 
     /// Lets a game grab go (mouse_lock::release): the cursor stays where it
@@ -289,33 +198,29 @@ impl Game {
     ) -> Option<Vec2> {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        let (secondary_down, secondary_pressed, primary_down, interact_pos) = ctx.input(|i| {
-            (
-                i.pointer.secondary_down(),
-                i.pointer.secondary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.interact_pos(),
-            )
-        });
-        // Start look-grab on a normal secondary drag, OR immediately when RMB is
-        // pressed while LMB is already dragging a gizmo/part (egui only tracks one
-        // dragged pointer button per widget, so `drag_started_by(Secondary)` never
-        // fires while LMB owns the widget drag).
-        let chord_start = secondary_pressed
-            && primary_down
-            && (resp.hovered()
-                || resp.is_pointer_button_down_on()
-                || interact_pos.is_some_and(|p| resp.rect.contains(p)));
-        if (resp.drag_started_by(PointerButton::Secondary) || chord_start) && self.look_grab.is_none() {
-            let start = if chord_start {
-                interact_pos
-                    .or(resp.hover_pos())
-                    .unwrap_or(resp.rect.center())
-            } else {
-                ctx.input(|i| i.pointer.press_origin())
-                    .or(resp.hover_pos())
-                    .unwrap_or(resp.rect.center())
-            };
+        let modal_open = rustudio_engine::touch_input::is_modal_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let origin_on_overlay = ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let secondary_down = ctx.input(|i| i.pointer.secondary_down());
+        let raw_delta = raw_mouse_delta(ctx);
+        // When Android hardware-mouse RMB locks cursor position and emits only
+        // Event::MouseMoved(delta), egui would otherwise wait 0.8s (max_click_duration)
+        // before firing drag_started_by. Start look_grab immediately on first motion.
+        let raw_drag_started = !modal_open
+            && !origin_on_overlay
+            && secondary_down
+            && raw_delta.is_some_and(|d| d.length_sq() > 0.0)
+            && ctx
+                .input(|i| i.pointer.press_origin())
+                .is_some_and(|p| resp.rect.contains(p));
+        if !modal_open && !origin_on_overlay && (resp.drag_started_by(PointerButton::Secondary) || raw_drag_started) && self.look_grab.is_none() {
+            let start = ctx
+                .input(|i| i.pointer.press_origin())
+                .or(resp.hover_pos())
+                .unwrap_or(resp.rect.center());
             let confined = self.grab_use_confined;
             self.look_grab = Some(LookGrab {
                 start,
@@ -342,9 +247,12 @@ impl Game {
         let Some(grab) = self.look_grab.as_mut() else {
             return None;
         };
-        if !secondary_down {
-            let (start, confined) = (grab.start, grab.confined);
+        if !secondary_down || modal_open {
+            let (start, confined, moved) = (grab.start, grab.confined, grab.moving > 0);
             self.look_grab = None;
+            if moved {
+                self.look_ended_frame = self.frame_no;
+            }
             // (a Locked cursor never moved; a Confined one goes back after
             // the release: mouse_lock::release)
             self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
@@ -355,6 +263,10 @@ impl Game {
             return None;
         }
         grab.frames += 1;
+        let d = raw_delta.unwrap_or(pointer_delta);
+        if d.length_sq() > 0.0 {
+            grab.moving += 1;
+        }
         // A locked cursor never moves. If it still does after a couple of
         // frames, locking isn't supported here: confine it instead.
         if !grab.confined && grab.frames > 3 && rustudio_engine::mouse_lock::may_fall_back(rustudio_engine::mouse_lock::platform_locks()) {
@@ -371,7 +283,7 @@ impl Game {
                 );
             }
         }
-        Some(raw_mouse_delta(ctx).unwrap_or(pointer_delta))
+        Some(d)
     }
 
     /// Mouse over the game view while playing: motion and wheel go to the
@@ -382,9 +294,8 @@ impl Game {
     /// True while either the legacy fallback menu or Roblox CoreScripts' menu
     /// (`GuiService:SetMenuIsOpen` / inspect menu) is open.
     pub fn any_menu_open(&self) -> bool {
-        self.show_core_gui
-            && (self.play.as_ref().is_some_and(|s| s.game.menu_open)
-                || rustudio_engine::gui::share().core_menu_open)
+        self.play.as_ref().is_some_and(|s| s.game.menu_open)
+            || rustudio_engine::gui::share().core_menu_open
     }
 
     pub fn update_game_mouse(
@@ -392,7 +303,7 @@ impl Game {
         ctx: &egui::Context,
         resp: &egui::Response,
         pointer_delta: Vec2,
-        wheel: &[f32],
+        notches: f32,
     ) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
@@ -416,30 +327,9 @@ impl Game {
         // An editor dialog (egui Modal: "Discard unsaved changes?", …) frees
         // it the same way, so its buttons can be clicked during first person
         // or shift lock; the game's grab comes back when the dialog closes.
-        let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
-        let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
+        let core_menu = rustudio_engine::gui::share().core_menu_open;
+        let menu = menu || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
-        // The engine's right-mouse pan: a right press over the game view
-        // that no GUI took holds the mouse (its motion reported as Delta)
-        // until the button comes up, whatever MouseBehavior says, unless the
-        // camera is Scriptable. Cameras that keep MouseBehavior at Default
-        // while they turn (older PlayerModule copies) rely on it [verified:
-        // matches Roblox; the right-button lock is read ahead of
-        // MouseBehavior and of a shown Modal button].
-        let (rmb_pressed, rmb_down) =
-            ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
-        let scriptable = self.play.as_ref().is_some_and(|s| s.camera_scriptable);
-        if !rmb_down || menu {
-            self.right_pan = false;
-        }
-        if rmb_pressed && rmb_down && !menu && !scriptable && resp.hovered() && !self.gui.pointer_over_sink() {
-            self.right_pan = true;
-        }
-        let behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
-        // A simulated touch device never takes the cursor (the bar and the
-        // frame stay reachable): touch has no mouse lock.
-        let touch = self.touch_mode();
-        let behavior = if touch { 0 } else { behavior };
         // A shown GuiButton.Modal lets go of the cursor too, unless the
         // right button is down (gui_modal.rs; asked only while the game
         // wants a lock).
@@ -505,11 +395,6 @@ impl Game {
             }
         }
         let grabbed = self.game_grab.is_some();
-        #[cfg(target_arch = "wasm32")]
-        {
-            let want_lock = grabbed && rustudio_core::rustudio_settings::pointer_lock();
-            web_set_pointer_lock(0, want_lock);
-        }
         let mut fallback = false;
         if let Some(g) = self.game_grab.as_mut() {
             g.frames += 1;
@@ -531,6 +416,9 @@ impl Game {
             // game's mouse: mouse_lock::game_pointer, and the icon drawn
             // there). Nothing moves a Locked cursor: a position sent then is a
             // Wayland hint that Hyprland jumps the cursor to on release.
+            // (not on Android: no cursor to pin, and winit would log
+            // "CursorPosition not supported" every frame)
+            #[cfg(not(target_os = "android"))]
             if let Some(at) = rustudio_engine::mouse_lock::hold_at(g.start, g.confined) {
                 ctx.send_viewport_cmd(V::CursorPosition(at));
             }
@@ -583,7 +471,7 @@ impl Game {
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p));
         let move_sunk = menu || self.gui.pointer_over_sink();
-        if let Some(s) = self.play.as_mut().filter(|_| !touch) {
+        if let Some(s) = self.play.as_mut() {
             if !menu {
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
@@ -592,8 +480,8 @@ impl Game {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
-            if (resp.hovered() || grabbed) && !wheel.is_empty() {
-                s.wheel.extend_from_slice(wheel);
+            if (resp.hovered() || grabbed) && notches != 0.0 {
+                s.wheel += notches * mech::WHEEL_INPUT_PER_NOTCH;
                 s.wheel_processed |= wheel_sunk;
             }
         }
@@ -694,7 +582,7 @@ impl Game {
                         }
                     }
                     let done = match (rustudio_render::skin::patch_base(&id, &colors, &uvs), self.renderer.as_mut(), &queue) {
-                        (Some(b), Some(r), Some(q)) if !rustudio_render::skin::cpu_skinning() => {
+                        (Some(b), Some(r), Some(q)) if !rustudio_render::skin::cpu_skinning() && r.caps().compute() => {
                             let plane = b.extent.extend(0.0).to_array();
                             let shared = self.meshes.loaded(&id).is_none_or(|m| {
                                 r.rewrite_mesh(q, m.index, &b.positions, &b.normals, &b.uvs, &b.colors, plane)
@@ -751,7 +639,7 @@ impl Game {
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref]) {
-        use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer, Composed, Composite};
+        use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer};
         use rustudio_render::render::{PartDraw, TexMode};
         let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
@@ -760,66 +648,36 @@ impl Game {
         } else if changes.full || !changes.changed.is_empty() || !changes.removed.is_empty() || !changes.restyled.is_empty() {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightocc_dirty = true;
-            let fids = &mut self.lighting.lightgrid_fids;
-            if changes.full {
-                fids.clear();
-            } else {
-                for r in changes.changed.iter().chain(&changes.removed) {
-                    fids.remove(r);
-                }
-            }
         } else if !changes.moved.is_empty() {
-            // In Edit mode, the user is actively moving/rotating parts: mark
-            // dirty for immediate incremental lightgrid refresh so big parts
-            // don't leave a 1.5 s trailing skylight shadow behind them.
-            // In Play mode, moving characters/physics bodies use the slower
-            // `lightgrid_moves` cadence.
-            if self.is_playing() {
+            // On Android Playtest, skip periodic lightgrid/lightocc voxel rebuilds on
+            // pure CFrame moves (characters, NPCs, physics parts) to eliminate 0.5s/1.5s
+            // main-thread + GPU 3D-texture stutter spikes (structural/lighting edits still rebuild).
+            if !cfg!(target_os = "android") {
                 self.lighting.lightgrid_moves = true;
-            } else {
-                self.lighting.lightgrid_dirty = true;
+                self.lighting.lightocc_dirty = true;
             }
-            self.lighting.lightocc_dirty = true;
         }
         let regen = self.asset_gen != self.draws_asset_gen;
-        if regen && !layered && !cfg!(target_arch = "wasm32") {
+        if regen && !layered {
             self.lighting.lightgrid_dirty = true;
         }
-        // (a material layer put off by the renderer's per-frame budget: the
-        // parts waiting on it try again)
-        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()
             && changes.moved.is_empty()
             && changes.restyled.is_empty()
-            && changes.reposed.is_empty()
             && !regen
-            && self.draw_cache.deferred_set.is_empty()
         {
             return;
         }
         self.draws_asset_gen = self.asset_gen;
-        let cam_pos = self.cam.pos;
-        let playing = self.is_playing();
         let doc_dir = self
             .doc
             .path
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
-        let Game {
-            scene,
-            assets,
-            render_state,
-            renderer,
-            meshes,
-            textures,
-            clothing_meshes,
-            draw_cache,
-            terrain_water_look,
-            ..
-        } = self;
+        let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, .. } = self;
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
@@ -831,10 +689,6 @@ impl Game {
                 renderer.clear_layered_items();
             } else {
                 renderer.clear_items();
-                // Re-sync Terrain properties (water look, materials) after a full rebuild;
-                // streamed solid & water terrain chunks live outside `renderer.items` and stay resident.
-                *terrain_water_look = None;
-                scene.terrain_dirty = true;
             }
             *draw_cache = DrawCache::default();
         }
@@ -845,9 +699,7 @@ impl Game {
                 renderer.remove_item(*r);
             }
             draw_cache.forget(*r);
-            for slot in rustudio_render::skin::forget_part(*r) {
-                renderer.free_skin_slot(slot);
-            }
+            rustudio_render::skin::forget_part(*r);
         }
         // Moved parts: carry their resolved draws along rigidly.
         for r in &changes.moved {
@@ -891,67 +743,34 @@ impl Game {
                 }
             }
         }
-        // Parts skinned to something that moved: their skinned copies are
-        // posed again in the slots their draws already use, as nothing
-        // else about the part changed. A part with no record of its
-        // skinned copies, or whose copies can't stay where they are, is
-        // resolved again below.
-        let mut repose_full = Vec::new();
-        if !changes.full {
-            let _s = rustudio_core::bench::scope("sd_repose");
-            for r in &changes.reposed {
-                if !repose(&self.doc, *r, draw_cache.skin.get(r), renderer, &device, &queue) {
-                    repose_full.push(*r);
-                }
-            }
-            rustudio_core::bench::add("count: sd_reposed", changes.reposed.len() as f64, 1);
-        }
-        // (Per cause, for --bench: why parts are resolved again.)
-        let redo = |name: &'static str, n: usize| {
-            if n > 0 {
-                rustudio_core::bench::add(name, n as f64, 1);
-            }
-        };
-        let queue_scope = rustudio_core::bench::scope("sd_queue");
-        let mut fresh: Vec<Ref> = Vec::new();
-        redo("count: sd_redo_repose", repose_full.len());
-        fresh.extend(repose_full);
-        if changes.full {
-            fresh.extend(scene.parts.iter().map(|p| p.r));
+        let mut todo: Vec<Ref> = if changes.full {
+            scene.parts.iter().map(|p| p.r).collect()
         } else {
-            redo("count: sd_redo_changed", changes.changed.len());
-            fresh.extend(changes.changed);
-        }
-        redo("count: sd_redo_restyle", restyle_full.len());
-        fresh.extend(restyle_full);
+            changes.changed
+        };
+        todo.extend(restyle_full);
         if regen {
-            // A part waiting only on its mesh or textures is redone when one
-            // of them can get further (downloaded, parsed, decoded or
-            // failed), not each time any asset arrives: Place B's first
-            // minute re-resolved ~150 parts a frame that way while its
-            // textures streamed in, and a streamed map's parts waiting on
-            // their meshes were redone every frame, using up the budget.
+            // A part waiting only on textures is redone when one of them can
+            // get further (downloaded, decoded or failed), not each time any
+            // asset arrives: Place B's first minute re-resolved ~150 parts a
+            // frame that way while its textures streamed in.
             let ready: Vec<Ref> = draw_cache
                 .waiting
                 .iter()
                 .copied()
-                .filter(|r| match draw_cache.wait_ids.get(r) {
-                    Some(w) => {
-                        w.mesh.as_deref().is_some_and(|id| meshes.can_progress(id, assets))
-                            || w.textures.iter().any(|id| textures.can_progress(id, assets))
-                    }
+                .filter(|r| match draw_cache.wait_tex.get(r) {
+                    Some(ids) => ids.iter().any(|id| textures.can_progress(id, assets)),
                     None => true,
                 })
                 .collect();
             for r in &ready {
                 draw_cache.waiting.remove(r);
             }
-            redo("count: sd_redo_ready", ready.len());
-            fresh.extend(ready);
+            todo.extend(ready);
         }
         // A layered garment is drawn by a body part: what redraws the
         // garment (its SurfaceAppearance's Color, say) redraws that part.
-        let drawers: Vec<Ref> = fresh
+        let drawers: Vec<Ref> = todo
             .iter()
             .filter(|r| rustudio_render::wrap::is_layered_handle(&self.doc, **r))
             .filter_map(|r| {
@@ -962,33 +781,11 @@ impl Game {
                 }
             })
             .collect();
-        redo("count: sd_redo_drawers", drawers.len());
-        fresh.extend(drawers);
-        // At most a budget's worth a frame (characters and their meshes,
-        // textures and clothing arriving together took tens of ms of one
-        // frame; a whole streamed scene, seconds), the rest on later
-        // frames, nearest the camera first, as Roblox streams parts in
-        // [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs =
-        // 4]. The
-        // editor still resolves a whole new scene at once (its shots wait
-        // on `waiting` only); runs on the simulated clock (--fixed-dt
-        // captures) resolve all.
-        let budget = (!rustudio_core::sim_clock::on() && (!changes.full || playing))
-            .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
-        let (queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some());
-        draw_cache.follow(&waiting_turn, scene, renderer);
-        redo("count: sd_queued", queued.len());
-        drop(queue_scope);
+        todo.extend(drawers);
+        let mut seen = std::collections::HashSet::new();
+        todo.retain(|r| seen.insert(*r));
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
-        let started = rustudio_core::time::Instant::now();
-        let mut todo = queued.into_iter();
-        while let Some((pos, r)) = todo.next() {
-            if budget.is_some_and(|b| started.elapsed() >= b) {
-                let put_off: Vec<Ref> = std::iter::once((pos, r)).chain(todo).map(|(pos, r)| draw_cache.put_off(pos, r)).collect();
-                draw_cache.follow(&put_off, scene, renderer);
-                break;
-            }
-            draw_cache.deferred_set.remove(&r);
+        for r in todo {
             let Some(sp) = scene.get(r) else { continue };
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
@@ -1004,17 +801,13 @@ impl Game {
             // the part's own: what a restyle patches with.
             let mut color_mul = [1.0f32; 3];
             let mut alpha_forced = false;
-            // Textures and the mesh still on their way (the part is redone
-            // when one can get further); `waiting` is for everything else.
+            // Textures still on their way (the part is redone when one can
+            // get further); `waiting` is for everything else.
             let mut tex_wait: Vec<String> = Vec::new();
-            let mut mesh_wait: Option<String> = None;
-            // A file mesh with no mesh id (an empty SpecialMesh FileMesh):
-            // nothing to draw, as in Studio (Place B's striped ground cover, round 23).
-            // An empty MeshPart draws Studio's 4×4-stud checkerboard box.
-            if d.placeholder
-                && sp.mesh_asset.is_none()
-                && !self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart")
-            {
+            // A file mesh with no mesh id (an empty SpecialMesh FileMesh or
+            // MeshPart): nothing to draw, as in Studio (Place B's striped
+            // ground cover, round 23).
+            if d.placeholder && sp.mesh_asset.is_none() {
                 d.alpha = 0.0;
                 d.placeholder = false;
                 alpha_forced = true;
@@ -1039,8 +832,6 @@ impl Game {
             // inside: at rest), for its decals.
             let mut skin_base: Option<(String, std::sync::Arc<rustudio_render::skin::Base>)> = None;
             let mut skin_pose: Option<Option<(Vec<Xform>, Vec3, Vec3)>> = None;
-            // What a re-pose of this part redoes (DrawCache::skin).
-            let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
             if let Some(asset) = &sp.mesh_asset {
@@ -1051,7 +842,9 @@ impl Game {
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
                 rustudio_engine::runtime::editable::live_user(mesh_id, sp.r);
                 let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
-                    meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p))
+                    meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p, n, u, c, planes, lods| {
+                        renderer.add_mesh_lods(&device, p, n, u, c, planes, lods)
+                    })
                 });
                 drop(sd);
                 if let Some(m) = got {
@@ -1068,13 +861,12 @@ impl Game {
                     // Studio: source mesh units
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
-                    if asset.fit_to_part
-                        && self.doc.class_of(sp.r).is_some_and(|c| {
-                            c == "MeshPart" || rustudio_core::doc::is_a(c.as_str(), "PartOperation")
-                        })
-                    {
-                        if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
-                            d.size *= m.extent / initial;
+                    if asset.fit_to_part && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart") {
+                        if let Some(rbx_dom_weak::types::Variant::Vector3(v)) = self.doc.prop(sp.r, "InitialSize") {
+                            let initial = glam::Vec3::new(v.x, v.y, v.z);
+                            if initial.is_finite() && initial.min_element() > 1e-4 {
+                                d.size *= m.extent / initial;
+                            }
                         }
                     }
                     if !asset.fit_to_part {
@@ -1088,19 +880,16 @@ impl Game {
                     // BaseParts: its skinned mesh, deformed by current frames
                     // (skin.rs).
                     let _skin_scope = rustudio_core::bench::scope("sd_skin");
-                    let try_skin = asset.fit_to_part
-                        && (rustudio_render::skin::part_has_bones(&self.doc, sp.r, &asset.id)
-                            || (meshes.has_skin(mesh_id)
-                                && rustudio_render::skin::part_in_jointed_model(&self.doc, sp.r)));
+                    let has_mesh_skin = meshes.has_skin(mesh_id);
+                    let try_skin = ((has_mesh_skin || rustudio_render::skin::has_bones(&self.doc, sp.r))
+                        && rustudio_render::skin::part_has_bones(&self.doc, sp.r, &asset.id))
+                        || (asset.fit_to_part
+                            && has_mesh_skin
+                            && rustudio_render::skin::part_in_jointed_model(&self.doc, sp.r));
                     if try_skin {
-                        // (the parsed base once there is one: no fetch of the
-                        // bytes per redo; parsed on the asset workers, the
-                        // part drawn at rest until then)
+                        // (the parsed base once there is one: no fetch of the bytes per redo)
                         let base = rustudio_render::skin::cached_base(&asset.id).or_else(|| match assets.content(&asset.id, dir) {
-                            rustudio_core::assets::Fetch::Ready(bytes) => rustudio_render::skin::base_async(&asset.id, bytes).unwrap_or_else(|| {
-                                waiting = true;
-                                None
-                            }),
+                            rustudio_core::assets::Fetch::Ready(bytes) => rustudio_render::skin::base(&asset.id, &bytes),
                             _ => None,
                         });
                         {
@@ -1109,15 +898,22 @@ impl Game {
                                     refresh_skin_deps.push(sp.r);
                                 }
                                 skin_base = Some((asset.id.clone(), base.clone()));
-                                recipe.base = Some(base.clone());
-                                if rustudio_render::skin::cpu_skinning() || !renderer.can_skin_gpu() {
+                                if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                     if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
-                                        let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
-                                        let have = rustudio_render::skin::slot_of(sp.r, p.len());
-                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
-                                        rustudio_render::skin::set_slot(sp.r, idx, p.len());
-                                        recipe.job((sp.r, 0), &base, &asset.id, true, idx);
+                                        let corners = base.positions.len();
+                                        let have = rustudio_render::skin::slot_of(sp.r, corners);
+                                        let idx = match have {
+                                            Some(i) if rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin) => i,
+                                            _ => {
+                                                if have.is_none() {
+                                                    rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
+                                                }
+                                                let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+                                                renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors)
+                                            }
+                                        };
+                                        rustudio_render::skin::set_slot(sp.r, idx, corners);
                                         d.custom_mesh = Some(idx);
                                     }
                                 } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
@@ -1139,7 +935,6 @@ impl Game {
                                         }
                                     };
                                     rustudio_render::skin::set_slot(sp.r, idx, corners);
-                                    recipe.job((sp.r, 0), &base, &asset.id, true, idx);
                                     d.custom_mesh = Some(idx);
                                 }
                             }
@@ -1147,32 +942,76 @@ impl Game {
                     }
                 } else {
                     // No mesh yet (downloading) or none to have (Roblox refused
-                    // the download, or it doesn't parse): Studio draws such a
-                    // part as nothing until its mesh is in (tools/fidelity
-                    // Place B), not a striped box. A pending one is redone when
-                    // its mesh can get further (`wait_ids`).
-                    waiting = false;
-                    if !matches!(meshes.state(&asset.id), Some(Err(_))) {
-                        mesh_wait = Some(mesh_id.to_string());
+                    // the download, or it doesn't parse): MeshParts have no box
+                    // fallback in Studio, so hide them until their mesh is in.
+                    // Regular Parts (e.g. R6 CharacterMesh limbs or SpecialMesh
+                    // Parts) fall back visibly to their primitive shape while
+                    // pending or if the cloud mesh is unavailable.
+                    if matches!(meshes.state(&asset.id), Some(Err(_))) {
+                        waiting = false;
                     }
-                    d.alpha = 0.0;
-                    d.placeholder = false;
-                    alpha_forced = true;
+                    let is_mesh_part = self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                    let has_primitive = matches!(
+                        d.mesh,
+                        rustudio_render::render::MeshKind::Block
+                            | rustudio_render::render::MeshKind::Cylinder
+                            | rustudio_render::render::MeshKind::Ball
+                            | rustudio_render::render::MeshKind::Wedge
+                            | rustudio_render::render::MeshKind::CornerWedge
+                    );
+                    if !is_mesh_part && has_primitive {
+                        d.placeholder = false;
+                        d.alpha = sp.draw.alpha;
+                    } else {
+                        d.alpha = 0.0;
+                        d.placeholder = false;
+                        alpha_forced = true;
+                    }
+                }
+            } else if rustudio_render::skin::has_bones(&self.doc, sp.r) {
+                if let Some((key, base)) = rustudio_render::skin::primitive_base(&self.doc, sp.r, d.mesh) {
+                    if !sp.skinned && rustudio_render::skin::lookup(&self.doc, sp.r, &base).any {
+                        refresh_skin_deps.push(sp.r);
+                    }
+                    skin_base = Some((key.to_string(), base.clone()));
+                    if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
+                        if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                            skin_pose = Some(Some((palette.clone(), scale, origin)));
+                            let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+                            let have = rustudio_render::skin::slot_of(sp.r, p.len());
+                            let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
+                            rustudio_render::skin::set_slot(sp.r, idx, p.len());
+                            d.custom_mesh = Some(idx);
+                        }
+                    } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                        skin_pose = Some(Some((palette.clone(), scale, origin)));
+                        let corners = base.positions.len();
+                        let have = rustudio_render::skin::slot_of(sp.r, corners);
+                        let idx = match have {
+                            Some(i) if rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin) => i,
+                            _ => {
+                                if have.is_none() {
+                                    rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
+                                }
+                                let req = rustudio_render::skin_gpu::Request { key, base: &base, palette: &palette, scale, origin };
+                                renderer.skin_mesh(&device, &queue, have, &req)
+                            }
+                        };
+                        rustudio_render::skin::set_slot(sp.r, idx, corners);
+                        d.custom_mesh = Some(idx);
+                    }
                 }
             }
             let sd_tex = rustudio_core::bench::scope("sd_texture");
             let sa_maps = rustudio_render::scene::surface_maps(&self.doc, r);
-            // (the pack's composite being made: not made again from the loose maps)
-            let mut pack_composing = false;
-            let mut pack_pending = false;
-            if let Some(pack) = (d.surface_tint.is_some() && sp.emissive.is_none())
-                .then(|| rustudio_render::scene::surface_appearance_pack(&self.doc, r))
-                .flatten()
+            if let Some((color, pack)) = sp.texture_id.as_deref()
+                .filter(|_| d.surface_tint.is_some() && sp.emissive.is_none())
+                .and_then(|color| rustudio_render::scene::surface_appearance_pack(&self.doc, r)
+                    .map(|pack| (color, pack)))
             {
-                let color = sp.texture_id.as_deref();
                 let [normal, roughness, metalness] = sa_maps.as_ref()
                     .map(|maps| maps.each_ref().map(Option::as_deref)).unwrap_or_default();
-                let sources = [color, normal, roughness, metalness];
+                let sources = [Some(color), normal, roughness, metalness];
                 let key = format!("surface-pack|{pack}|{sources:?}");
                 if let Some(index) = textures.composite_index(&key) {
                     d.texture = Some(index);
@@ -1180,89 +1019,54 @@ impl Game {
                 } else {
                     use rustudio_render::matpack::{surface_appearance_maps, Lookup};
                     match surface_appearance_maps(pack) {
-                        Lookup::Ready(maps) if color.is_some() && !maps.matches_surface_maps(sources) => {
+                        Lookup::Ready(maps) if !maps.matches_surface_maps(sources) => {
                             maps.release_pixels();
                         }
+                        Lookup::Ready(_) if textures.over_upload_budget() => {
+                            textures.defer_upload();
+                            waiting = true;
+                        }
                         Lookup::Ready(maps) => {
-                            let (base, color_pending) = match color {
-                                Some(color) => {
-                                    textures.want_pixels(color);
-                                    let base = textures.fetch_pixels(color, dir, assets);
-                                    let pending = base.is_none() && !textures.failed(color);
-                                    (base, pending)
-                                }
-                                None => (None, false),
-                            };
-                            if color_pending {
-                                waiting = true;
-                                pack_pending = true;
-                            } else if let Some(pixels) = maps.pixels() {
-                                let (pw, ph) = (pixels.size, pixels.size_y);
-                                let inputs: Vec<&str> = color.into_iter().filter(|_| base.is_some()).collect();
-                                let base_for_build = base.clone();
-                                // (made on an asset worker, uploaded within the
-                                // frame's texture budget: TextureCache::composite)
-                                let composed = textures.composite(
+                            textures.want_pixels(color);
+                            let base = textures.fetch_pixels(color, dir, assets);
+                            if let (Some(base), Some(pixels)) = (&base, maps.pixels()) {
+                                let size = pixels.size;
+                                let start = std::time::Instant::now();
+                                // The loose color keeps the original coverage and
+                                // tint mask when the pack uses opaque RGB.
+                                let (w, h, albedo) = if base.pixels.chunks_exact(4).all(|p| p[3] == 255) {
+                                    (size, size, pixels.albedo.as_slice())
+                                } else {
+                                    (base.width, base.height, base.pixels.as_slice())
+                                };
+                                d.texture = textures.composite(
                                     &key,
-                                    &inputs,
-                                    move || {
-                                        // The loose color keeps the original coverage and
-                                        // tint mask when the pack uses opaque RGB (the
-                                        // pack's albedo comes with its mip chain). When
-                                        // there is no loose ColorMap (or its download
-                                        // failed), use the pack's own albedo directly.
-                                        let mut c = match base_for_build {
-                                            Some(base) if !base.pixels.chunks_exact(4).all(|p| p[3] == 255) => {
-                                                Composite::new(std::sync::Arc::unwrap_or_clone(base))
-                                            }
-                                            _ => Composite {
-                                                image: rustudio_core::texture::Rgba {
-                                                    width: pw,
-                                                    height: ph,
-                                                    pixels: pixels.albedo.clone(),
-                                                },
-                                                mips: None,
-                                                mask: None,
-                                                packed: None,
-                                            },
-                                        };
-                                        c.packed = Some((pw, ph, pixels.surface.clone()));
-                                        Some(c)
-                                    },
-                                    &mut |c, slot| {
+                                    || Some(rustudio_core::texture::Rgba { width: w, height: h, pixels: Vec::new() }),
+                                    &mut |_, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
-                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                            None, c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                        renderer.add_texture_surface(&device, &queue, w, h, albedo,
+                                            None, Some((size, size, &pixels.surface)))
                                     },
                                 );
-                                waiting |= composed.pending();
-                                pack_composing = composed.pending();
-                                if let Some(index) = composed.index() {
-                                    d.texture = Some(index);
-                                    d.tex_mode = sp.tex_kind;
-                                }
-                                // (held until it is made: a redo meanwhile finds it composing)
-                                if !composed.pending() {
-                                    maps.release_pixels();
-                                    if let Some(color) = color {
-                                        textures.release_pixels(std::iter::once(color));
-                                    }
-                                }
-                            } else {
+                                d.tex_mode = sp.tex_kind;
+                                textures.record_upload(albedo.len() + pixels.surface.len(), start.elapsed().as_secs_f32() * 1000.0);
+                                maps.release_pixels();
+                                textures.release_pixels(std::iter::once(color));
+                            } else if base.is_some() {
                                 rustudio_render::matpack::request_pixels(&maps);
                                 waiting = true;
-                                pack_pending = true;
+                            } else if !textures.failed(color) {
+                                waiting = true;
+                            } else {
+                                maps.release_pixels();
                             }
                         }
-                        Lookup::Pending => {
-                            waiting = true;
-                            pack_pending = true;
-                        }
+                        Lookup::Pending => waiting = true,
                         Lookup::Unavailable(_) => {}
                     }
                 }
             }
-            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none() && !pack_composing) {
+            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none()) {
                 // A SurfaceAppearance's composite is made from its images'
                 // pixels: kept past their upload until it is made (other
                 // textures' pixels go once they are on the GPU).
@@ -1306,38 +1110,33 @@ impl Game {
                         }
                         if let Some(base) = base {
                             if !maps_waiting {
-                                let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                    (base.width, base.height)
+                                if textures.over_upload_budget() {
+                                    textures.defer_upload();
+                                    tex_wait.push(tid.clone());
                                 } else {
-                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                    (mw.min(512), mh.min(512))
-                                };
-                                // The colour map with its packed normal /
-                                // roughness / metalness map and emissive mask,
-                                // made on an asset worker (`surface_composite`)
-                                // and uploaded within the frame's texture budget.
-                                let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
-                                let composed = textures.composite(
-                                    &key,
-                                    &inputs,
-                                    move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
-                                    &mut |c, slot| {
+                                    let (w, h) = if base.width >= 64 && base.height >= 64 {
+                                        (base.width, base.height)
+                                    } else {
+                                        let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
+                                        (mw.min(512), mh.min(512))
+                                    };
+                                    let t0 = std::time::Instant::now();
+                                    let est_bytes = (base.pixels.len() + (w as usize * h as usize * 4)) * 4 / 3
+                                        + px[3].as_ref().map_or(0, |m| m.pixels.len());
+                                    let index = textures.composite(&key, || Some((*base).clone()), &mut |im, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
-                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                                    },
-                                );
-                                waiting |= composed.pending();
-                                // (held until it is made: a redo meanwhile finds it composing)
-                                if !composed.pending() {
-                                    textures.release_pixels(inputs);
+                                        let packed = pack_surface_maps(w, h, &px[..3]);
+                                        renderer.add_texture_surface(&device, &queue, im.width, im.height, &im.pixels,
+                                            px[3].as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())), Some((w, h, &packed)))
+                                    });
+                                    textures.record_upload(est_bytes, t0.elapsed().as_secs_f32() * 1000.0);
+                                    textures.release_pixels(std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())));
+                                    if let Some(index) = index {
+                                        d.texture = Some(index);
+                                        d.tex_mode = sp.tex_kind;
+                                    }
+                                    if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                                 }
-                                if let Some(index) = composed.index() {
-                                    d.texture = Some(index);
-                                    d.tex_mode = sp.tex_kind;
-                                }
-                                if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                             }
                         }
                     }
@@ -1358,31 +1157,23 @@ impl Game {
                             tex_wait.push(mask_id.clone());
                         }
                         if let (Some(base), Some(mask)) = (base, mask) {
-                            let composed = textures.composite(
+                            let index = textures.composite(
                                 &key,
-                                &[tid.as_str(), mask_id.as_str()],
-                                move || {
-                                    let mut c = Composite::new(std::sync::Arc::unwrap_or_clone(base));
-                                    c.mask = Some(mask);
-                                    Some(c)
-                                },
-                                &mut |c, slot| {
+                                || Some((*base).clone()),
+                                &mut |im, slot| {
                                     rustudio_render::render::reuse_texture_slot(slot);
                                     renderer.add_texture_emissive(
                                         &device,
                                         &queue,
-                                        c.image.width,
-                                        c.image.height,
-                                        &c.image.pixels,
-                                        c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                        im.width,
+                                        im.height,
+                                        &im.pixels,
+                                        Some((mask.width, mask.height, &mask.pixels)),
                                     )
                                 },
                             );
-                            waiting |= composed.pending();
-                            if !composed.pending() {
-                                textures.release_pixels([tid.as_str(), mask_id.as_str()]);
-                            }
-                            if let Some(i) = composed.index() {
+                            textures.release_pixels([tid.as_str(), mask_id.as_str()]);
+                            if let Some(i) = index {
                                 d.texture = Some(i);
                                 d.tex_mode = sp.tex_kind;
                                 d.emissive = *strength;
@@ -1405,12 +1196,7 @@ impl Game {
                         }
                     }
                 }
-            } else if d.texture.is_none()
-                && !pack_composing
-                && !pack_pending
-                && sp.texture_id.is_none()
-                && (sa_maps.is_some() || sp.emissive.is_some())
-            {
+            } else if sp.texture_id.is_none() && (sa_maps.is_some() || sp.emissive.is_some()) {
                 // SurfaceAppearance with empty ColorMap but NormalMap / RoughnessMap /
                 // MetalnessMap / EmissiveMask: Studio's SurfaceAppearanceFS binds a
                 // transparent diffuse texel (Overlay -> keeps part Color) while still
@@ -1442,33 +1228,33 @@ impl Game {
                         }
                     }
                     if !maps_waiting && px.iter().any(Option::is_some) {
-                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                        let (w, h) = (mw.min(512), mh.min(512));
-                        let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
-                        let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
-                        // (made on an asset worker, uploaded within the
-                        // frame's texture budget: TextureCache::composite)
-                        let composed = textures.composite(
-                            &key,
-                            &inputs,
-                            move || Some(surface_composite(blank, &px, w, h)),
-                            &mut |c, slot| {
+                        if textures.over_upload_budget() {
+                            textures.defer_upload();
+                            if let Some(id) = ids.iter().flatten().next() {
+                                tex_wait.push(id.clone());
+                            }
+                        } else {
+                            let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
+                            let (w, h) = (mw.min(512), mh.min(512));
+                            let t0 = std::time::Instant::now();
+                            let est_bytes = (w as usize * h as usize * 4) * 4 / 3
+                                + px[3].as_ref().map_or(0, |m| m.pixels.len());
+                            let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
+                            let index = textures.composite(&key, || Some(blank), &mut |im, slot| {
                                 rustudio_render::render::reuse_texture_slot(slot);
-                                renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                    c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                    c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                            },
-                        );
-                        waiting |= composed.pending();
-                        if !composed.pending() {
-                            textures.release_pixels(inputs);
+                                let packed = pack_surface_maps(w, h, &px[..3]);
+                                renderer.add_texture_surface(&device, &queue, im.width, im.height, &im.pixels,
+                                    px[3].as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())), Some((w, h, &packed)))
+                            });
+                            textures.record_upload(est_bytes, t0.elapsed().as_secs_f32() * 1000.0);
+                            textures.release_pixels(ids.iter().flatten().map(|i| i.as_str()));
+                            if let Some(index) = index {
+                                d.texture = Some(index);
+                                d.tex_mode = TexMode::Over;
+                                d.surface_tint = Some([1.0, 1.0, 1.0]);
+                            }
+                            if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                         }
-                        if let Some(index) = composed.index() {
-                            d.texture = Some(index);
-                            d.tex_mode = TexMode::Over;
-                            d.surface_tint = Some([1.0, 1.0, 1.0]);
-                        }
-                        if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                     }
                 }
             }
@@ -1480,7 +1266,6 @@ impl Game {
             let has_mesh = sp.mesh_asset.is_some() && d.custom_mesh.is_some();
             if let Some((name, shirt, pants)) = &sp.clothing {
                 if let Some(role) = clothing_role(name) {
-                    let _sc = rustudio_core::bench::scope("sd_clothing");
                     let box_mesh = *clothing_meshes.entry(name.clone()).or_insert_with(|| {
                         let (p, n, u) = template_box(&role);
                         renderer.add_mesh(&device, &p, &n, &u)
@@ -1489,27 +1274,47 @@ impl Game {
                     // R15 body MeshParts: their own UVs into their cell of
                     // the composited atlas (assets::r15_composite), as Studio.
                     let r15 = sp.r15_look.filter(|_| has_mesh);
-                    // (made on the asset workers: `waiting` until uploaded,
-                    // the part drawn without its clothing meanwhile)
                     if let (Some(_), Some(asset)) = (r15, &sp.mesh_asset) {
                         let key = format!("r15-clothing|{name}|{}", asset.id);
-                        let part = name.clone();
-                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
-                            let (p, n, uv) = rustudio_core::assets::mesh_for_upload(bytes)?;
-                            let uv = rustudio_core::assets::r15_atlas_uvs(&part, &uv)?;
-                            Some((p, n, uv))
-                        }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
-                        mesh = made.map(|m| m.unwrap_or(box_mesh));
+                        mesh = match clothing_meshes.get(&key) {
+                            Some(i) => Some(*i),
+                            None => match assets.content(&asset.id, dir) {
+                                rustudio_core::assets::Fetch::Ready(bytes) => {
+                                    let made = rustudio_core::assets::mesh_for_upload(&bytes).and_then(|(p, n, uv)| {
+                                        let uv = rustudio_core::assets::r15_atlas_uvs(name, &uv)?;
+                                        Some(renderer.add_mesh(&device, &p, &n, &uv))
+                                    });
+                                    let i = made.unwrap_or(box_mesh);
+                                    clothing_meshes.insert(key, i);
+                                    Some(i)
+                                }
+                                _ => {
+                                    waiting = true;
+                                    None
+                                }
+                            },
+                        };
                     } else if let (true, Some(asset)) = (has_mesh, &sp.mesh_asset) {
                         let key = format!("body-clothing|{name}|{}", asset.id);
-                        let part = name.clone();
-                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
-                            let (p, n, _) = rustudio_core::assets::mesh_for_upload(bytes)?;
-                            let uv = rustudio_core::assets::body_template_uvs(&part, &p)?;
-                            Some((p, n, uv))
-                        }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
-                        // Unreadable mesh: the template box.
-                        mesh = made.map(|m| m.unwrap_or(box_mesh));
+                        mesh = match clothing_meshes.get(&key) {
+                            Some(i) => Some(*i),
+                            None => match assets.content(&asset.id, dir) {
+                                rustudio_core::assets::Fetch::Ready(bytes) => {
+                                    let made = rustudio_core::assets::mesh_for_upload(&bytes).and_then(|(p, n, _)| {
+                                        let uv = rustudio_core::assets::body_template_uvs(name, &p)?;
+                                        Some(renderer.add_mesh(&device, &p, &n, &uv))
+                                    });
+                                    // Unreadable mesh: the template box.
+                                    let i = made.unwrap_or(box_mesh);
+                                    clothing_meshes.insert(key, i);
+                                    Some(i)
+                                }
+                                _ => {
+                                    waiting = true;
+                                    None
+                                }
+                            },
+                        };
                     }
                     let mut img = |id: &Option<String>| {
                         id.as_ref().and_then(|id| {
@@ -1521,68 +1326,53 @@ impl Game {
                         })
                     };
                     let (s, p) = (img(shirt), img(pants));
-                    let inputs: Vec<&str> = shirt.iter().chain(pants.iter()).map(|i| i.as_str()).collect();
-                    let mut upload = |c: &rustudio_core::assets::Composite, slot: Option<u32>| {
-                        rustudio_render::render::reuse_texture_slot(slot);
-                        renderer.add_texture(&device, &queue, c.image.width, c.image.height, &c.image.pixels)
-                    };
-                    // Composites start once both images settled (loaded, or
-                    // absent/failed): one started before has no inputs, fails,
-                    // and stays failed (an R6 Torso drew grey under its shirt).
-                    let is_settled = |id: &Option<String>, got: Option<rustudio_core::assets::LoadedTexture>| {
-                        id.as_ref().is_none_or(|id| got.is_some() || textures.failed(id))
-                    };
-                    let settled = is_settled(shirt, s) && is_settled(pants, p);
-                    let r15_tex = r15.filter(|_| settled).and_then(|look| {
+                    let r15_tex = r15.and_then(|look| {
+                        // Both images settled (loaded, or absent) first.
+                        if (shirt.is_some() && s.is_none()) || (pants.is_some() && p.is_none()) {
+                            return None;
+                        }
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
-                            return Some(Composed::Ready(i));
+                            return Some(i);
                         }
-                        let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                        let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                        Some(textures.composite(
+                        // (clothing images are small: decoded again here)
+                        let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixels(id, dir, assets));
+                        let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixels(id, dir, assets));
+                        textures.composite(
                             &key,
-                            &inputs,
-                            move || {
-                                let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
-                                rustudio_core::assets::r15_composite(&look, s.as_deref(), p.as_deref()).map(Composite::new)
+                            || rustudio_core::assets::r15_composite(&look, spx.as_deref(), ppx.as_deref()),
+                            &mut |im, slot| {
+                                rustudio_render::render::reuse_texture_slot(slot);
+                                renderer.add_texture(&device, &queue, im.width, im.height, &im.pixels)
                             },
-                            &mut upload,
-                        ))
+                        )
                     });
                     let tex = if r15.is_some() { r15_tex } else { match role.layer {
-                        ClothingLayer::Shirt => s.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Pants => p.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Torso if !settled => None,
+                        ClothingLayer::Shirt => s.as_ref().map(|t| t.index),
+                        ClothingLayer::Pants => p.as_ref().map(|t| t.index),
                         ClothingLayer::Torso => {
                             let key = format!("torso|{shirt:?}|{pants:?}");
-                            Some(match textures.composite_index(&key) {
-                                Some(i) => Composed::Ready(i),
-                                None => {
-                                    let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    textures.composite(
-                                        &key,
-                                        &inputs,
-                                        move || {
-                                            let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
-                                            composite_over(p.as_deref(), s.as_deref()).map(Composite::new)
-                                        },
-                                        &mut upload,
+                            let made = textures.composite_index(&key);
+                            let (sp, pp) = if made.is_some() { (None, None) } else {
+                                (s.and(shirt.as_ref()).and_then(|id| textures.pixels(id, dir, assets)),
+                                 p.and(pants.as_ref()).and_then(|id| textures.pixels(id, dir, assets)))
+                            };
+                            textures.composite(
+                                &key,
+                                || composite_over(pp.as_deref(), sp.as_deref()),
+                                &mut |im, slot| {
+                                    rustudio_render::render::reuse_texture_slot(slot);
+                                    renderer.add_texture(
+                                        &device, &queue, im.width, im.height, &im.pixels,
                                     )
-                                }
-                            })
+                                },
+                            )
                         }
                     } };
-                    let tex = tex.and_then(|t| {
-                        waiting |= t.pending();
-                        t.index()
-                    });
-                    // (a mesh body part's clothing UVs come with its clothing mesh)
-                    if tex.is_none() || (mesh.is_none() && has_mesh) {
+                    if tex.is_none() {
                         waiting = true;
                     }
-                    if let (Some(tex), true) = (tex, mesh.is_some() || !has_mesh) {
+                    if let Some(tex) = tex {
                         // A deformed skinned R15 body part (S15) wearing classic
                         // Shirt/Pants keeps its skinning deformation with the
                         // R15 clothing atlas UVs instead of reverting to the
@@ -1595,7 +1385,7 @@ impl Game {
                                 let tag = rustudio_render::skin::R15_CLOTHING_TAG;
                                 let corners = cb.positions.len();
                                 let have = rustudio_render::skin::slot_of_tag(sp.r, tag, corners);
-                                let idx = if rustudio_render::skin::cpu_skinning() {
+                                let idx = if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                     let (p, n) = rustudio_render::skin::deform(&cb, palette, *scale, *origin);
                                     renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
                                 } else {
@@ -1612,7 +1402,6 @@ impl Game {
                                     }
                                 };
                                 rustudio_render::skin::set_slot_tag(sp.r, tag, idx, corners);
-                                recipe.job((sp.r, tag), &cb, &format!("r15cloth|{name}|{sid}"), true, idx);
                                 Some(idx)
                             });
                         if let Some(mesh) = skinned_cloth.or(mesh) {
@@ -1655,7 +1444,6 @@ impl Game {
             // Studio (per-face UVs, slopes included; normal / roughness /
             // metalness maps). Its six ColorMap decals stay only as the
             // fallback when the pack can't be built.
-            let sd_variant = rustudio_core::bench::scope("sd_variant");
             let variant_maps = match sp.variant_pack {
                 Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
                     match rustudio_render::matpack::pack_maps(pack, 0xffff_ffff) {
@@ -1670,7 +1458,6 @@ impl Game {
                 }
                 _ => None,
             };
-            drop(sd_variant);
             // LocalTransparencyModifier fades a part's Decals and Textures too
             // (Studio: the first-person camera hides the head's face this way),
             // while the part's own Transparency leaves them showing.
@@ -1678,7 +1465,6 @@ impl Game {
                 - scene::f32_of(self.doc.prop(sp.r, "LocalTransparencyModifier"))
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
-            let sd_decals = rustudio_core::bench::scope("sd_decals");
             for dec in &sp.decals {
                 if dec.base_surface && (variant_maps.is_some() || d.texture.is_some()) {
                     continue;
@@ -1725,8 +1511,7 @@ impl Game {
                 // on the skinned (FACS-posed) mesh.
                 let face_head = dec.face == 5
                     && dec.tiling.is_none()
-                    && sp.mesh_asset.is_some()
-                    && mesh_uvs
+                    && skin_base.is_some()
                     && self.doc.dom.get_by_ref(sp.r).is_some_and(|i| {
                         i.children().iter().any(|c| self.doc.class_of(*c).is_some_and(|k| k == "FaceControls"))
                     });
@@ -1754,7 +1539,7 @@ impl Game {
                     let index = match pose {
                         Some((palette, scale, origin)) => {
                             let have = rustudio_render::skin::slot_of_tag(sp.r, tag, corners);
-                            let idx = if rustudio_render::skin::cpu_skinning() {
+                            let idx = if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                 let (p, n) = rustudio_render::skin::deform(&db, palette, *scale, *origin);
                                 renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[])
                             } else {
@@ -1763,8 +1548,6 @@ impl Game {
                                 renderer.skin_mesh(&device, &queue, have, &req)
                             };
                             rustudio_render::skin::set_slot_tag(sp.r, tag, idx, corners);
-                            let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
-                            recipe.job((sp.r, tag), &db, &dkey, false, idx);
                             idx
                         }
                         None => *clothing_meshes
@@ -1850,17 +1633,22 @@ impl Game {
                     });
                     continue;
                 }
-                // Studio builds a Decal / Texture on the face itself
-                // (GeometryGenerator::addBlock takes the Decal and places
-                // its quad at ±0.5 of the size: no offset) and wins the
-                // face's depth test with its decal depth bias (render.rs
-                // decal_bias). The plane here is the face of the part's own
-                // unit box, drawn with the part's transform and size, so its
-                // corners are the face's very vertices at any distance from
-                // the origin, and the bias alone keeps it in front.
-                let s = sp.decal_size;
+                let mut s = sp.decal_size;
                 let mut n = Vec3::ZERO;
                 n[axis] = sign;
+                // The plane floats DECAL_LIFT off its face, so at an outside
+                // edge two Textures' planes leave a sliver where the part's
+                // own colour shows (Pirate Island's hull: white seams on parts
+                // Color 248,248,248). Studio draws Textures on the face itself:
+                // widen a Texture's plane by the lift so neighbours meet at
+                // the corner, keeping its tiling where it was.
+                const DECAL_LIFT: f32 = 0.012;
+                let grow = if dec.tiling.is_some() { DECAL_LIFT } else { 0.0 };
+                for k in 0..3 {
+                    if k != axis {
+                        s[k] += 2.0 * grow;
+                    }
+                }
                 let (w, h) = match axis {
                     0 => (s.z, s.y),
                     1 => (s.x, s.z),
@@ -1873,40 +1661,43 @@ impl Game {
                         // Wrapped into one tile (the image repeats): a negative
                         // uvt.w tells the shader to project mesh UVs instead
                         // (part_out), which squeezed the bow rail's planks.
-                        (ou / su.max(0.01)).rem_euclid(1.0),
-                        (ov / sv.max(0.01)).rem_euclid(1.0),
+                        ((ou - grow) / su.max(0.01)).rem_euclid(1.0),
+                        ((ov - grow) / sv.max(0.01)).rem_euclid(1.0),
                     ],
                     None => PartDraw::NO_UVT,
                 };
                 // A decal has one surface. A thin closed Block draws the
                 // same image on both sides, visibly doubling it at oblique
                 // angles because the decal pass does not write depth.
-                let key = format!("decal-face|{}", dec.face);
+                let key = format!("decal-plane2|{}", dec.face);
                 let index = *clothing_meshes.entry(key).or_insert_with(|| {
-                    let points = decal_face_corners(dec.face, n);
-                    let ids = DECAL_QUAD;
+                    // (as decal_face_uv: the directions u and v grow in)
+                    let (u, v) = match dec.face {
+                        0 => (-Vec3::Z, -Vec3::Y),
+                        1 => (-Vec3::X, -Vec3::Z),
+                        2 => (Vec3::X, -Vec3::Y),
+                        3 => (Vec3::Z, -Vec3::Y),
+                        4 => (Vec3::X, -Vec3::Z),
+                        _ => (-Vec3::X, -Vec3::Y),
+                    };
+                    let points = [(-u-v)*0.5, (u-v)*0.5, (u+v)*0.5, (-u+v)*0.5];
+                    let ids = [0, 1, 2, 0, 2, 3];
                     let uv = [glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::ONE, glam::Vec2::Y];
                     renderer.add_mesh(&device, &ids.map(|i| points[i]), &[n; 6], &ids.map(|i| uv[i]))
                 });
                 let xf = sp.xf;
                 extra.push(PartDraw {
                     xf: Xform {
-                        pos: xf.pos + xf.rot * sp.decal_offset,
+                        pos: xf.pos + xf.rot * (sp.decal_offset + n * (s[axis] * 0.5 + DECAL_LIFT)),
                         rot: xf.rot,
                     },
                     size: s,
                     color: dec.color,
                     alpha: ((1.0 - dec.transparency) * if dec.base_surface { sp.draw.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                     mesh: rustudio_render::render::MeshKind::Block,
-                    // Lit as the face under it: SmoothPlastic's smoother
-                    // highlight and sky reflection reach the decal too (the
-                    // matched-colour disc read 131 against the face's 161
-                    // without them, 161 with). Studio builds the decal
-                    // material from the part's own flags (InstancedCluster2::
-                    // computeFlags takes the part's render material); that
-                    // it shades SmoothPlastic's highlight is an estimate.
-                    material: if sp.draw.material == 2.0 { 2.0 } else { 0.0 },
+                    material: 0.0,
                     placeholder: false,
+                    hover: false,
                     reflectance: 0.0,
                     custom_mesh: Some(index),
                     texture: Some(t.index),
@@ -1915,13 +1706,12 @@ impl Game {
                     emissive: [0.0; 3],
                     tex_albedo: 1.0,
                     surfaces: 0,
-                    material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
+                    material_id: 256,
                     mat_layer: -1,
                     surface_tint: None,
                     cast_shadow: false,
                 });
             }
-            drop(sd_decals);
             // Layered clothing fitted onto this body part (wrap.rs).
             let is_target = self.doc.dom.get_by_ref(r).is_some_and(|i| {
                 i.children()
@@ -1929,7 +1719,6 @@ impl Game {
                     .any(|c| self.doc.class_of(*c).is_some_and(|k| k == "WrapTarget"))
             });
             if is_target {
-                let _sw = rustudio_core::bench::scope("sd_wrap");
                 let model = self
                     .doc
                     .dom
@@ -1939,12 +1728,12 @@ impl Game {
                 match rustudio_render::wrap::fitted(&self.doc, model) {
                     rustudio_render::wrap::Lookup::Ready(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
-                        for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
+                        for gm in fit.garments.iter().filter(|g| g.owner == r) {
                             let Some(palette) = rustudio_render::wrap::garment_palette(&self.doc, gm) else { continue };
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
                             let have = rustudio_render::skin::slot_of(slot_key, corners);
-                            let mesh = if rustudio_render::skin::cpu_skinning() {
+                            let mesh = if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                 let (p, n) = rustudio_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
                                 renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
                             } else {
@@ -1952,14 +1741,6 @@ impl Game {
                                 renderer.skin_mesh(&device, &queue, have, &req)
                             };
                             rustudio_render::skin::set_slot(slot_key, mesh, corners);
-                            recipe.jobs.push(SkinJob {
-                                slot: (slot_key, 0),
-                                base: gm.base.clone(),
-                                key: gm.key.clone(),
-                                colors: false,
-                                garment: Some((fit.clone(), gi)),
-                                mesh,
-                            });
                             let (centre, extent) = (gm.base.center, gm.base.extent);
                             let Some(hsp) = scene.get(gm.handle) else {
                                 continue;
@@ -2021,7 +1802,7 @@ impl Game {
                 // every shape; render.rs leaves its uvOffset at zero.
                 let k = 1.0 / studs.max(0.01);
                 let union_projection = self.doc.class_of(sp.r).is_some_and(|c|
-                    matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
+                    matches!(c.as_str(), "UnionOperation" | "NegateOperation" | "PartOperation"));
                 let meshpart_projection = d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
                 let union_authored = union_projection && mesh_uvs && match self.doc.prop(sp.r, "InitialSize") {
                     Some(rbx_dom_weak::types::Variant::Vector3(v)) =>
@@ -2033,82 +1814,8 @@ impl Game {
                 renderer.set_material_params(&queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]);
             }
             // Material texture packs (matpack.rs) on untextured parts.
-            let sd_matpack = rustudio_core::bench::scope("sd_matpack");
             if d.texture.is_none() && !d.placeholder && !sp.variant && d.material < 0.5 {
                 if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
-                    if e.pack == 0 && e.detail != 0 {
-                        // Detail-only materials (e.g. Plastic's micro-grain normal map):
-                        // load the detail normal pack directly as a shader_type=0 layer,
-                        // falling back to local plastic/normaldetail.dds when offline.
-                        let (lookup, c_use2022) = match rustudio_render::matpack::pack_maps(e.detail, e.color) {
-                            rustudio_render::matpack::Lookup::Unavailable(_)
-                                if e.detail != rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK =>
-                            {
-                                (
-                                    rustudio_render::matpack::pack_maps(
-                                        rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK,
-                                        e.color,
-                                    ),
-                                    false,
-                                )
-                            }
-                            other => (other, use2022),
-                        };
-                        match lookup {
-                            rustudio_render::matpack::Lookup::Ready(m)
-                                if renderer.material_layer(&device, &queue, &m) < 0 =>
-                            {
-                                waiting = true;
-                            }
-                            rustudio_render::matpack::Lookup::Ready(m) => {
-                                d.mat_layer = renderer.material_layer(&device, &queue, &m);
-                                let c = rustudio_render::matpack::consts(d.material_id, c_use2022);
-                                let union_projection = self.doc.class_of(sp.r).is_some_and(|c| {
-                                    matches!(
-                                        c.as_str(),
-                                        "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
-                                    )
-                                });
-                                let meshpart_projection =
-                                    d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
-                                let union_authored = union_projection
-                                    && mesh_uvs
-                                    && match self.doc.prop(sp.r, "InitialSize") {
-                                        Some(rbx_dom_weak::types::Variant::Vector3(v)) => {
-                                            d.size == glam::Vec3::new(v.x, v.y, v.z)
-                                        }
-                                        _ => false,
-                                    };
-                                let stud_projection = union_projection || meshpart_projection;
-                                let k = if d.custom_mesh.is_some() && !stud_projection {
-                                    m.tiling
-                                } else {
-                                    m.tiling / c[5]
-                                };
-                                d.uvt = [
-                                    k,
-                                    k,
-                                    0.0,
-                                    if union_authored {
-                                        -3.0
-                                    } else if meshpart_projection {
-                                        -2.0
-                                    } else if union_projection {
-                                        -1.0
-                                    } else {
-                                        0.0
-                                    },
-                                ];
-                                renderer.set_material_params(
-                                    &queue,
-                                    d.mat_layer,
-                                    [[-1.0, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
-                                );
-                            }
-                            rustudio_render::matpack::Lookup::Pending => waiting = true,
-                            rustudio_render::matpack::Lookup::Unavailable(_) => {}
-                        }
-                    } else {
                     match rustudio_render::matpack::maps(e) {
                         // (a pack whose maps were released comes back like a loading one)
                         rustudio_render::matpack::Lookup::Ready(m) if renderer.material_layer(&device, &queue, &m) < 0 => waiting = true,
@@ -2127,7 +1834,7 @@ impl Game {
                             // per tile (Studio's uvScale). Untextured MeshParts use studs too.
                             let c = rustudio_render::matpack::consts(d.material_id, use2022);
                             let union_projection = self.doc.class_of(sp.r).is_some_and(|c|
-                                matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
+                                matches!(c.as_str(), "UnionOperation" | "NegateOperation" | "PartOperation"));
                             let meshpart_projection = d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
                             // Studio only regenerates CSG UVs when Size
                             // differs from InitialSize; unchanged unions retain authored UVs.
@@ -2184,10 +1891,8 @@ impl Game {
                         rustudio_render::matpack::Lookup::Pending => waiting = true,
                         rustudio_render::matpack::Lookup::Unavailable(_) => {}
                     }
-                    }
                 }
             }
-            drop(sd_matpack);
             let flags = [
                 (sp.mesh_asset.is_some() && d.custom_mesh.is_some()) as u32,
                 matches!(
@@ -2198,26 +1903,18 @@ impl Game {
                 (sp.clothing.is_some() && d.texture.is_some()) as u32,
             ];
             waiting |= hsr_wait;
-            // (kept empty too: a part whose drawing follows a mover but has
-            // no skinned copy of its own, such as a body part a garment is
-            // fitted over and drawn by another, has nothing to pose again;
-            // without a record it was resolved again in full every frame its
-            // body moved: ~8 such parts a frame with a few dozen layered
-            // avatars about, 0.2–0.35 ms)
-            draw_cache.skin.insert(r, recipe);
-            draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
-            let ids_only = !waiting && (!tex_wait.is_empty() || mesh_wait.is_some());
-            if ids_only {
-                draw_cache.wait_ids.insert(r, WaitIds { textures: tex_wait, mesh: mesh_wait });
+            draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty());
+            let tex_only = !waiting && !tex_wait.is_empty();
+            if tex_only {
+                draw_cache.wait_tex.insert(r, tex_wait);
             } else {
-                draw_cache.wait_ids.remove(&r);
+                draw_cache.wait_tex.remove(&r);
             }
-            if extra.is_empty() && !waiting && !ids_only && sp.clothing.is_none() {
+            if extra.is_empty() && !waiting && !tex_only && sp.clothing.is_none() {
                 draw_cache.style.insert(r, (color_mul, alpha_forced));
             } else {
                 draw_cache.style.remove(&r);
             }
-            let _si = rustudio_core::bench::scope("sd_set_item");
             let mut all = Vec::with_capacity(1 + extra.len());
             all.push(d);
             all.extend(extra);
@@ -2226,7 +1923,6 @@ impl Game {
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
         }
-        redo("count: sd_deferred", draw_cache.deferred_set.len());
         self.draw_stats = self.draw_cache.totals();
         let msgs: Vec<String> = std::mem::take(&mut self.meshes.messages)
             .into_iter()
@@ -2237,117 +1933,32 @@ impl Game {
         }
     }
 
-    /// Updates Workspace.Terrain's voxels (SmoothGrid) and queues solid & water
-    /// chunks for camera-nearest, memory-bounded streaming in `sync_terrain_stream`.
+    /// Meshes Workspace.Terrain's voxels (SmoothGrid): the solid surface by
+    /// 32³ chunk with Studio's terrain shading (only the chunks an edit
+    /// changed, and their neighbours, are re-meshed: round 21), the water as
+    /// one see-through mesh.
     fn sync_terrain(&mut self) {
+        if self.renderer.is_none() || self.render_state.is_none() {
+            return;
+        }
         let terrain = self
             .doc
             .workspace()
             .and_then(|ws| self.doc.find_child(ws, "Terrain"));
-        let grid_sig = rustudio_core::terrain::Voxels::smooth_grid_bytes(&self.doc.dom)
-            .and_then(Result::ok)
-            .map(|bytes| {
-                let mut h: u64 = 0xcbf29ce484222325;
-                for &byte in bytes {
-                    h ^= byte as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-                (bytes.len(), h)
-            });
-        // A Terrain Editor stroke hands its voxels and touched chunks over
-        // (no decode, no full compare).
         let brushed = self.terrain_brushed.take();
-        // Fast path across Edit ↔ Play document switches (and full scene rebuilds)
-        // when Terrain.SmoothGrid is byte-for-byte identical to what is already
-        // decoded & streamed on GPU: skip decoding voxels and skip re-meshing!
-        let reused_same_grid = brushed.is_none()
-            && terrain.is_some()
-            && self.terrain_drawn.is_some()
-            && grid_sig.is_some()
-            && self.terrain_grid_sig == grid_sig;
-        if reused_same_grid {
-            let prev = self.terrain_drawn.take().unwrap();
-            let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
-                self.terrain_drawn = Some(prev);
-                return;
-            };
-            let terrain_ref = terrain.unwrap();
-            let voxels = prev.2;
-            let num = |name: &str, d: f32| match self.doc.prop(terrain_ref, name) {
-                Some(Variant::Float32(f)) => f,
-                Some(Variant::Float64(f)) => f as f32,
-                _ => d,
-            };
-            let water_rgb = match self.doc.prop(terrain_ref, "WaterColor") {
-                Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
-                Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
-                _ => mech::WATER_COLOR_DEFAULT,
-            };
-            let transparency = num("WaterTransparency", mech::WATER_TRANSPARENCY_DEFAULT).clamp(0.0, 1.0);
-            let reflectance = num("WaterReflectance", mech::WATER_REFLECTANCE_DEFAULT).clamp(0.0, 1.0);
-            self.water_waves.wave_size = num("WaterWaveSize", mech::WATER_WAVE_SIZE_DEFAULT).max(0.0);
-            self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
-            self.water_waves.transparency = transparency;
-            if self.terrain_water_look != Some((water_rgb, transparency, reflectance)) {
-                renderer.set_terrain_water_look(&rs.queue, water_rgb, transparency, reflectance);
-                self.terrain_water_look = Some((water_rgb, transparency, reflectance));
-            }
-            self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
-            return;
-        }
-        if self.renderer.is_none() || self.render_state.is_none() {
-            if let Some(brushed) = brushed {
-                self.terrain_brushed = Some(brushed);
-            }
-            return;
-        }
-        // A shared grid's stand-in (rustudio_core::terrain_store): the drawn
-        // copy takes only the chunks that changed since it last looked, and
-        // only their meshes are built again.
-        let shared = brushed
-            .is_none()
-            .then(|| rustudio_core::terrain::Voxels::smooth_grid_bytes(&self.doc.dom))
-            .flatten()
-            .and_then(Result::ok)
-            .and_then(rustudio_core::terrain_store::resolve)
-            .and_then(Result::ok);
-        let mut followed = None;
-        if let (Some(shared), Some((id, r, drawn)), Some((held, synced))) =
-            (&shared, self.terrain_drawn.as_mut(), self.terrain_shared.as_mut())
-        {
-            if *id == self.doc.id && Some(*r) == terrain && held.id() == shared.id() {
-                let _p = rustudio_core::bench::scope("terrain_chunks");
-                let update = shared.update(drawn, synced);
-                followed = Some((std::mem::replace(drawn, rustudio_core::terrain::Voxels::empty()), update));
-            }
-        }
-        let (voxels, brushed, followed) = match (followed, brushed) {
-            (Some((v, update)), _) => (Some(v), None, Some(update)),
-            (None, Some((v, dirty, water))) => {
-                self.terrain_shared = None;
-                (Some(v), Some((dirty, water)), None)
-            }
-            (None, None) => match &shared {
-                Some(shared) => {
-                    let (v, rev) = shared.snapshot();
-                    self.terrain_shared = Some((shared.clone(), rev));
-                    (Some(v), None, None)
+        let (voxels, brushed) = match brushed {
+            Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
+            None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
+                Some(Ok(v)) => (Some(v), None),
+                Some(Err(e)) => {
+                    self.warn(format!("Terrain couldn't be read: {e}"));
+                    return;
                 }
-                None => {
-                    self.terrain_shared = None;
-                    match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
-                        Some(Ok(v)) => (Some(v), None, None),
-                        Some(Err(e)) => {
-                            self.warn(format!("Terrain couldn't be read: {e}"));
-                            return;
-                        }
-                        // A Terrain that was never drawn on has no SmoothGrid yet
-                        // (every new place): it is empty terrain, which the Terrain
-                        // Editor's brushes draw into. Without it they did nothing.
-                        None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None, None),
-                        None => (None, None, None),
-                    }
-                }
+                // A Terrain that was never drawn on has no SmoothGrid yet
+                // (every new place): it is empty terrain, which the Terrain
+                // Editor's brushes draw into. Without it they did nothing.
+                None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
+                None => (None, None),
             },
         };
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
@@ -2355,34 +1966,115 @@ impl Game {
             return;
         };
         let device = rs.device.clone();
-        let queue = rs.queue.clone();
         let (Some(terrain), Some(voxels)) = (terrain, voxels) else {
             renderer.clear_terrain();
-            // (no terrain, no distant terrain: its levels go with the rest)
-            self.terrain_lod = Default::default();
-            self.terrain_lod_meshes.clear();
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
+            self.terrain_drawn_chunks.clear();
+            self.terrain_pending_chunks.clear();
             self.terrain_grass_chunks.clear();
             self.terrain_grass_built.clear();
-            self.terrain_grid_sig = None;
-            self.terrain_water_look = None;
             self.terrain_tris = 0;
             return;
         };
-        self.terrain_grid_sig = grid_sig;
         let _p = rustudio_core::bench::scope("terrain_remesh");
-        let use2022 = scene::use_2022_materials(&self.doc);
-        rustudio_core::terrain::set_use2022(use2022);
-        let prev = self.terrain_drawn.take();
-        let same = prev
+        // Another place (or Terrain): start over.
+        let same = self
+            .terrain_drawn
             .as_ref()
             .is_some_and(|(id, r, _)| *id == self.doc.id && *r == terrain);
-        let old = prev.map(|(_, _, v)| v);
-
-        // Water appearance (WaterColor, WaterTransparency, WaterReflectance) updates
-        // a single shared 144-byte instance buffer without remeshing any water chunk.
+        if !same {
+            renderer.clear_terrain();
+            if let Some((_, old, _)) = self.terrain_drawn.take() {
+                renderer.remove_item(old);
+            }
+            self.terrain_drawn_chunks.clear();
+            self.terrain_pending_chunks.clear();
+            self.terrain_grass_chunks.clear();
+            self.terrain_grass_built.clear();
+        }
+        let old = self.terrain_drawn.take().map(|(_, _, v)| v);
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+        let (dirty, brushed_water, is_brush_stroke) = match brushed {
+            Some((d, water)) => (d, Some(water), true),
+            None => (rustudio_core::terrain::dirty_chunks(old.as_ref(), &voxels), None, false),
+        };
+        // Skip meshing empty neighbor chunks that have no voxels near them;
+        // only clear GPU buffers for chunks that previously held geometry.
+        let mut to_mesh: Vec<[i32; 3]> = Vec::with_capacity(dirty.len());
+        for &key in &dirty {
+            if voxels.chunk_near(key) {
+                to_mesh.push(key);
+            } else {
+                self.terrain_grass_chunks.remove(&key);
+                if self.terrain_grass_built.remove(&key) {
+                    renderer.set_terrain_grass(&device, key, &[]);
+                }
+                if self.terrain_drawn_chunks.remove(&key) {
+                    renderer.set_terrain_chunk(&device, key, &[]);
+                }
+            }
+        }
+        let immediate = if to_mesh.len() > 64 {
+            let cam_pos = self.cam.pos;
+            to_mesh.sort_unstable_by(|a, b| {
+                let da = (glam::Vec3::new((a[0] * 64 + 32) as f32, (a[1] * 64 + 32) as f32, (a[2] * 64 + 32) as f32) - cam_pos).length_squared();
+                let db = (glam::Vec3::new((b[0] * 64 + 32) as f32, (b[1] * 64 + 32) as f32, (b[2] * 64 + 32) as f32) - cam_pos).length_squared();
+                db.total_cmp(&da)
+            });
+            let split = to_mesh.len().saturating_sub(32);
+            let now_batch = to_mesh.split_off(split);
+            self.terrain_pending_chunks = to_mesh;
+            now_batch
+        } else {
+            self.terrain_pending_chunks.clear();
+            to_mesh
+        };
+        let meshed = immediate
+            .chunks(64)
+            .flat_map(|batch| batch.iter().zip(rustudio_core::terrain::chunk_triangles_many(&voxels, batch, &cube)));
+        for (key, verts) in meshed {
+            if verts.is_empty() {
+                self.terrain_grass_chunks.remove(key);
+                if self.terrain_grass_built.remove(key) {
+                    renderer.set_terrain_grass(&device, *key, &[]);
+                }
+                if self.terrain_drawn_chunks.remove(key) {
+                    renderer.set_terrain_chunk(&device, *key, &[]);
+                }
+            } else {
+                if rustudio_core::terrain::chunk_has_grass_top(&verts) {
+                    self.terrain_grass_chunks.insert(*key);
+                } else {
+                    self.terrain_grass_chunks.remove(key);
+                }
+                if self.terrain_grass_built.remove(key) {
+                    renderer.set_terrain_grass(&device, *key, &[]);
+                }
+                self.terrain_drawn_chunks.insert(*key);
+                renderer.set_terrain_chunk(&device, *key, &verts);
+            }
+        }
+        // Water: one mesh, rebuilt only when water or solid voxels near water changed.
+        let water_dirty = match brushed_water {
+            Some(water) => water || dirty.iter().any(|k| voxels.has_water_near(*k)),
+            None => match old.as_ref() {
+                None => true,
+                Some(old_v) => {
+                    let near_water = dirty
+                        .iter()
+                        .any(|k| voxels.has_water_near(*k) || old_v.has_water_near(*k));
+                    near_water
+                        || (dirty.is_empty()
+                            && rustudio_core::terrain::water_changed(Some(old_v), &voxels))
+                }
+            },
+        };
+        // The Terrain's water look (round 21): WaterColor, WaterTransparency,
+        // WaterReflectance (fs_part kind 5).
         let num = |name: &str, d: f32| match self.doc.prop(terrain, name) {
             Some(Variant::Float32(f)) => f,
             Some(Variant::Float64(f)) => f as f32,
@@ -2398,174 +2090,214 @@ impl Game {
         self.water_waves.wave_size = num("WaterWaveSize", mech::WATER_WAVE_SIZE_DEFAULT).max(0.0);
         self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
         self.water_waves.transparency = transparency;
-        renderer.set_terrain_water_look(&queue, water_rgb, transparency, reflectance);
+        let water_dirty = water_dirty
+            || self.terrain_water_look != Some((water_rgb, transparency, reflectance));
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
-
-        // The chunks whose solid and water surfaces to mesh again: those a
-        // shared grid listed, a brush stroke's, or a comparison with what was
-        // drawn; None to mesh it all.
-        use rustudio_core::terrain_store::Update;
-        // (a shared grid's chunks changed with no one waiting on them: those
-        // still drawn are meshed again at the streaming rate, nearest first)
-        let streamed = matches!(followed, Some(Update::Chunks(_)));
-        let dirty = match (followed, &brushed, old.as_ref()) {
-            (Some(Update::Same), ..) => Some((Vec::new(), Vec::new())),
-            (Some(Update::Chunks(c)), ..) => Some((c.solid, c.water)),
-            (Some(Update::Whole), ..) => None,
-            (None, Some((dirty, _water)), _) => Some((dirty.clone(), dirty.clone())),
-            (None, None, Some(old_v)) if same => Some((
-                rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels),
-                rustudio_core::terrain::dirty_water_chunks(old_v, &voxels),
-            )),
-            _ => None,
-        };
-        let any_dirty = match dirty {
-            Some((dirty_s, dirty_w)) => {
-                let solid = &mut renderer.terrain_stream.solid;
-                let has_solid = |k| voxels.has_solid_near(k);
-                let cleared = if streamed { solid.apply_stale(&dirty_s, has_solid) } else { solid.apply_dirty(&dirty_s, has_solid) };
-                for k in cleared {
-                    renderer.set_terrain_chunk(&device, k, &[]);
-                    self.terrain_grass_chunks.remove(&k);
-                    if self.terrain_grass_built.remove(&k) {
-                        renderer.set_terrain_grass(&device, k, &[]);
+        if water_dirty {
+            renderer.remove_item(terrain);
+            let mut draws = Vec::new();
+            for m in rustudio_core::terrain::build_water_meshes(&voxels) {
+                if m.indices.is_empty() {
+                    continue;
+                }
+                // Studio draws the water where its rays meet it, half a voxel
+                // under the surface-nets mesh (WATER_RAY_DROP): plates at
+                // 14.25 / 14.75 by Pirate Island's dock (water voxel 62 %
+                // full, mesh at 16.48) sit under / over Studio's water, and
+                // its dock (15.5–16.5) stays dry.
+                let drop = Vec3::Y * rustudio_core::terrain::WATER_RAY_DROP;
+                let m_pos: Vec<Vec3> = m.positions.iter().map(|p| Vec3::from(*p) - drop).collect();
+                // Fit the mesh into the unit box the renderer instances.
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for p in &m_pos {
+                    lo = lo.min(*p);
+                    hi = hi.max(*p);
+                }
+                let center = (lo + hi) * 0.5;
+                let extent = (hi - lo).max(Vec3::splat(0.01));
+                let mut pos = Vec::with_capacity(m.indices.len());
+                let mut nrm = Vec::with_capacity(m.indices.len());
+                for i in &m.indices {
+                    pos.push((m_pos[*i as usize] - center) / extent);
+                    nrm.push(Vec3::from(m.normals[*i as usize]) * extent);
+                }
+                // Per triangle: its three corners' random bytes and which
+                // corner each vertex is, packed into the UVs (fs_water:
+                // x = 4·(r0 + 256·r1) + [corner 0], y = 4·r2 + [corner 1];
+                // the interpolated fractions are the barycentric weights).
+                let mut uvs: Vec<glam::Vec2> = Vec::with_capacity(m.indices.len());
+                for t in m.indices.chunks_exact(3) {
+                    let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
+                    let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
+                    uvs.push(base + glam::Vec2::X);
+                    uvs.push(base + glam::Vec2::Y);
+                    uvs.push(base);
+                }
+                // In pieces of consecutive triangles (the mesh's order, so
+                // overlapping water blends as before), each its own mesh in
+                // the whole water's box (the same vertex arithmetic), so the
+                // renderer culls the water out of view: Place B's 333k
+                // triangle sea was drawn whole every frame (a low-end laptop: ~5 ms).
+                let piece = 3 * WATER_PIECE_TRIS;
+                for at in (0..pos.len()).step_by(piece) {
+                let end = (at + piece).min(pos.len());
+                let mesh = renderer.add_mesh(&device, &pos[at..end], &nrm[at..end], &uvs[at..end]);
+                let rgb = water_rgb;
+                draws.push(rustudio_render::render::PartDraw {
+                    xf: Xform {
+                        pos: center,
+                        rot: Mat3::IDENTITY,
+                    },
+                    size: extent,
+                    color: [
+                        scene::srgb_to_linear(rgb[0]),
+                        scene::srgb_to_linear(rgb[1]),
+                        scene::srgb_to_linear(rgb[2]),
+                    ],
+                    // Blended (under 0.999, the opaque pass); fs_part kind 5
+                    // sets the real alpha. Water casts no shadow, as in Studio.
+                    alpha: 0.99,
+                    mesh: rustudio_render::render::MeshKind::Block,
+                    material: 5.0,
+                    placeholder: false,
+                    hover: false,
+                    reflectance: 0.0,
+                    custom_mesh: Some(mesh),
+                    texture: None,
+                    tex_mode: rustudio_render::render::TexMode::None,
+                    uvt: rustudio_render::render::PartDraw::NO_UVT,
+                    emissive: [reflectance, transparency, 0.0],
+                    tex_albedo: 1.0,
+                    surfaces: 0,
+                    material_id: 256,
+                    mat_layer: -1,
+                    surface_tint: None,
+                    cast_shadow: false,
+                });
+                }
+            }
+            renderer.set_item(terrain, draws);
+        }
+        self.terrain_tris = renderer.terrain_triangles();
+        if !same {
+            self.terrain_present = rustudio_core::terrain::materials_present(&voxels);
+            self.terrain_params_dirty = true;
+        } else if !dirty.is_empty() {
+            // Incremental material presence check: only scan touched chunks so
+            // brush frames do not scan every voxel in the world or re-upload
+            // unchanged terrain material uniforms.
+            let mut newly_present = false;
+            for key in &dirty {
+                if let Some((mat, _)) = voxels.chunk_bytes(*key) {
+                    for &m in mat {
+                        if (m as usize) < 23 && !self.terrain_present[m as usize] {
+                            self.terrain_present[m as usize] = true;
+                            newly_present = true;
+                        }
                     }
                 }
-                let water = &mut renderer.terrain_stream.water;
-                let has_water = |k| voxels.has_water_near(k);
-                let cleared = if streamed { water.apply_stale(&dirty_w, has_water) } else { water.apply_dirty(&dirty_w, has_water) };
-                for k in cleared {
-                    renderer.set_terrain_water_chunk(&device, k, None);
-                }
-                !dirty_s.is_empty() || !dirty_w.is_empty()
             }
-            None => {
-                let solid_cands = voxels.solid_surface_chunks();
-                let water_cands = voxels.water_surface_chunks();
-                for k in renderer.terrain_stream.solid.reset_all(solid_cands) {
-                    renderer.set_terrain_chunk(&device, k, &[]);
-                    self.terrain_grass_chunks.remove(&k);
-                    if self.terrain_grass_built.remove(&k) {
-                        renderer.set_terrain_grass(&device, k, &[]);
-                    }
-                }
-                for k in renderer.terrain_stream.water.reset_all(water_cands) {
-                    renderer.set_terrain_water_chunk(&device, k, None);
-                }
-                true
+            if newly_present {
+                self.terrain_params_dirty = true;
             }
-        };
-        self.terrain_present = rustudio_core::terrain::materials_present(&voxels);
-        self.terrain_params_dirty = true;
+        }
         if !same && voxels.count() > 0 {
             self.info(format!(
-                "Terrain: {} voxels, {} chunks",
+                "Terrain: {} voxels, {} triangles",
                 voxels.count(),
-                voxels.chunk_count(),
+                self.terrain_tris
             ));
         }
-        if !same || any_dirty {
+        if !same {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightgrid_terrain = None;
+            self.lighting.terrain_brush_pending = false;
+            self.lighting.terrain_brush_at = None;
+        } else if is_brush_stroke {
+            // During an active brush drag, keep chunk remeshing at 60fps and
+            // defer the expensive full lightgrid/terrain-plane rebuild until
+            // brush release or a slow cadence in sync_lightgrid.
+            if !dirty.is_empty() {
+                self.lighting.terrain_brush_pending = true;
+                self.lighting.terrain_brush_at = Some(rustudio_core::sim_clock::now());
+            }
+        } else if !dirty.is_empty() || self.lighting.terrain_brush_pending {
+            self.lighting.lightgrid_dirty = true;
+            self.lighting.lightgrid_terrain = None;
+            self.lighting.terrain_brush_pending = false;
+            self.lighting.terrain_brush_at = None;
         }
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
     }
 
-    /// Streams solid terrain and water chunks nearest to the camera within
-    /// bounded chunk & GPU memory budgets, evicting distant chunks as the camera
-    /// moves. Returns `true` while more budgeted chunks remain for future frames.
-    fn sync_terrain_stream(&mut self) -> bool {
-        let Some((_, _, voxels)) = self.terrain_drawn.as_ref() else {
-            return false;
+    fn pump_pending_terrain_chunks(&mut self, ctx: &egui::Context) {
+        if self.terrain_pending_chunks.is_empty() {
+            return;
+        }
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            return;
         };
-        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
-        else {
-            return false;
+        let Some((doc_id, _, voxels)) = self.terrain_drawn.as_ref() else {
+            self.terrain_pending_chunks.clear();
+            return;
         };
+        if *doc_id != self.doc.id {
+            self.terrain_pending_chunks.clear();
+            return;
+        }
         let device = rs.device.clone();
-        let cam = self.cam.pos;
-        let sync_all = self.fixed_dt.is_some();
         let use2022 = scene::use_2022_materials(&self.doc);
         rustudio_core::terrain::set_use2022(use2022);
         let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
-
-        let mut solid_more = false;
-        for _ in 0..if sync_all { 64 } else { 1 } {
-            let plan = renderer.terrain_stream.solid.plan_step(cam, sync_all);
-            for k in plan.evict {
-                renderer.set_terrain_chunk(&device, k, &[]);
-                self.terrain_grass_chunks.remove(&k);
-                if self.terrain_grass_built.remove(&k) {
-                    renderer.set_terrain_grass(&device, k, &[]);
+        let start = std::time::Instant::now();
+        let mut batch = Vec::with_capacity(24);
+        while !self.terrain_pending_chunks.is_empty() && start.elapsed() < std::time::Duration::from_millis(8) {
+            batch.clear();
+            for _ in 0..24 {
+                if let Some(k) = self.terrain_pending_chunks.pop() {
+                    batch.push(k);
+                } else {
+                    break;
                 }
             }
-            if !plan.build.is_empty() {
-                let _p = rustudio_core::bench::scope("terrain_stream_solid");
-                let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 64 };
-                for batch in plan.build.chunks(batch_size) {
-                    let made = rustudio_core::terrain::chunk_triangles_many(voxels, batch, &cube);
-                    for (key, verts) in batch.iter().zip(made) {
-                        if rustudio_core::terrain::chunk_has_grass_top(&verts) {
-                            self.terrain_grass_chunks.insert(*key);
-                        } else {
-                            self.terrain_grass_chunks.remove(key);
-                        }
-                        if self.terrain_grass_built.remove(key) {
-                            renderer.set_terrain_grass(&device, *key, &[]);
-                        }
-                        let bytes = renderer.set_terrain_chunk_counted(&device, *key, &verts);
-                        for ev in renderer.terrain_stream.solid.record_upload(cam, *key, bytes) {
-                            renderer.set_terrain_chunk(&device, ev, &[]);
-                            self.terrain_grass_chunks.remove(&ev);
-                            if self.terrain_grass_built.remove(&ev) {
-                                renderer.set_terrain_grass(&device, ev, &[]);
-                            }
-                        }
-                    }
-                }
-            }
-            solid_more = plan.has_more || renderer.terrain_stream.solid.has_pending();
-            if !sync_all || !solid_more {
+            if batch.is_empty() {
                 break;
             }
-        }
-
-        let mut water_more = false;
-        for _ in 0..if sync_all { 64 } else { 1 } {
-            let plan = renderer.terrain_stream.water.plan_step(cam, sync_all);
-            for k in plan.evict {
-                renderer.set_terrain_water_chunk(&device, k, None);
-            }
-            if !plan.build.is_empty() {
-                let _p = rustudio_core::bench::scope("terrain_stream_water");
-                let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 32 };
-                for batch in plan.build.chunks(batch_size) {
-                    let made = rustudio_core::terrain::chunk_water_meshes_many(voxels, batch);
-                    for (key, mesh) in batch.iter().zip(made) {
-                        let bytes = renderer.set_terrain_water_chunk(&device, *key, mesh.as_ref());
-                        for ev in renderer.terrain_stream.water.record_upload(cam, *key, bytes) {
-                            renderer.set_terrain_water_chunk(&device, ev, None);
-                        }
+            let meshed = rustudio_core::terrain::chunk_triangles_many(voxels, &batch, &cube);
+            for (key, verts) in batch.iter().zip(meshed) {
+                if verts.is_empty() {
+                    self.terrain_grass_chunks.remove(key);
+                    if self.terrain_grass_built.remove(key) {
+                        renderer.set_terrain_grass(&device, *key, &[]);
                     }
+                    if self.terrain_drawn_chunks.remove(key) {
+                        renderer.set_terrain_chunk(&device, *key, &[]);
+                    }
+                } else {
+                    if rustudio_core::terrain::chunk_has_grass_top(&verts) {
+                        self.terrain_grass_chunks.insert(*key);
+                    } else {
+                        self.terrain_grass_chunks.remove(key);
+                    }
+                    if self.terrain_grass_built.remove(key) {
+                        renderer.set_terrain_grass(&device, *key, &[]);
+                    }
+                    self.terrain_drawn_chunks.insert(*key);
+                    renderer.set_terrain_chunk(&device, *key, &verts);
                 }
             }
-            water_more = plan.has_more || renderer.terrain_stream.water.has_pending();
-            if !sync_all || !water_more {
-                break;
-            }
         }
-
         self.terrain_tris = renderer.terrain_triangles();
-        solid_more || water_more
+        if !self.terrain_pending_chunks.is_empty() {
+            ctx.request_repaint();
+        }
     }
 
     /// Terrain.Decoration grass on the Grass-topped chunks near the camera:
-    /// nearest chunks built with a per-frame budget interactively (all chunks
-    /// synchronously in deterministic fixed-dt / capture mode), far ones dropped.
-    /// Returns `true` if more pending chunks remain for the next frame.
-    fn sync_terrain_grass(&mut self) -> bool {
+    /// one chunk's blades made per frame, far ones dropped (round 21).
+    fn sync_terrain_grass(&mut self) {
         let Some((_, terrain, voxels)) = self.terrain_drawn.as_ref() else {
-            return false;
+            return;
         };
         let terrain = *terrain;
         let detail = self.quality_profile().map_or_else(
@@ -2580,13 +2312,18 @@ impl Game {
         };
         // Explicit generation-job diagnostics, matching the native injected
         // job boundary. These do not imply a public Terrain property route.
-        let length = std::env::var("RUSTUDIO_GRASS_JOB_LENGTH").ok()
-            .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(length);
-        let density = std::env::var("RUSTUDIO_GRASS_JOB_DENSITY").ok()
-            .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+        static GRASS_LEN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let length = GRASS_LEN
+            .get_or_init(|| std::env::var("RUSTUDIO_GRASS_JOB_LENGTH").ok().and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()))
+            .unwrap_or(length);
+        static GRASS_DENSITY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let density = *GRASS_DENSITY.get_or_init(|| {
+            std::env::var("RUSTUDIO_GRASS_JOB_DENSITY").ok()
+                .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0)
+        });
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
-            return false;
+            return;
         };
         let device = rs.device.clone();
         let density = density * radius_scale;
@@ -2597,52 +2334,48 @@ impl Game {
             self.terrain_grass_density = density;
             self.terrain_grass_length = length;
             if !on {
-                return false;
+                return;
             }
         }
         let chunk = rustudio_core::terrain::VOXEL * 32.0;
-        let dist_to = |k: &[i32; 3]| {
+        let near = |k: &[i32; 3], r: f32| {
             let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk;
-            (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length()
+            let d = (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length();
+            d <= r
         };
-        let far: Vec<[i32; 3]> = self
-            .terrain_grass_built
-            .iter()
-            .filter(|k| dist_to(k) > mech::GRASS_EVICTION_RADIUS * radius_scale)
-            .copied()
-            .collect();
-        for k in far {
-            self.terrain_grass_built.remove(&k);
-            renderer.set_terrain_grass(&device, k, &[]);
+        if !self.terrain_grass_built.is_empty() {
+            let far: Vec<[i32; 3]> = self
+                .terrain_grass_built
+                .iter()
+                .filter(|k| !near(k, mech::GRASS_EVICTION_RADIUS * radius_scale))
+                .copied()
+                .collect();
+            for k in far {
+                self.terrain_grass_built.remove(&k);
+                renderer.set_terrain_grass(&device, k, &[]);
+            }
         }
-        let max_r = mech::GRASS_RADIUS * radius_scale;
-        let mut pending: Vec<(f32, [i32; 3])> = self
+        if rustudio_core::rustudio_settings::weak_gpu() {
+            static GRASS_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if GRASS_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 != 0 {
+                return;
+            }
+        }
+        let dist2 = |k: &[i32; 3]| {
+            let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk;
+            (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length_squared()
+        };
+        if let Some(k) = self
             .terrain_grass_chunks
             .iter()
-            .filter_map(|k| {
-                if self.terrain_grass_built.contains(k) {
-                    return None;
-                }
-                let d = dist_to(k);
-                (d <= max_r).then_some((d, *k))
-            })
-            .collect();
-        if pending.is_empty() {
-            return false;
-        }
-        // Build nearest chunks first so foreground grass appears immediately.
-        pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let sync_all = self.fixed_dt.is_some() || std::env::var_os("RUSTUDIO_GRASS_SYNC").is_some();
-        let budget = if sync_all { pending.len() } else { 2 };
-        let remaining = pending.len() > budget;
-        // (made on several threads: one chunk takes ~18 ms on one core)
-        let keys: Vec<[i32; 3]> = pending.into_iter().take(budget).map(|(_, k)| k).collect();
-        let made = rustudio_core::terrain::grass_geometry_many(voxels, &keys, length, density);
-        for (k, blades) in keys.into_iter().zip(made) {
+            .filter(|k| !self.terrain_grass_built.contains(*k) && near(k, mech::GRASS_RADIUS * radius_scale))
+            .copied()
+            .min_by(|a, b| dist2(a).total_cmp(&dist2(b)).then_with(|| a.cmp(b)))
+        {
+            let blades = rustudio_core::terrain::grass_geometry_density(voxels, k, length, density);
             renderer.set_terrain_grass_geometry(&device, k, blades);
             self.terrain_grass_built.insert(k);
         }
-        remaining
     }
 
     /// The terrain shader's per-material parameters (textures, tiling,
@@ -2668,7 +2401,7 @@ impl Game {
             return;
         };
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
-        let mut params = vec![[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
+        let mut params = [[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
         let mut waiting = false;
         for m in 0..23u8 {
             let Some(t) = rustudio_core::terrain_mat::material(m, use2022) else {
@@ -2739,114 +2472,54 @@ impl Game {
         self.terrain_params_gen = generation;
     }
 
-    /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
-    pub(crate) fn mesh_terrain_lod(&mut self) -> Vec<rustudio_core::terrain::LodMesh> {
-        if self.terrain_lod.dirty.is_empty() {
-            return Vec::new();
-        }
-        let _p = rustudio_core::bench::scope("terrain_lod_mesh");
-        let use2022 = scene::use_2022_materials(&self.doc);
-        rustudio_core::terrain::set_use2022(use2022);
-        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
-        self.terrain_lod.take_meshes(&cube)
-    }
-
-    /// Hands the coarse terrain levels' changed chunks to the renderer: this
-    /// Game's, and those the gameplay worker meshed.
-    fn sync_terrain_lod(&mut self) {
-        let mut meshes = std::mem::take(&mut self.terrain_lod_meshes);
-        meshes.extend(self.mesh_terrain_lod());
-        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
-            self.terrain_lod_meshes = meshes;
-            return;
-        };
-        for m in meshes {
-            renderer.set_terrain_lod_chunk(&rs.device, m.level, m.key, &m.solid);
-            renderer.set_terrain_lod_water_chunk(&rs.device, m.level, m.key, m.water.as_ref());
-        }
-    }
-
     /// The part (resolved to its top-level Model unless Alt is held) under a point.
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
-        self.last_view_draws_frame = self.frame_no;
-        // (the last frame's commands are submitted before this one writes
-        // the buffers they read: egui's paint joined it already, unless
-        // nothing was painted)
-        rustudio_render::render_thread::wait();
         {
             let _s = rustudio_core::bench::scope("vp_sync_draws");
             self.sync_draws();
         }
-        if std::mem::take(&mut self.scene.terrain_dirty) {
+        if self.scene.terrain_dirty && self.renderer.is_some() && self.render_state.is_some() {
+            self.scene.terrain_dirty = false;
             self.sync_terrain();
         }
-        let terrain_more = self.sync_terrain_stream();
-        self.sync_terrain_lod();
+        self.pump_pending_terrain_chunks(ctx);
         self.sync_terrain_params();
-        let grass_more = self.sync_terrain_grass();
-        if terrain_more || grass_more {
-            ctx.request_repaint();
-        }
-        // Decoration sways in Edit mode too, even when input is idle.
+        self.sync_terrain_grass();
+        // Decoration sways in Edit mode too, even when input is idle (capped to 60 Hz in Edit).
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
-            #[cfg(target_arch = "wasm32")]
-            ctx.request_repaint();
-            #[cfg(not(target_arch = "wasm32"))]
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-    }
-
-    /// Ensures `self.scene` and GPU scene draws/terrain are synced for the
-    /// current frame even when `Tab::Viewport` is hidden behind a docked
-    /// `Tab::PlayClient` tab or skipped in Mobile UI.
-    pub fn ensure_view_draws_synced(&mut self, ctx: &egui::Context) {
-        if self.last_view_draws_frame != self.frame_no {
-            self.scene.sync(&mut self.doc);
-            self.sync_view_draws(ctx);
+            if self.is_playing() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        let mut prof = if self.is_playing() {
+        if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                Some(match level {
-                    0 => self.automatic_quality.profile(),
-                    1..=9 => rustudio_render::quality::Profile::at(level * 2),
-                    _ => rustudio_render::quality::Profile::at(21),
-                })
-            } else {
-                (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                    .then(|| self.automatic_quality.profile())
+                return match level {
+                    0 => Some(self.automatic_quality.profile()),
+                    1..=9 => Some(rustudio_render::quality::Profile::at(level * 2)),
+                    _ => Some(rustudio_render::quality::Profile::at(21)),
+                };
             }
-        } else {
-            (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                .then(|| self.automatic_quality.profile())
-        };
-        // On WASM:
-        // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
-        //   per-tab Jetsam memory limit.
-        // - Desktop web caps automatic quality at level 13 so Automatic never
-        //   oscillates across the MSAA (L17/18) or SSAO (L20) tiers, which
-        //   trigger full-screen target reallocations and shader recompiles on
-        //   WebGL2/WebGPU every ~10 seconds.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let cap = if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 };
-            let lvl = prof.map_or(cap, |p| p.level().min(cap));
-            prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
-        // On native iOS/Android, unconditionally cap quality at level 10 (keeps
-        // full PBR materials, per-pixel local lights, sun shadows, and bloom
-        // while preventing volumetric clouds [L11+], 6-face CPU-raycast env
-        // probes [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            const CAP: u8 = 10;
-            let lvl = prof.map_or(CAP, |p| p.level().min(CAP));
-            prof = Some(rustudio_render::quality::Profile::at(lvl));
+        if let Some(level) = rustudio_core::rustudio_settings::edit_quality_level() {
+            return match level {
+                0 => Some(self.automatic_quality.profile()),
+                1..=20 => Some(rustudio_render::quality::Profile::at(level)),
+                _ => None,
+            };
         }
-        prof
+        match rustudio_core::rustudio_settings::quality_preset() {
+            "automatic" => Some(self.automatic_quality.profile()),
+            "low" => Some(rustudio_render::quality::Profile::at(3)),
+            "medium" => Some(rustudio_render::quality::Profile::at(10)),
+            "high" => Some(rustudio_render::quality::Profile::at(21)),
+            _ => None,
+        }
     }
 
     pub fn draw_world(
@@ -2855,50 +2528,11 @@ impl Game {
         painter: &egui::Painter,
         rect: Rect,
         mut lines: Vec<LineVertex>,
-        started: rustudio_core::time::Instant,
+        overlay: &[PartDraw],
+        started: std::time::Instant,
     ) {
         let playing = self.is_playing();
-        // In multi-window Server & Clients mode, while a Client window has OS
-        // focus the Main Server viewport renders at lightweight preview quality
-        // on a time-based ~24 Hz cadence (at most one background 3D viewport per
-        // frame) and reuses its cached GPU texture in between so the focused
-        // Client runs at full quality & frame rate without shadow/lightgrid
-        // thrashing.
-        const BG_VIEWPORT_INTERVAL_S: f32 = 1.0 / 24.0;
-        let server_hq = self.play.as_ref().is_some_and(|s| s.server_full_quality);
-        let bg_server = self.is_multi_window() && self.focused_play_client().is_some() && !server_hq;
-        if bg_server {
-            if let Some(id) = self.renderer.as_ref().and_then(|r| r.texture_id) {
-                let dt_wall = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25);
-                let frame_no = self.frame_no;
-                let render_now = self.play.as_mut().map_or(true, |s| {
-                    s.bg_server_accum_s = (s.bg_server_accum_s + dt_wall).min(0.25);
-                    if s.bg_server_accum_s >= BG_VIEWPORT_INTERVAL_S && s.bg_3d_rendered_frame != frame_no {
-                        s.bg_server_accum_s = 0.0;
-                        s.bg_3d_rendered_frame = frame_no;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if !render_now {
-                    rustudio_engine::gui::share().scene = Some((id, rect));
-                    painter.image(
-                        id,
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    self.viewport_drawn = true;
-                    return;
-                }
-            }
-        } else if let Some(s) = self.play.as_mut() {
-            s.bg_server_accum_s = 0.0;
-        }
-        let quality_start = (!bg_server)
-            .then(|| self.quality_profile().map(|_| rustudio_core::time::Instant::now()))
-            .flatten();
+        let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
@@ -2908,128 +2542,264 @@ impl Game {
                     self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
                 }
             }
-        } else if !bg_server {
+        } else {
             self.quality_frame_at = None;
         }
-        let quality = if bg_server {
-            Some(rustudio_render::quality::Profile::at(3))
-        } else {
-            self.quality_profile()
-        };
+        let quality = self.quality_profile();
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
-        let ppp = capped_render_ppp(
-            ctx.pixels_per_point(),
-            ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
-            mobile_render_dpr_cap(),
-        );
+        let view_rect = if playing {
+            rustudio_engine::gui::Gui::active_screen_rect(rect, true)
+        } else {
+            rect
+        };
+        if view_rect != rect {
+            painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 16));
+        }
+        let ppp = ctx.pixels_per_point();
         let mut size = [
-            (rect.width() * ppp).round().max(1.0) as u32,
-            (rect.height() * ppp).round().max(1.0) as u32,
+            (view_rect.width() * ppp).round().max(1.0) as u32,
+            (view_rect.height() * ppp).round().max(1.0) as u32,
         ];
         // (a fixed render size: the camera takes its aspect)
         let rrect = match self.view_render_size {
             Some(s) => {
                 size = s;
-                Rect::from_min_size(rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ppp)
+                Rect::from_min_size(view_rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ppp)
             }
-            None => rect,
+            None => view_rect,
         };
-        let scale = rustudio_core::rustudio_settings::performance_value("resolution")
-            .parse::<f32>()
-            .unwrap_or(100.0)
-            / 100.0;
-        let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale };
-        size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
-        let (globals, postfx, lights, shadows, sun_cascades) = {
-            let _l = rustudio_core::bench::scope("lighting");
-            self.frame_lighting_opts(rrect, !bg_server, quality)
+        let is_powervr = self.renderer.as_ref().is_some_and(|r| r.caps().is_powervr());
+        let is_weak_gpu = is_powervr
+            || self.renderer.as_ref().is_some_and(|r| r.caps().weak_reason().is_some());
+        let is_flagship_android = cfg!(target_os = "android")
+            && !is_weak_gpu
+            && self.renderer.as_ref().is_some_and(|r| {
+                let n = r.caps().name.to_ascii_lowercase().replace("(tm) ", "").replace("(tm)", "");
+                n.contains("adreno 7")
+                    || n.contains("adreno 8")
+                    || n.contains("immortalis")
+                    || n.contains("mali-g715")
+                    || n.contains("mali-g720")
+                    || n.contains("xclipse 9")
+            });
+        let mut scale = rustudio_core::rustudio_settings::render_resolution_scale();
+        if (is_powervr || cfg!(target_os = "android")) && scale >= 0.999 {
+            let px = (size[0] as f32) * (size[1] as f32);
+            let max_px = if is_weak_gpu {
+                600_000.0
+            } else if is_flagship_android {
+                1_800_000.0
+            } else {
+                1_250_000.0
+            };
+            let min_scale = if is_weak_gpu { 0.35 } else { 0.50 };
+            if px > max_px {
+                scale = (max_px / px).sqrt().clamp(min_scale, 1.0);
+            }
+            if playing {
+                if let Some(q) = quality {
+                    let q_scale = match q.level() {
+                        1..=3 => 0.78,
+                        4..=7 => 0.86,
+                        8..=11 => 0.93,
+                        _ => 1.0,
+                    };
+                    scale = (scale * q_scale).clamp(min_scale, 1.0);
+                }
+            }
+        }
+        let desired_size = size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
+        let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
+        let rect_unchanged = self.last_viewport_size[0] > 1.0
+            && self.last_viewport_size[1] > 1.0
+            && (view_rect.width() - self.last_viewport_size[0]).abs() <= 1.0
+            && (view_rect.height() - self.last_viewport_size[1]).abs() <= 1.0;
+        let reuse_drag_tex = sep_dragged && !self.is_playing() && rect_unchanged;
+        size = if reuse_drag_tex && self.last_render_target[0] > 0 && self.last_render_target[1] > 0 {
+            self.last_render_target
+        } else {
+            desired_size
         };
-        // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
-        // where 6-face probe rendering + CPU raycasts stall frame times.
-        let probe = (!bg_server
-            && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-            && quality.is_none_or(|p| p.detail() >= 2.0)
-            && globals.env_spec[2] > 0.5
-            && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none())
-        .then(|| {
-            let _p = rustudio_core::bench::scope("env_probe");
-            let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
-            let now = rustudio_core::sim_clock::since(started).as_secs_f64();
-            let dt = ctx.input(|i| i.unstable_dt);
-            let (doc, scene) = (&self.doc, &self.scene);
-            let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
-            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
-        });
-        if !bg_server {
-            self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
+        self.last_render_scale = scale;
+        self.last_render_target = size;
+        let cached_drag_tex = if reuse_drag_tex {
+            self.renderer.as_ref().and_then(|r| r.texture_id)
+        } else {
+            None
+        };
+        self.used_cached_drag_tex = cached_drag_tex.is_some();
+        if !self.used_cached_drag_tex {
+            self.last_viewport_size = [view_rect.width(), view_rect.height()];
         }
         let vp_render = rustudio_core::bench::scope("vp_render");
-        let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
+        let tex = if let Some(cached) = cached_drag_tex {
+            Some(cached)
+        } else {
+            let (globals, postfx, lights, shadows, sun_cascades) = {
+                let _l = rustudio_core::bench::scope("lighting");
+                self.frame_lighting(rrect)
+            };
+            // Studio's scene environment probe (env_probe.rs): the PBR
+            // technologies' 128 px indoor reflection cube.
+            // Skip on PowerVR to avoid per-frame CPU raycasts + cubemap convolution passes.
+            let no_env_probe = {
+                static NO_ENV_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *NO_ENV_PROBE.get_or_init(|| std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_some())
+            };
+            let skip_probe_orbit = cfg!(target_os = "android") && self.look_grab.is_some();
+            let probe = if !is_powervr && !skip_probe_orbit && quality.is_none_or(|p| p.detail() >= 2.0) && globals.env_spec[2] > 0.5 && !no_env_probe {
+                let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+                let now = rustudio_core::sim_clock::since(started).as_secs_f64();
+                let should_run = if cfg!(target_os = "android") {
+                    use std::cell::Cell;
+                    thread_local! {
+                        static LAST_PROBE: Cell<(u64, f64, [f32; 3])> = const { Cell::new((u64::MAX, -1.0, [0.0; 3])) };
+                    }
+                    let (last_rev, last_t, last_pos) = LAST_PROBE.with(Cell::get);
+                    let moved_sq = (self.cam.pos - Vec3::from_array(last_pos)).length_squared();
+                    if last_rev != revision || moved_sq >= 4.0 || (now - last_t) >= 0.25 {
+                        LAST_PROBE.with(|c| c.set((revision, now, self.cam.pos.to_array())));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                should_run.then(|| {
+                    let _p = rustudio_core::bench::scope("env_probe");
+                    let dt = ctx.input(|i| i.unstable_dt);
+                    let (doc, scene) = (&self.doc, &self.scene);
+                    let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
+                    self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
+                })
+            } else {
+                None
+            };
+            let has_extra_world_batches = ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new("rustudio_has_extra_world_batches")).unwrap_or(false)
+            });
+            let no_world_gui_or_fx = !has_extra_world_batches
+                && self.gui.world_batches.is_empty()
+                && self.effects.drawn().is_none_or(|f| f.draws.is_empty());
+            let has_highlights = !self.extra_highlights.is_empty()
+                || {
+                    let index = self
+                        .highlight_index
+                        .get_or_insert_with(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Highlights));
+                    index.update(&mut self.doc, |c| c == "Highlight");
+                    !index.list().is_empty()
+                };
+            match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
-                if bg_server {
-                    r.set_preserve_shadow_cache(true);
-                }
+                r.defer_postfx = !no_world_gui_or_fx;
+                r.need_depth_after_render = !no_world_gui_or_fx || !self.extra_adorn.is_empty() || has_highlights;
+                r.batch_frame_submit = true;
                 r.render(
-                    rs,
-                    size,
-                    &Frame {
-                        globals,
-                        postfx,
-                        quality,
-                        cull_view_proj: self.cam.view_proj(rrect),
-                        fov_y: self.cam.fov_deg.to_radians(),
-                        lights: &lights,
-                        shadows,
-                        immediate_shadows: self.play.is_none(),
-                        sun_cascades,
-                        lines: &lines,
-                        sky: self.cam.ortho.is_none(),
-                        water: rustudio_render::water::WaterLook {
-                            time: std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
-                            ..self.water_waves
+                rs,
+                size,
+                &Frame {
+                    globals,
+                    postfx,
+                    quality,
+                    cull_view_proj: self.cam.view_proj(rrect),
+                    fov_y: self.cam.fov_deg.to_radians(),
+                    lights: &lights,
+                    shadows,
+                    sun_cascades,
+                    overlay,
+                    lines: &lines,
+                    sky: self.cam.ortho.is_none(),
+                    water: rustudio_render::water::WaterLook {
+                        time: {
+                            static WATER_TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+                            WATER_TIME
+                                .get_or_init(|| std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()))
+                                .unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32())
                         },
-                        clouds: quality.is_none_or(|p| p.clouds())
-                            .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
-                        probe,
+                        ..self.water_waves
                     },
-                )
-            }
+                    clouds: quality.is_none_or(|p| p.clouds())
+                        .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
+                    probe,
+                },
+            )
+            },
             _ => None,
+        }
         };
         drop(vp_render);
         if let Some(start) = quality_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
         }
         // The 3D view behind the GUI (UIBlur samples it).
-        rustudio_engine::gui::share().scene = tex.map(|id| (id, rect));
+        rustudio_engine::gui::share().scene = tex.map(|id| (id, view_rect));
         match tex {
             Some(id) => {
                 painter.image(
                     id,
-                    rect,
+                    view_rect,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
                 self.viewport_drawn = true;
             }
             None => {
-                painter.rect_filled(rect, 0.0, theme::bg());
+                let compiling = self.renderer.as_ref().is_some_and(|r| r.pipelines_compiling());
+                let progress = if compiling {
+                    self.renderer.as_ref().and_then(|r| r.pipelines_progress())
+                } else {
+                    None
+                };
+                if compiling {
+                    ctx.request_repaint();
+                }
+                painter.rect_filled(view_rect, 0.0, theme::BG);
+                let label = if compiling {
+                    match progress {
+                        Some((done, total)) if total > 0 => {
+                            format!("Compiling shaders ({done}/{total})...")
+                        }
+                        _ => "Compiling shaders...".to_string(),
+                    }
+                } else {
+                    "3D viewport unavailable (no wgpu device)".to_string()
+                };
+                let text_pos = if progress.is_some_and(|(_, total)| total > 0) {
+                    Pos2::new(view_rect.center().x, view_rect.center().y - 12.0)
+                } else {
+                    view_rect.center()
+                };
                 painter.text(
-                    rect.center(),
+                    text_pos,
                     egui::Align2::CENTER_CENTER,
-                    "3D viewport unavailable (no wgpu device)",
+                    label,
                     egui::FontId::proportional(16.0),
-                    theme::text_dim(),
+                    theme::TEXT_DIM,
                 );
+                if let Some((done, total)) = progress.filter(|(_, total)| *total > 0) {
+                    let frac = (done.min(total) as f32) / (total as f32);
+                    let bar_w = (view_rect.width() * 0.45).clamp(120.0, 260.0);
+                    let bar_h = 6.0;
+                    let bar_rect = Rect::from_center_size(
+                        Pos2::new(view_rect.center().x, view_rect.center().y + 12.0),
+                        Vec2::new(bar_w, bar_h),
+                    );
+                    painter.rect_filled(bar_rect, 3.0, theme::PANEL_ALT);
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(bar_rect.width() * frac, bar_h),
+                    );
+                    painter.rect_filled(fill_rect, 3.0, theme::ACCENT);
+                }
             }
         }
 
         // Wireframe text: monospace, baseline-left on the point (Studio).
         for (p, text, size, c) in wire_texts {
-            if let Some(at) = self.cam.project(rect, p) {
+            if let Some(at) = self.cam.project(view_rect, p) {
                 let col = Color32::from_rgba_unmultiplied(
                     (c[0].clamp(0.0, 1.0) * 255.0) as u8,
                     (c[1].clamp(0.0, 1.0) * 255.0) as u8,
@@ -3049,6 +2819,7 @@ impl Game {
         rect: Rect,
         resp: &egui::Response,
         show_gui: bool,
+        fingers: &[rustudio_engine::touch_input::GameTouch],
     ) -> bool {
         // GUIs over the 3D view: ScreenGuis (the player's while playing,
         // StarterGui's while editing), SurfaceGuis and BillboardGuis.
@@ -3056,43 +2827,11 @@ impl Game {
         // including when Show UI / RUSTUDIO_NO_GUI skips Gui::draw; otherwise
         // live particles and beams accumulate all previous frames' geometry.
         self.gui.world_batches.clear();
-        self.gui.begin_vram_frame();
         let playing = self.play.is_some();
-        self.gui.pointer_override = self.lock_center_held().then(|| rect.center());
-        // A simulated device: its GUI is laid out in its own points over its
-        // safe area and the shapes are moved into place on screen after.
-        // On a real mobile device (iOS/Android) during Play, lay out GUIs over
-        // the device's hardware safe area while keeping the full screen for
-        // `ScreenInsets.None` and `FullscreenExtension` scrims.
-        let device = self.device.clone();
-        let native_safe = if device.is_none() && playing {
-            let s = self.active_native_safe_insets(rect);
-            (s[0] > 0.5 || s[1] > 0.5 || s[2] > 0.5 || s[3] > 0.5).then_some(s)
-        } else {
-            None
-        };
-        self.gui.device = match (&device, native_safe) {
-            (Some(v), _) => Some(rustudio_engine::gui::DeviceFrame { screen: v.screen_rect_dev(), scale: v.k }),
-            (None, Some(_)) => Some(rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 }),
-            (None, None) => None,
-        };
-        self.gui.pointer_map = device.as_ref().map(|v| v.pointer_transform());
-        // (mouse-as-touch: the GUI hears the pointer's finger)
-        let alt = ctx.input(|i| i.modifiers.alt);
-        self.gui.touch_id = self.touch_mode().then(|| self.touch.pointer_id(alt));
-        let fingers = if self.touch.two_fingers() && alt { self.touch.fingers() } else { Vec::new() };
-        let (gui_rect, gui_painter) = match (&device, native_safe) {
-            (Some(v), _) => {
-                // (device coordinates: the clip is moved with the shapes)
-                let mut p = painter.clone();
-                p.set_clip_rect(v.screen_rect_dev());
-                (v.safe_rect_dev(), p)
-            }
-            (None, Some(_)) => (self.native_safe_rect(rect), painter.clone()),
-            (None, None) => (rect, painter.clone()),
-        };
-        let layer = painter.layer_id();
-        let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+        let emul_enabled = rustudio_engine::gui::Gui::device_emulator_enabled();
+        let emul_touch = playing && rustudio_engine::gui::Gui::device_emulator_is_touch();
+        let view_rect = rustudio_engine::gui::Gui::active_screen_rect(rect, playing);
+        self.gui.pointer_override = self.lock_center_held().then(|| view_rect.center());
         {
             let doc_dir = self
                 .doc
@@ -3101,30 +2840,34 @@ impl Game {
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
             let (topbar_chat, topbar_inset) = self.play_topbar();
-            let hide_touch_cursor =
-                self.touch_mode() && self.input_flip != crate::game::InputFlip::Mouse;
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
-            let show_core_gui = *show_core_gui;
-            gui.hide_core_gui = !show_core_gui;
+            let Game {
+                doc,
+                cam,
+                assets,
+                play,
+                gui,
+                game_grab,
+                fixed_dt,
+                emu_touch_down,
+                emu_touch_pos,
+                ..
+            } = self;
+            let mut emulator_bar_took = false;
             // (RUSTUDIO_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
-            // Always run `gui.draw` even when an unfocused multi-window Server
-            // viewport reuses its cached 3D frame (`!has_pending`): Humanoid
-            // overhead nameplates and AlwaysOnTop BillboardGuis paint as 2D
-            // egui overlays on top of the 3D image every frame, so skipping
-            // `gui.draw` on reused frames causes them to flicker at 24 Hz.
-            if std::env::var_os("RUSTUDIO_NO_GUI").is_none() && show_gui {
+            static NO_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*NO_GUI.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GUI").is_some()) && show_gui {
                 let _g = rustudio_core::bench::scope("gui_draw");
                 gui.topbar_chat = Some(topbar_chat);
                 gui.topbar_inset = topbar_inset;
                 gui.sync_roots(doc);
                 gui.draw(
                     &ctx,
-                    &gui_painter,
+                    &painter,
                     rustudio_engine::gui::DrawIn {
                         render_state: self.render_state.as_ref(),
                         doc,
                         cam,
-                        rect: gui_rect,
+                        rect,
                         store: assets,
                         doc_dir: doc_dir.as_deref(),
                         playing,
@@ -3132,18 +2875,8 @@ impl Game {
                         roots: rustudio_engine::gui::Roots::View,
                     },
                 );
-                if let Some(v) = &device {
-                    // A disc per finger while LeftAlt is held (Rustudio's own
-                    // look for Studio's markers: about 46 points across).
-                    let o = egui::vec2(v.safe.left, v.safe.top + mech::GUI_TOP_INSET);
-                    let r = mech::TOUCH_MARKER_SIZE / 2.0;
-                    for f in &fingers {
-                        let c = *f + o;
-                        gui_painter.circle_filled(c, r, egui::Color32::from_rgba_unmultiplied(20, 20, 24, 140));
-                        gui_painter.circle_stroke(c, r - 1.5, egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(220, 220, 225, 170)));
-                    }
-                    let to = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                    ctx.graphics_mut(|g| g.entry(layer).transform_range(shapes_from, to, v.gui_transform()));
+                if emul_enabled {
+                    emulator_bar_took = draw_device_emulator_chrome(ctx, painter, rect, playing);
                 }
                 // The game's cursor image over the view. While LockCenter
                 // holds the mouse (shift lock, first person) Roblox draws it
@@ -3152,218 +2885,216 @@ impl Game {
                 // arrow when the game set none); the system cursor is hidden
                 // then (update_game_mouse). Other grabs (a right-drag look)
                 // show nothing.
-                let menu = show_core_gui
-                    && (play.as_ref().is_some_and(|s| s.game.menu_open)
-                        || rustudio_engine::gui::share().core_menu_open);
-                let locked_center = gui.pointer_override.is_some();
-                let (image, at) = if locked_center {
-                    (
-                        play.as_ref().and_then(|s| {
-                            rustudio_engine::mouse_lock::locked_icon(s.mouse_icon, s.cursor_image.as_deref())
-                        }),
-                        Some(rect.center()),
-                    )
-                } else if hide_touch_cursor {
-                    // Touch-only devices have no mouse pointer; don't paint a PC
-                    // `Mouse.Icon` (e.g. classic Dragger gear) at the last tap.
-                    (None, None)
-                } else {
-                    (
-                        play.as_ref()
-                            .filter(|s| s.mouse_icon && game_grab.is_none() && !menu)
-                            .and_then(|s| s.cursor_image.clone()),
-                        ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
+                if !emul_touch {
+                    let menu = play.as_ref().is_some_and(|s| s.game.menu_open)
+                        || rustudio_engine::gui::share().core_menu_open;
+                    let locked_center = gui.pointer_override.is_some();
+                    let (image, at) = if locked_center {
+                        (
+                            play.as_ref().and_then(|s| {
+                                rustudio_engine::mouse_lock::locked_icon(s.mouse_icon, s.cursor_image.as_deref())
+                            }),
+                            Some(view_rect.center()),
+                        )
+                    } else {
+                        (
+                            play.as_ref()
+                                .filter(|s| s.mouse_icon && game_grab.is_none() && !menu)
+                                .and_then(|s| s.cursor_image.clone()),
+                            ctx.input(|i| i.pointer.latest_pos()).filter(|p| view_rect.contains(*p)),
+                        )
+                    };
+                    if let (Some(id), Some(at)) = (image, at) {
+                        if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
+                            && !locked_center
+                        {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                        }
+                    }
+                }
+            } else if emul_enabled {
+                emulator_bar_took = draw_device_emulator_chrome(ctx, painter, rect, playing);
+            }
+            // The game's fingers (touch identity, touch_input.rs) plus mouse-to-touch
+            // emulation when Playtest Device Emulator is active with a touch preset:
+            // the GUI has them first; what it leaves goes to the game's input
+            // (play_game.rs `game_viewport`, play.rs).
+            const EMU_MOUSE_TOUCH_ID: u64 = u64::MAX - 1;
+            let menu = play.as_ref().is_some_and(|s| s.game.menu_open);
+            let core_menu = rustudio_engine::gui::share().core_menu_open;
+            use rustudio_engine::gui::{GuiTouch, TouchOut, TouchState};
+            let mut touches: Vec<GuiTouch> = fingers
+                .iter()
+                .map(|f| GuiTouch {
+                    id: f.id.0,
+                    state: match f.phase {
+                        egui::TouchPhase::Start => TouchState::Begin,
+                        egui::TouchPhase::Move => TouchState::Change,
+                        egui::TouchPhase::End => TouchState::End,
+                        egui::TouchPhase::Cancel => TouchState::Cancel,
+                    },
+                    pos: f.pos,
+                })
+                .collect();
+            if !emul_touch || menu {
+                if *emu_touch_down {
+                    let cancel_pos = emu_touch_pos.take().unwrap_or_else(|| view_rect.center());
+                    *emu_touch_down = false;
+                    touches.push(GuiTouch {
+                        id: EMU_MOUSE_TOUCH_ID,
+                        state: TouchState::Cancel,
+                        pos: cancel_pos,
+                    });
+                }
+            } else if fingers.is_empty() {
+                let clamp_pos = |p: Pos2| {
+                    Pos2::new(
+                        p.x.clamp(view_rect.min.x, view_rect.max.x),
+                        p.y.clamp(view_rect.min.y, view_rect.max.y),
                     )
                 };
-                if let (Some(id), Some(at)) = (image, at) {
-                    if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                        && !locked_center
-                    {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                    }
-                }
-            }
-        }
-        let touch_mode = self.touch_mode();
-        let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
-            coalesce_touch_moves(ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::Touch { id, phase, pos, .. } => Some((*id, *phase, *pos)),
-                        _ => None,
-                    })
-                    .collect()
-            }))
-        } else {
-            Vec::new()
-        };
-        // Safety net: if a browser dropped `touchend` (e.g. system gesture /
-        // off-canvas lift) and egui reports zero active touches and no pointer
-        // held, cleanly end any orphaned fingers so inputs can never stick.
-        if touch_mode
-            && real_touches.is_empty()
-            && self.multi_touch.has_active()
-            && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
-        {
-            for (tid, _, gpos) in self.multi_touch.active_fingers() {
-                let win_pos = self.gui_pos_to_window(gpos);
-                real_touches.push((tid, egui::TouchPhase::Cancel, win_pos));
-            }
-        }
-        let menu_open = self.play.as_ref().is_some_and(|s| s.game.menu_open);
-        // On a real touchscreen (mobile web / Android), always stay on the
-        // real multi-touch path so synthetic `pointerdown` / `pointerup` events
-        // that browsers (and eframe) fire synchronously before `touchstart`
-        // never trigger mouse-emulated `TouchEmu` ghost fingers or double-fire
-        // GUI buttons.
-        let use_multi_touch = touch_mode
-            && !menu_open
-            && (self.native_touch_mode() || !real_touches.is_empty() || self.multi_touch.has_active());
-        self.multi_touch_active_frame = use_multi_touch;
-        self.multi_touch_frame_events.clear();
-        // (The open legacy egui menu covers the game's GUIs: they get no input.
-        // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
-        if playing && !menu_open && !rustudio_core::profiler::pixel_inspect::armed() {
-            let vp_layer = resp.layer_id;
-            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
-            let is_game_layer = |pos: Pos2| -> bool {
-                if modal_open {
-                    return false;
-                }
-                match ctx.layer_id_at(pos) {
-                    None => true,
-                    Some(l) => l == vp_layer || l.order == egui::Order::Background,
-                }
-            };
-            let hotbar_rects = self.native_hotbar_rects(rect);
-            let took = if use_multi_touch {
-                let t = ctx.input(|i| i.time);
-                let mut gui_touches = Vec::with_capacity(real_touches.len());
-                let mut resolved = Vec::with_capacity(real_touches.len());
-                let mut hotbar_claimed: std::collections::HashSet<u32> =
-                    std::collections::HashSet::new();
-                for (tid, phase, pos) in &real_touches {
-                    if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
-                        continue;
-                    }
-                    if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                        let claimed_by_hotbar = match phase {
-                            egui::TouchPhase::Start => {
-                                if let Some(slot) = slot_hit {
-                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
-                                    true
-                                } else {
-                                    false
-                                }
+                let (ev_down, ev_up, primary_down, latest_pos) = ctx.input(|i| {
+                    let mut down_pos = None;
+                    let mut up_pos = None;
+                    for e in &i.events {
+                        if let egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } = e
+                        {
+                            if *pressed {
+                                down_pos = Some(*pos);
+                            } else {
+                                up_pos = Some(*pos);
                             }
-                            egui::TouchPhase::Move => {
-                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
-                                    entry.1 = *pos;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::End => {
-                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
-                                    if slot_hit == Some(start_slot) {
-                                        self.pending_hotbar_touch_slots.push(start_slot);
-                                    } else if let Some(end_slot) = slot_hit {
-                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::Cancel => {
-                                self.hotbar_touch_slot.remove(&id).is_some()
-                            }
-                        };
-                        if claimed_by_hotbar {
-                            hotbar_claimed.insert(id);
-                        } else {
-                            let phase_u8 = match phase {
-                                egui::TouchPhase::Start => 0u8,
-                                egui::TouchPhase::Move => 1u8,
-                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                            };
-                            gui_touches.push((id, phase_u8, *pos));
                         }
-                        resolved.push((*tid, *phase, *pos, id));
+                    }
+                    let fallback_pos = i.pointer.interact_pos().or_else(|| i.pointer.latest_pos());
+                    (
+                        down_pos.or_else(|| i.pointer.primary_pressed().then_some(fallback_pos).flatten()),
+                        up_pos.or_else(|| i.pointer.primary_released().then_some(fallback_pos).flatten()),
+                        i.pointer.primary_down(),
+                        fallback_pos,
+                    )
+                });
+                if let (Some(dp), Some(up)) = (ev_down, ev_up) {
+                    if !emulator_bar_took && view_rect.contains(dp) {
+                        touches.push(GuiTouch {
+                            id: EMU_MOUSE_TOUCH_ID,
+                            state: TouchState::Begin,
+                            pos: dp,
+                        });
+                        touches.push(GuiTouch {
+                            id: EMU_MOUSE_TOUCH_ID,
+                            state: TouchState::End,
+                            pos: clamp_pos(up),
+                        });
+                    }
+                    *emu_touch_down = false;
+                    *emu_touch_pos = None;
+                } else if let Some(dp) = ev_down {
+                    if !emulator_bar_took && view_rect.contains(dp) {
+                        if *emu_touch_down {
+                            let prev = emu_touch_pos.unwrap_or(dp);
+                            touches.push(GuiTouch {
+                                id: EMU_MOUSE_TOUCH_ID,
+                                state: TouchState::Cancel,
+                                pos: prev,
+                            });
+                        }
+                        touches.push(GuiTouch {
+                            id: EMU_MOUSE_TOUCH_ID,
+                            state: TouchState::Begin,
+                            pos: dp,
+                        });
+                        *emu_touch_down = true;
+                        *emu_touch_pos = Some(dp);
+                    }
+                } else if *emu_touch_down && (ev_up.is_some() || !primary_down) {
+                    let ep = ev_up
+                        .or(latest_pos)
+                        .map(|p| clamp_pos(p))
+                        .or(*emu_touch_pos)
+                        .unwrap_or_else(|| view_rect.center());
+                    touches.push(GuiTouch {
+                        id: EMU_MOUSE_TOUCH_ID,
+                        state: TouchState::End,
+                        pos: ep,
+                    });
+                    *emu_touch_down = false;
+                    *emu_touch_pos = None;
+                } else if *emu_touch_down && primary_down {
+                    if let Some(p) = latest_pos.map(|p| clamp_pos(p)) {
+                        if *emu_touch_pos != Some(p) {
+                            touches.push(GuiTouch {
+                                id: EMU_MOUSE_TOUCH_ID,
+                                state: TouchState::Change,
+                                pos: p,
+                            });
+                            *emu_touch_pos = Some(p);
+                        }
                     }
                 }
-                let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
-                let mut hit_by_id: std::collections::HashMap<u32, bool> =
-                    std::collections::HashMap::with_capacity(gui_hits.len() + hotbar_claimed.len());
-                let mut any_took = !hotbar_claimed.is_empty();
-                for (id, hit) in gui_hits {
-                    hit_by_id.insert(id, hit);
-                    any_took |= hit;
+            }
+            let had_touches = !touches.is_empty();
+            if had_touches {
+                let outs: Vec<TouchOut> = if playing && !menu {
+                    let mut v = gui.touch_input(&touches, rect);
+                    if core_menu {
+                        for o in &mut v {
+                            o.sunk = true;
+                        }
+                    }
+                    v
+                } else {
+                    // (the menu covers the game: every finger is processed)
+                    let inset = gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+                    let scale = if emul_enabled {
+                        rustudio_engine::gui::Gui::active_display_scale(rect, playing)
+                    } else {
+                        1.0
+                    };
+                    touches
+                        .iter()
+                        .map(|t| TouchOut {
+                            id: t.id,
+                            state: t.state,
+                            x: (t.pos.x - view_rect.left()) / scale,
+                            y: (t.pos.y - view_rect.top()) / scale - inset,
+                            dx: 0.0,
+                            dy: 0.0,
+                            sunk: true,
+                            began_on: Vec::new(),
+                        })
+                        .collect()
+                };
+                if let Some(s) = play.as_mut() {
+                    s.game.touches.extend(outs);
                 }
-                for id in hotbar_claimed {
-                    hit_by_id.insert(id, true);
-                }
-                for (tid, phase, win_pos, id) in resolved {
-                    let xy = self.view_xy(win_pos);
-                    let gpos = egui::pos2(xy[0], xy[1] - mech::GUI_TOP_INSET);
-                    let events = self.multi_touch.feed(tid, phase, gpos, t);
-                    let mut ended_gpe: Option<bool> = None;
-                    for e in events {
-                        use crate::touch::TouchEvent as T;
-                        let gpe = match &e {
-                            T::Began { id: eid, .. } => {
-                                let hit = hit_by_id.get(eid).copied().unwrap_or(false);
-                                self.touch_gpe.insert(*eid, hit);
-                                self.input_flip = crate::game::InputFlip::None;
-                                hit
-                            }
-                            T::Moved { id: eid, .. } => {
-                                self.touch_gpe.get(eid).copied().unwrap_or(false)
-                            }
-                            T::Ended { id: eid, .. } => {
-                                let was = self.touch_gpe.remove(eid).unwrap_or(false);
-                                ended_gpe = Some(was);
-                                was
-                            }
-                            _ => ended_gpe
-                                .or_else(|| self.touch_gpe.get(&id).copied())
-                                .unwrap_or_else(|| hit_by_id.get(&id).copied().unwrap_or(false)),
-                        };
-                        self.multi_touch_frame_events.push((e, gpe));
+            }
+            // (The open legacy egui menu covers the game's GUIs: they get no input.
+            // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
+            if playing && !menu {
+                let took = if emulator_bar_took {
+                    true
+                } else if emul_touch {
+                    *emu_touch_down || had_touches
+                } else {
+                    gui.input(&ctx, &resp, rect)
+                };
+                if gui.wheel_sunk() {
+                    if let Some(s) = play.as_mut() {
+                        s.wheel_processed = true;
                     }
                 }
-                for (id, e) in self.multi_touch.tick(t) {
-                    let gpe = self.touch_gpe.get(&id).copied().unwrap_or(false);
-                    self.multi_touch_frame_events.push((e, gpe));
-                }
-                any_took
+                gui.keyboard(&ctx, doc);
+                gui.navigate(&ctx, doc);
+                took
             } else {
-                let over_hotbar = resp
-                    .hover_pos()
-                    .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
-                    .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
-                self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
-            };
-            if self.gui.wheel_sunk() {
-                if let Some(s) = self.play.as_mut() {
-                    s.wheel_processed = true;
-                }
+                emulator_bar_took
             }
-            self.gui.keyboard(&ctx, &self.doc);
-            self.gui.navigate(&ctx, &self.doc);
-            took
-        } else {
-            if menu_open {
-                self.multi_touch.clear();
-                self.hotbar_touch_slot.clear();
-                self.pending_hotbar_touch_slots.clear();
-                self.pending_hotbar_slot_moves.clear();
-                self.hotbar_mouse_drag = None;
-            }
-            false
         }
     }
 
@@ -3375,22 +3106,33 @@ impl Game {
             let mut reqs = self.gui.vf_requests(&self.doc);
             reqs.extend(extra.iter().map(|(k, v)| (*k, *v)));
             r.render_viewport_frames(rs, &reqs);
+            r.track_vf_layers(reqs.keys().copied());
             self.gui.set_vf_textures(|vf| r.vf_texture(vf));
         }
     }
 
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
-        let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
-        let step_dt = self.fixed_dt.unwrap_or(dt);
-        self.effects_accum_dt = (self.effects_accum_dt + step_dt).min(rustudio_core::mech::FX_DT_MAX);
+        self.finish_view_gui_with_extra(ctx, rect, dt, &[]);
+    }
+
+    pub fn finish_view_gui_with_extra(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        dt: f32,
+        extra_world_batches: &[rustudio_render::world_gui::GuiBatch],
+    ) {
+        if !self.is_playing() && self.used_cached_drag_tex {
+            return;
+        }
         // ParticleEmitters, Beams and Trails: triangles in the same pass, after
         // the GUIs (round 25).
         // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
-        if has_pending && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
-            let fx_dt = std::mem::take(&mut self.effects_accum_dt);
+        static NO_FX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.renderer.is_some() && !*NO_FX.get_or_init(|| std::env::var_os("RUSTUDIO_NO_FX").is_some()) {
             let quality = self.quality_profile();
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            let Game { doc, cam, scene, assets, play, gui, effects, lighting, .. } = self;
+            let Game { doc, cam, scene, assets, play, fixed_dt, gui, effects, lighting, .. } = self;
             // (round 26: see-through parts dim the effects behind them; the
             // server's :Emit reaches the client's view)
             let glass = if effects.is_empty() { Vec::new() } else { effects.glass(scene, cam) };
@@ -3399,12 +3141,17 @@ impl Game {
                 Some((id, &s.map.s2c))
             });
             let s2c = server.map(|(_, m)| move |r: Ref| m.get(&r).copied());
+            let fx_rect = if play.is_some() {
+                rustudio_engine::gui::Gui::active_screen_rect(rect, true)
+            } else {
+                rect
+            };
             let live = effects.frame(
                 rustudio_render::effects::FrameIn {
                     doc,
                     cam,
-                    rect,
-                    dt: fx_dt,
+                    rect: fx_rect,
+                    dt: fixed_dt.unwrap_or(dt),
                     quality,
                     texture: &mut |id| gui.fx_texture(&ctx, assets, doc_dir.as_deref(), id),
                     light: &lighting.fx,
@@ -3417,40 +3164,27 @@ impl Game {
             }
         }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
-        if has_pending {
-            let ff = self.forcefield_draws();
-            if !ff.is_empty() {
-                self.forcefield_clock += step_dt.clamp(0.0, 0.1);
-                ctx.request_repaint();
-            }
-            let mut hl = self.highlight_draws();
-            if !self.extra_highlights.is_empty() {
-                let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
-                hl.extend(self.extra_highlights.iter().take(room).cloned());
-            }
-            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                let _g = rustudio_core::bench::scope("gui_world_pass");
-                // The same tone curve rule as the 3D view (lighting::tone_curve_on).
-                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+        let mut hl = self.highlight_draws();
+        if !self.extra_highlights.is_empty() {
+            let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
+            hl.extend(self.extra_highlights.iter().take(room).cloned());
+        }
+        if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            let _g = rustudio_core::bench::scope("gui_world_pass");
+            // The same tone curve rule as the 3D view (lighting::tone_curve_on).
+            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+            if extra_world_batches.is_empty() {
                 r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
-                // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
-                r.draw_forcefields(
-                    rs,
-                    &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
-                    mech::NEAR,
-                    self.forcefield_clock,
-                );
-                // The post chain over the scene and its effects, on to the
-                // render thread with the rest of the frame's commands.
-                r.finish_frame(rs);
-                // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
-                r.draw_adorn(rs, &self.extra_adorn);
-                // Highlights last, over the finished image (highlight.rs).
-                r.draw_highlights(rs, &hl);
+            } else {
+                let mut combined = Vec::with_capacity(self.gui.world_batches.len() + extra_world_batches.len());
+                combined.extend_from_slice(&self.gui.world_batches);
+                combined.extend_from_slice(extra_world_batches);
+                r.draw_world_gui(rs, ctx.font_texture_update(), &combined, self.effects.drawn(), curve);
             }
+            // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
+            r.draw_adorn(rs, &self.extra_adorn);
+            r.draw_highlights(rs, &hl);
+            r.flush_frame_submits(rs);
         }
         if let Some(s) = self
             .play
@@ -3477,10 +3211,24 @@ impl LightingState {
         self.sky_failed || self.sky_job.is_some()
     }
 
+    /// Retry a previously unavailable skybox when new assets finish downloading
+    /// or sign-in / content installation completes.
+    pub fn retry_sky(&mut self) {
+        if self.sky_unavailable {
+            self.sky_unavailable = false;
+            self.sky_failed = true;
+        }
+    }
+
     /// Rebuild the light grid next frame, whatever the time since the last.
     pub fn refresh_lightgrid_now(&mut self) {
         self.lightgrid_dirty = true;
         self.lightgrid_at = None;
+        if self.terrain_brush_pending {
+            self.lightgrid_terrain = None;
+            self.terrain_brush_pending = false;
+            self.terrain_brush_at = None;
+        }
     }
 
     /// Parts or terrain changed since the light grid on the GPU was built.
@@ -3490,98 +3238,9 @@ impl LightingState {
             || self.lightgrid_job.is_some()
             || self.lightgrid_local_dirty
             || self.lightgrid_local_job.is_some()
+            || self.terrain_brush_pending
     }
 
-    /// How long until the next light grid update or worker completion needs a
-    /// frame (so releasing a dragged part never leaves a stale voxel shadow
-    /// frozen on screen until the next mouse move).
-    pub fn lightgrid_repaint_delay(&self, is_playing: bool) -> Option<std::time::Duration> {
-        if self.lightgrid_job.is_some()
-            || self.lightgrid_local_job.is_some()
-            || self.lightocc_job.is_some()
-        {
-            return Some(std::time::Duration::ZERO);
-        }
-        let since = self
-            .lightgrid_at
-            .map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
-            .unwrap_or(f32::INFINITY);
-        let mut wait_s: Option<f32> = None;
-        let mut want = |rem: f32| {
-            let r = rem.max(0.0);
-            wait_s = Some(match wait_s {
-                Some(cur) => cur.min(r),
-                None => r,
-            });
-        };
-        if self.lightgrid_dirty {
-            let cadence = if cfg!(target_arch = "wasm32") && self.lightgrid_shown.is_some() {
-                6.0
-            } else if !is_playing && self.lightgrid_shown.is_some() {
-                0.016
-            } else {
-                mech::LIGHTGRID_REFRESH_S
-            };
-            want(cadence - since);
-        }
-        if self.lightgrid_moves && !cfg!(target_arch = "wasm32") {
-            want(mech::LIGHTGRID_MOVES_REFRESH_S - since);
-        }
-        if self.lightgrid_local_dirty {
-            let local_since = self
-                .lightgrid_local_at
-                .map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
-                .unwrap_or(f32::INFINITY);
-            let cadence = if cfg!(target_arch = "wasm32") { 0.25 } else { 0.0 };
-            want(cadence - local_since);
-        }
-        if self.lightocc_dirty {
-            let occ_since = self
-                .lightocc_at
-                .map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
-                .unwrap_or(f32::INFINITY);
-            let cadence = if cfg!(target_arch = "wasm32") {
-                4.0
-            } else if !is_playing {
-                0.05
-            } else {
-                mech::LIGHTOCC_REFRESH_S
-            };
-            want(cadence - occ_since);
-        }
-        wait_s.map(std::time::Duration::from_secs_f32)
-    }
-
-}
-
-/// Effective native DPR cap for the 3D scene target on mobile platforms.
-/// Keeps all egui UI, HUD, and text crisp at native DPR while capping the
-/// 3D HDR/depth/postfx framebuffer size so high-DPI 3x displays don't spend
-/// 3x fillrate and ~130–240 MiB of unified VRAM.
-pub(crate) fn mobile_render_dpr_cap() -> Option<f32> {
-    #[cfg(target_arch = "wasm32")]
-    if rustudio_core::rustudio_settings::mobile_ui() {
-        return Some(1.25);
-    }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        return Some(1.75);
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    None
-}
-
-/// Scales egui's `pixels_per_point` (= `native_ppp * zoom_factor`) so that the
-/// 3D scene framebuffer is capped against `native_ppp` rather than zoomed UI
-/// points. Because `rect` is in zoomed points (`phys_size / ppp`), capping
-/// `ppp` directly would inflate the 3D resolution by `1 / zoom_factor` when
-/// UI zoom is < 1.0 (e.g. `zoom = 0.8` inflated a 3x iPhone from 1621×749 to
-/// 2026×936, +57% pixels).
-pub(crate) fn capped_render_ppp(ppp: f32, native_ppp: f32, max_native_dpr: Option<f32>) -> f32 {
-    match max_native_dpr {
-        Some(cap) if native_ppp > cap && native_ppp > 0.0 => ppp * (cap / native_ppp),
-        _ => ppp,
-    }
 }
 
 /// Lighting the viewport keeps between frames.
@@ -3591,17 +3250,10 @@ pub struct LightingState {
     /// Skybox face ids in use ("" = none yet) and whether one failed to load.
     sky_key: String,
     sky_failed: bool,
+    sky_unavailable: bool,
     /// The sky being prepared on a worker (for that face key).
-    sky_job: Option<(String, std::sync::mpsc::Receiver<Option<PreparedSky>>)>,
-    /// The current key's faces before SkyboxOrientation turns them, and the
-    /// orientation of the sky on the GPU: a script turning the Sky a little
-    /// every frame (a day-cycle script) re-turns these on a worker, one job
-    /// at a time and at most every SKY_TURN_EVERY_S, instead of reading,
-    /// decoding and prefiltering the whole sky again per frame (that started
-    /// a ~0.3 s worker thread per frame and starved the whole process).
-    sky_base: Option<std::sync::Arc<SkyFaces>>,
-    sky_orient: Vec3,
-    sky_turned_at: Option<rustudio_core::time::Instant>,
+    #[allow(clippy::type_complexity)]
+    sky_job: Option<(String, std::sync::mpsc::Receiver<Result<(u32, Vec<u8>, [Vec3; 6]), String>>)>,
     /// Studio's studs.dds was looked for (loaded when found).
     studs_tried: bool,
     /// Light grid (lightgrid.rs): where it is (chunks, Studio's camera
@@ -3613,25 +3265,23 @@ pub struct LightingState {
     lightgrid_key: Option<([i32; 3], u64)>,
     lightgrid_sun: [i32; 3],
     lightgrid_shown: Option<[i32; 3]>,
-    lightgrid_at: Option<rustudio_core::time::Instant>,
+    lightgrid_at: Option<std::time::Instant>,
     lightgrid_dirty: bool,
+    /// Terrain brush edits awaiting deferred full lightgrid rebuild (throttled
+    /// during active drags and flushed on release or idle).
+    terrain_brush_pending: bool,
+    terrain_brush_at: Option<std::time::Instant>,
     /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
     lightgrid_moves: bool,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
-    /// Each mesh part's CollisionFidelity as the gather last read it: a
-    /// property read by name for every mesh part took most of a gather
-    /// (~3 ms of a frame every few hundred ms in a 7k-part lobby).
-    /// Dropped for a part the scene re-reads (any change of CollisionFidelity
-    /// does that: `scene::non_visual_part_prop` leaves it out) or removes.
-    lightgrid_fids: rustc_hash::FxHashMap<Ref, u32>,
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
     lightgrid_inputs: Option<(Vec<u32>, Option<std::sync::Arc<Vec<u8>>>)>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
-    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
+    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
     /// The last full build's state (lightgrid::GridState): the next build
     /// redoes only what changed parts touch.
     lightgrid_state: Option<rustudio_render::lightgrid::GridState>,
@@ -3649,15 +3299,14 @@ pub struct LightingState {
     lightgrid_occ: Option<std::sync::Arc<rustudio_render::lightgrid::Occupancy>>,
     lightgrid_locals: Option<rustudio_render::lightgrid::LocalLights>,
     lightgrid_local_dirty: bool,
-    lightgrid_local_at: Option<rustudio_core::time::Instant>,
     #[allow(clippy::type_complexity)]
-    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::LocalLights, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64)>>,
+    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::LocalLights, Vec<rustudio_render::lightgrid::LocalPatch>, f64)>>,
     /// Parts blocking local lights (lightocc.rs): the grid last asked for
     /// (first voxel, studs per voxel, document) and the one on the GPU,
     /// last rebuild, parts changed since, and the worker filling the next.
     lightocc_origin: Option<([i32; 3], f32, u64)>,
     lightocc_shown: Option<([i32; 3], f32)>,
-    lightocc_at: Option<rustudio_core::time::Instant>,
+    lightocc_at: Option<std::time::Instant>,
     lightocc_dirty: bool,
     lightocc_job: Option<std::sync::mpsc::Receiver<rustudio_render::lightocc::OccGrid>>,
     /// Lights drawn last frame (for the self-test and bench).
@@ -3671,21 +3320,6 @@ pub struct LightingState {
     /// The light particles, beams and trails take (round 26, effects.rs):
     /// this frame's terms, local lights, roof map and light grid.
     pub fx: rustudio_render::effects::SceneLight,
-}
-
-impl LightingState {
-    /// Clears per-place skybox, lightgrid, and light caches when switching
-    /// places while keeping one-time studio asset probes (`studs.dds` and
-    /// `indoor512` irradiance) that stay resident on `Renderer`.
-    pub(crate) fn reset_for_new_place(&mut self) {
-        let studs_tried = self.studs_tried;
-        let indoor_tried = self.indoor_tried;
-        let indoor_irr = self.indoor_irr;
-        *self = Self::default();
-        self.studs_tried = studs_tried;
-        self.indoor_tried = indoor_tried;
-        self.indoor_irr = indoor_irr;
-    }
 }
 
 impl Game {
@@ -3704,15 +3338,15 @@ impl Game {
         let mut imgs = Vec::new();
         for f in ["bk", "dn", "ft", "lf", "rt", "up"] {
             let id = format!("{}{f}.tex", mech::ENV_INDOOR_FACES);
-            let Some(img) = rustudio_core::assets::read_local_bytes(&id, None)
+            let Some(img) = rustudio_core::assets::resolve(&id, None)
+                .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| rustudio_core::texture::decode(&b).ok())
             else {
                 return;
             };
             imgs.push(img);
         }
-        let max_indoor = if cfg!(target_arch = "wasm32") { 128 } else { 2048 };
-        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_indoor);
+        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, 2048);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -3756,12 +3390,13 @@ impl Game {
                     let key = key.clone();
                     self.lighting.sky_job = None;
                     if key == self.lighting.sky_key {
-                        let done = done.map(|(base, orient, sky)| {
-                            self.lighting.sky_base = Some(base);
-                            self.lighting.sky_orient = orient;
-                            sky
-                        });
-                        self.apply_sky(done);
+                        match done {
+                            Ok(sky) => self.apply_sky(Some(sky)),
+                            Err(err) => {
+                                self.warn(format!("Sky: {err}"));
+                                self.apply_sky(None);
+                            }
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -3770,23 +3405,15 @@ impl Game {
         }
         let faces = rustudio_render::lighting::sky_faces(&self.doc);
         let orient = rustudio_render::lighting::sky_orientation(&self.doc);
-        // Whether scripts run is part of the key: a local sky loaded in Edit
-        // isn't place content in Play (assets::place_content_allowed).
-        let key = format!("{}|{}", faces.join("|"), rustudio_core::assets::scripts_running());
+        // Whether Studio content is installed is part of the key so skyboxes
+        // automatically retry once content finishes installing.
+        let key = format!(
+            "{}|{:?}|{}",
+            faces.join("|"),
+            orient.to_array(),
+            rustudio_core::studio_content::installed().is_some(),
+        );
         if key == self.lighting.sky_key && !self.lighting.sky_failed {
-            // The same faces turned: turn the prepared ones again.
-            let st = &mut self.lighting;
-            if let Some(base) = st.sky_base.clone().filter(|_| {
-                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(rustudio_core::sim_clock::since))
-            }) {
-                st.sky_turned_at = Some(rustudio_core::sim_clock::now());
-                let (tx, rx) = std::sync::mpsc::channel();
-                let _ = rustudio_core::task::spawn_named("sky-turn", move || {
-                    let sky = turn_sky(&base, orient);
-                    let _ = tx.send(Some((base, orient, sky)));
-                });
-                st.sky_job = Some((key, rx));
-            }
             return;
         }
         let doc_dir = self
@@ -3795,15 +3422,63 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
-        // Every face's bytes first: queue all 6 downloads in parallel and wait
-        // until none are pending before decoding.
-        let mut bytes = Vec::new();
+        // Request every face before returning on Pending so all 6 download in parallel.
+        let mut bytes = Vec::with_capacity(6);
         let mut pending = false;
+        let mut unavailable = false;
         for id in &faces {
             match self.assets.content(id, doc_dir.as_deref()) {
-                rustudio_core::assets::Fetch::Ready(b) => bytes.push(b),
-                rustudio_core::assets::Fetch::Pending => pending = true,
-                rustudio_core::assets::Fetch::Unavailable(_) => {}
+                rustudio_core::assets::Fetch::Ready(mut b) => {
+                    // Unwrap Roblox Decal XML/binary payloads pointing to an inner image URI.
+                    let trimmed = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
+                    let trimmed = trimmed
+                        .iter()
+                        .position(|c| !c.is_ascii_whitespace())
+                        .map_or(trimmed, |i| &trimmed[i..]);
+                    if trimmed.starts_with(b"<roblox") || trimmed.starts_with(b"<?xml") {
+                        let inner = rustudio_core::doc::Document::decode(&b).ok().and_then(|dom| {
+                            dom.descendants().find_map(|i| {
+                                for prop in ["Texture", "TextureContent"] {
+                                    match i.properties.get(&rbx_dom_weak::ustr(prop)) {
+                                        Some(Variant::ContentId(c)) if !c.as_str().is_empty() => {
+                                            return Some(c.as_str().to_string());
+                                        }
+                                        Some(Variant::Content(c)) => {
+                                            if let Some(u) = c.as_uri() {
+                                                if !u.is_empty() {
+                                                    return Some(u.to_string());
+                                                }
+                                            }
+                                        }
+                                        Some(Variant::String(s)) if !s.is_empty() => {
+                                            return Some(s.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                None
+                            })
+                        });
+                        match inner.map(|u| self.assets.content(&u, doc_dir.as_deref())) {
+                            Some(rustudio_core::assets::Fetch::Ready(inner_b)) => b = inner_b,
+                            Some(rustudio_core::assets::Fetch::Pending) => {
+                                pending = true;
+                                continue;
+                            }
+                            _ => {
+                                unavailable = true;
+                                continue;
+                            }
+                        }
+                    }
+                    bytes.push(b);
+                }
+                rustudio_core::assets::Fetch::Pending => {
+                    pending = true;
+                }
+                rustudio_core::assets::Fetch::Unavailable(_) => {
+                    unavailable = true;
+                }
             }
         }
         if pending {
@@ -3812,15 +3487,15 @@ impl Game {
         }
         self.lighting.sky_key = key.clone();
         self.lighting.sky_failed = false;
-        self.lighting.sky_base = None;
-        self.lighting.sky_turned_at = Some(rustudio_core::sim_clock::now());
-        if bytes.len() != 6 {
+        if unavailable || bytes.len() != 6 {
+            self.lighting.sky_unavailable = true;
             self.lighting.sky_job = None;
             self.apply_sky(None);
             return;
         }
+        self.lighting.sky_unavailable = false;
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = rustudio_core::task::spawn_named("sky-prepare", move || {
+        std::thread::spawn(move || {
             let _ = tx.send(prepare_sky(&bytes, orient));
         });
         self.lighting.sky_job = Some((key, rx));
@@ -3872,14 +3547,16 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_local_job {
             match rx.try_recv() {
-                Ok((locals, upload, ms)) => {
+                Ok((locals, patches, ms)) => {
                     // (the worker's own time, in the bench as a call per job)
                     rustudio_core::bench::add("lightgrid_local_job", ms, 1);
                     // (no full build starts while this runs, so the grid it
                     // re-lit is still the one shown; if not, rebuild)
                     if st.lightgrid_shown == Some(locals.origin) {
-                        if let (Some(renderer), Some(up)) = (self.renderer.as_mut(), upload) {
-                            renderer.upload_lightgrid(up);
+                        if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                            for p in &patches {
+                                renderer.set_localgrid_region(&rs.queue, p);
+                            }
                         }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
@@ -3897,9 +3574,7 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_job {
             match rustudio_core::sim_clock::job_recv(rx) {
-                Ok((build, upload, ms, learnt, pending)) => {
-                    // (the upload was made ready on the job's thread: taking
-                    // it here only queues copies for the next frame)
+                Ok((build, ms, learnt, pending)) => {
                     let _apply = rustudio_core::bench::scope("lt_grid_apply");
                     rustudio_core::bench::add("lightgrid_job", ms, 1);
                     // (hulls the job worked out; one still computing on the
@@ -3908,8 +3583,10 @@ impl Game {
                     if pending {
                         st.lightgrid_dirty = true;
                     }
-                    rustudio_core::bench::add(if build.incremental { "lightgrid_job_incremental" } else { "lightgrid_job_full" }, 0.0, 1);
-                    let rustudio_render::lightgrid::GridBuild { grid, occ, locals, state, .. } = build;
+                    if build.incremental {
+                        rustudio_core::bench::add("lightgrid_job_incremental", 0.0, 1);
+                    }
+                    let rustudio_render::lightgrid::GridBuild { mut grid, patches, occ, locals, state, incremental, changed } = build;
                     st.lightgrid_occ = Some(occ);
                     st.lightgrid_state = Some(state);
                     if let Ok(points) = std::env::var("RUSTUDIO_LIGHTGRID_DEBUG") {
@@ -3921,13 +3598,27 @@ impl Game {
                             eprintln!("LIGHTGRID camera={:?} origin={:?} pos={:?} sky={:?}", self.cam.pos, grid.origin, pos, grid.sky_at(v));
                         }
                     }
-                    if let (Some(renderer), Some(up)) = (self.renderer.as_mut(), upload) {
-                        renderer.upload_lightgrid(up);
-                        st.lightgrid_shown = Some(grid.origin);
-                        // (the last grid's bytes are let go on the drop thread)
-                        if let Some(old) = st.fx.grid.replace(std::sync::Arc::new(grid)) {
-                            egui_wgpu::prewarm::drop_later(old);
+                    if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                        if !incremental {
+                            renderer.set_lightgrid(&rs.queue, &grid.data);
+                        } else if let Some((lo, hi)) = changed {
+                            // (only the voxels this build changed: the rest
+                            // of the texture is the last build's already)
+                            renderer.set_lightgrid_region(&rs.queue, &grid.data, lo, hi);
                         }
+                        if incremental {
+                            // (over the channel the last build left there:
+                            // the same grid, kept up by the local path since)
+                            for p in &patches {
+                                renderer.set_localgrid_region(&rs.queue, p);
+                            }
+                        } else {
+                            renderer.set_localgrid(&rs.queue, &grid.local);
+                        }
+                        st.lightgrid_shown = Some(grid.origin);
+                        // (the GPU has the channel; it's kept as `locals`)
+                        grid.local = Vec::new();
+                        st.fx.grid = Some(std::sync::Arc::new(grid));
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
                     }
@@ -3940,50 +3631,7 @@ impl Game {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        // Anchor the 3D lightgrid over scene geometry instead of flying it into
-        // empty sky when the camera zooms high above (or below) the world: keep
-        // `cam.pos` unchanged when inside the world's vertical span, and clamp
-        // `y` to `[world_min_y, world_max_y]` (projecting XZ along the view ray
-        // toward the looked-at surface) when outside so Soft local lights stay
-        // lit at Studio-comparable zoom distances.
-        let mut anchor = self.cam.pos;
-        let (mut wy_min, mut wy_max) = (f32::INFINITY, f32::NEG_INFINITY);
-        for sp in &self.scene.parts {
-            let xf = &sp.draw.xf;
-            let s = sp.draw.size.abs();
-            let hy = (xf.rot.x_axis.y.abs() * s.x
-                + xf.rot.y_axis.y.abs() * s.y
-                + xf.rot.z_axis.y.abs() * s.z)
-                * 0.5;
-            wy_min = wy_min.min(xf.pos.y - hy);
-            wy_max = wy_max.max(xf.pos.y + hy);
-        }
-        for l in &st.lightgrid_lights {
-            let r = l.pos_range[3].max(0.0);
-            wy_min = wy_min.min(l.pos_range[1] - r);
-            wy_max = wy_max.max(l.pos_range[1] + r);
-        }
-        if wy_min <= wy_max {
-            let clamped_y = anchor.y.clamp(wy_min, wy_max);
-            if (clamped_y - anchor.y).abs() > 1e-3 {
-                let fwd = self.cam.forward();
-                let dy = clamped_y - anchor.y;
-                if dy * fwd.y > 1e-4 {
-                    let [nx, _, nz] = rustudio_render::lightgrid::dims();
-                    let half_xz = (nx.min(nz) as f32 * 4.0) * 0.5;
-                    let max_horiz = (half_xz * 0.65).max(dy.abs() * 1.5).min(1200.0);
-                    let t = dy / fwd.y;
-                    let dx = fwd.x * t;
-                    let dz = fwd.z * t;
-                    let hlen = (dx * dx + dz * dz).sqrt();
-                    let scale = if hlen > max_horiz && hlen > 1e-3 { max_horiz / hlen } else { 1.0 };
-                    anchor.x += dx * scale;
-                    anchor.z += dz * scale;
-                }
-                anchor.y = clamped_y;
-            }
-        }
-        let place = rustudio_render::lightgrid::follow(st.lightgrid_place, anchor);
+        let place = rustudio_render::lightgrid::follow(st.lightgrid_place, self.cam.pos);
         st.lightgrid_place = Some(place);
         let ch = rustudio_render::lightgrid::CHUNK;
         let origin = [place[0] * ch[0] as i32, place[1] * ch[1] as i32, place[2] * ch[2] as i32];
@@ -3996,36 +3644,37 @@ impl Game {
             st.lightgrid_sun = sun_key;
             st.lightgrid_dirty = true;
         }
-        // (the build takes the sun as the key holds it: a rebuild for parts
-        // alone then keeps the last build's sun channel instead of sweeping
-        // it again for a sun a hair away)
-        let sun = if shadows { (Vec3::from_array(sun_key.map(|v| v as f32)) / 512.0).normalize_or(sun) } else { sun };
+        if st.terrain_brush_pending {
+            let brush_idle = st
+                .terrain_brush_at
+                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 0.30);
+            let long_drag = st
+                .lightgrid_at
+                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 1.0);
+            if brush_idle || long_drag {
+                st.lightgrid_dirty = true;
+                st.lightgrid_terrain = None;
+                if brush_idle {
+                    st.terrain_brush_pending = false;
+                    st.terrain_brush_at = None;
+                }
+            }
+        }
+        if st.lightgrid_key.is_some_and(|(_, id)| id != self.doc.id) {
+            st.lightgrid_shown = None;
+            st.lightgrid_dirty = true;
+        }
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
         let since = st.lightgrid_at.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32());
-        // On single-threaded wasm32, lightgrid rebuilds run synchronously on
-        // the main thread (~200ms); throttle ALL subsequent rebuilds (including
-        // camera chunk moves) once a grid is shown, and skip move-only rebuilds
-        // so flying/playing never suffers periodic 200-350ms lag spikes.
-        let is_playing = self.play.is_some();
-        let run_grid = if cfg!(target_arch = "wasm32") && st.lightgrid_shown.is_some() {
-            let ready = since.is_none_or(|t| t >= 6.0);
-            ready && (moved || st.lightgrid_dirty)
+        let moves_interval = if self.play.is_none() {
+            mech::LIGHTGRID_REFRESH_S
         } else {
-            // In Edit mode with an existing grid at this origin, incremental
-            // dirty-chunk updates run off-thread in ~1–3 ms — refresh every
-            // frame (~16 ms) so moving/scaling large parts never trails a
-            // stale skylight shadow behind them.
-            let dirty_refresh_s = if !is_playing && st.lightgrid_shown == Some(origin) {
-                0.016
-            } else {
-                mech::LIGHTGRID_REFRESH_S
-            };
-            let stale = (st.lightgrid_dirty && since.is_none_or(|t| t >= dirty_refresh_s))
-                || (st.lightgrid_moves && since.is_none_or(|t| t >= mech::LIGHTGRID_MOVES_REFRESH_S));
-            moved || stale
+            mech::LIGHTGRID_MOVES_REFRESH_S
         };
-        if run_grid && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
+        let stale = (st.lightgrid_dirty && since.is_none_or(|t| t >= mech::LIGHTGRID_REFRESH_S))
+            || (st.lightgrid_moves && since.is_none_or(|t| t >= moves_interval));
+        if (moved || stale) && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
             let _b = rustudio_core::bench::scope("lightgrid");
             // The terrain's share, read again only when the grid moved or
             // the terrain changed.
@@ -4046,8 +3695,6 @@ impl Game {
             let hi = lo + Vec3::new(nx as f32, ny as f32, nz as f32) * 4.0;
             let pending_meshes = false;
             let hull_boxes = &st.lightgrid_hull_boxes;
-            let fids = &mut st.lightgrid_fids;
-            let fid_key = rustudio_core::ukey!("CollisionFidelity");
             // Meshes whose hull boxes aren't known yet: (prim index, mesh,
             // fidelity, size). The worker works them out (a hull is computed
             // on the spot, which held the frame when the grid moved on to
@@ -4070,11 +3717,9 @@ impl Game {
                 .filter_map(|(sp, _)| {
                     let p = sp.light?;
                     let mut boxes = None;
-                    if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
-                        let fid = *fids.entry(sp.r).or_insert_with(|| {
-                            rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
-                                .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
-                        });
+                    if p.kind == rustudio_render::lightgrid::Kind::Mesh {
+                        let fid = rustudio_render::scene::enum_u32(self.doc.prop(sp.r, "CollisionFidelity"))
+                            .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT);
                         if fid != rustudio_physics::collision::FIDELITY_BOX {
                             if let Some(mesh) = &sp.mesh_asset {
                                 let scale = |unit: &Vec<(Vec3, Vec3)>| {
@@ -4104,7 +3749,7 @@ impl Game {
             let mut inputs: Vec<u32> = Vec::with_capacity(prims.len() * 18 + 8);
             inputs.extend(origin.map(|v| v as u32));
             inputs.push(u32::from(shadows));
-            inputs.extend(sun_key.map(|v| v as u32));
+            inputs.extend(sun.to_array().map(f32::to_bits));
             for (i, (p, boxes)) in prims.iter().enumerate() {
                 if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
                     // (not known yet: never the same as a build that knew it)
@@ -4140,42 +3785,19 @@ impl Game {
                 st.lightgrid_moves = false;
                 break 'build;
             }
-            if let Some(old_inputs) = st.lightgrid_inputs.replace((inputs, terrain.clone())) {
-                egui_wgpu::prewarm::drop_later(old_inputs);
-            }
+            st.lightgrid_inputs = Some((inputs, terrain.clone()));
             let local_lights = lights.to_vec();
             // The last build's state, occupancy and local lights go to the
             // job (no local job runs alongside one, so nothing else needs
             // them meanwhile); it builds on them when only parts changed.
-            // When the grid moved on, drop the old multi-MB voxel state on
-            // the drop thread: dropping it here stalled a teleport frame
-            // for 10–12 ms.
             let kept = match (st.lightgrid_state.take(), st.lightgrid_occ.take(), st.lightgrid_locals.take()) {
                 (Some(s), Some(o), Some(l)) if st.lightgrid_shown == Some(origin) => Some((s, o, l)),
-                old => {
-                    egui_wgpu::prewarm::drop_later(old);
-                    None
-                }
+                _ => None,
             };
-            if kept.is_none() {
-                // (why a build starts from scratch: the grid moved on, or
-                // there is no last build; the job's own full builds less
-                // these changed terrain or GlobalShadows)
-                rustudio_core::bench::add(if st.lightgrid_shown.is_some_and(|o| o != origin) { "lightgrid_full_moved" } else { "lightgrid_full_first" }, 0.0, 1);
-            }
             let (tx, rx) = std::sync::mpsc::channel();
             let mut prims = prims;
-            // (the GPU-ready bytes are written on the job's thread too; on
-            // OpenGL, pack CPU bytes instead of touching wgpu::Device off-thread
-            // so the worker never contends on wgpu-hal's 1 s WGL context lock)
-            let staging = self.render_state.as_ref().map(|rs| {
-                (!rustudio_render::gpu_caps::single_context_backend(&rs.device)).then(|| rs.device.clone())
-            });
-            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
-                // (no new GPU work once the process exits; render_thread::quiesce)
-                let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
-                let staging = staging;
-                let t0 = rustudio_core::time::Instant::now();
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
                 // The hull boxes the gather didn't know, as it worked them out.
                 let mut pending = false;
                 let mut learnt: Vec<((String, u32), Vec<(Vec3, Vec3)>)> = Vec::new();
@@ -4204,9 +3826,8 @@ impl Game {
                         prims[i].1 = Some(unit.iter().map(|(lo, hi)| (*lo * size, *hi * size)).collect());
                     }
                 }
-                let mut build = rustudio_render::lightgrid::build_grid(origin, &prims, terrain, shadows, sun, &local_lights, kept);
-                let upload = staging.map(|d| rustudio_render::lightgrid_gpu::GridUpload::of_build_for(d.as_ref(), &mut build));
-                let _ = tx.send((build, upload, t0.elapsed().as_secs_f64() * 1e3, learnt, pending));
+                let build = rustudio_render::lightgrid::build_grid(origin, &prims, terrain, shadows, sun, &local_lights, kept);
+                let _ = tx.send((build, t0.elapsed().as_secs_f64() * 1e3, learnt, pending));
             });
             st.lightgrid_job = Some(rx);
             st.lightgrid_key = Some(key);
@@ -4218,23 +3839,16 @@ impl Game {
         // Lights changed, voxels didn't: re-light the boxes of the lights
         // that changed now, or the whole channel on a worker when they're big.
         // Only one job can publish a grid at a time, including a full rebuild.
-        // On single-threaded wasm32, worker jobs run synchronously on the main
-        // thread, so throttle repeated local light updates to avoid per-frame
-        // hitches from moving/animated lights.
-        let local_ready = if cfg!(target_arch = "wasm32") {
-            st.lightgrid_local_at.is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 0.25)
-        } else {
-            true
-        };
-        if st.lightgrid_local_dirty && local_ready && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
+        if st.lightgrid_local_dirty && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
                 if Some(locals.origin) == st.lightgrid_shown {
                     let _b = rustudio_core::bench::scope("lightgrid_local");
-                    st.lightgrid_local_at = Some(rustudio_core::sim_clock::now());
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                                renderer.upload_lightgrid(rustudio_render::lightgrid_gpu::GridUpload::of_patches(&rs.device, &patches));
+                                for p in &patches {
+                                    renderer.set_localgrid_region(&rs.queue, p);
+                                }
                             }
                             st.lightgrid_local_dirty = false;
                         }
@@ -4243,17 +3857,11 @@ impl Game {
                             // lights' fields), handed back with its patches.
                             let lights = st.lightgrid_lights.clone();
                             let mut locals = st.lightgrid_locals.take().expect("locals");
-                            let staging = self.render_state.as_ref().map(|rs| {
-                                (!rustudio_render::gpu_caps::single_context_backend(&rs.device)).then(|| rs.device.clone())
-                            });
                             let (tx, rx) = std::sync::mpsc::channel();
-                            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
-                                let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
-                                let staging = staging;
-                                let t0 = rustudio_core::time::Instant::now();
+                            std::thread::spawn(move || {
+                                let t0 = std::time::Instant::now();
                                 let patches = locals.update(&occ, &lights, usize::MAX).unwrap_or_default();
-                                let upload = staging.map(|d| rustudio_render::lightgrid_gpu::GridUpload::of_patches_for(d.as_ref(), &patches));
-                                let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3));
+                                let _ = tx.send((locals, patches, t0.elapsed().as_secs_f64() * 1e3));
                             });
                             st.lightgrid_local_job = Some(rx);
                             st.lightgrid_local_dirty = false;
@@ -4294,26 +3902,32 @@ impl Game {
             }
         }
         let voxel = rustudio_render::lightocc::voxel_size(rustudio_render::lighting::soft_style(&self.doc));
-        let origin = rustudio_render::lightocc::origin_for(self.cam.pos, self.cam.forward(), voxel);
+        let origin = match st.lightocc_origin {
+            Some((prev_origin, prev_voxel, prev_doc))
+                if prev_voxel.to_bits() == voxel.to_bits() && prev_doc == self.doc.id =>
+            {
+                let dims = rustudio_render::lightocc::dims();
+                let prev_center = Vec3::new(
+                    (prev_origin[0] as f32 + dims[0] as f32 * 0.5) * voxel,
+                    (prev_origin[1] as f32 + dims[1] as f32 * 0.5) * voxel,
+                    (prev_origin[2] as f32 + dims[2] as f32 * 0.5) * voxel,
+                );
+                let step = mech::LIGHTOCC_SNAP as f32 * voxel;
+                if (self.cam.pos - prev_center).abs().max_element() < step * 1.25 {
+                    prev_origin
+                } else {
+                    rustudio_render::lightocc::origin_for(self.cam.pos, Vec3::ZERO, voxel)
+                }
+            }
+            _ => rustudio_render::lightocc::origin_for(self.cam.pos, Vec3::ZERO, voxel),
+        };
         let key = (origin, voxel, self.doc.id);
         let moved = st.lightocc_origin != Some(key);
-        let occ_refresh_s = if cfg!(target_arch = "wasm32") {
-            4.0
-        } else if self.play.is_none() {
-            0.05
-        } else {
-            mech::LIGHTOCC_REFRESH_S
-        };
-        let occ_ready = st
-            .lightocc_at
-            .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= occ_refresh_s);
-        let stale = st.lightocc_dirty && occ_ready;
-        let run_occ = if cfg!(target_arch = "wasm32") {
-            st.lightocc_shown.is_none() || ((moved || stale) && occ_ready)
-        } else {
-            moved || stale
-        };
-        if run_occ && st.lightocc_job.is_none() {
+        let stale = st.lightocc_dirty
+            && st
+                .lightocc_at
+                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= mech::LIGHTOCC_REFRESH_S);
+        if (moved || stale) && st.lightocc_job.is_none() {
             let _b = rustudio_core::bench::scope("lightocc");
             let hosts = st.lights.hosts(&mut self.doc);
             let (lo, hi) = rustudio_render::lightocc::Gathered::bounds(origin, voxel);
@@ -4343,7 +3957,7 @@ impl Game {
             }
             let gathered = rustudio_render::lightocc::Gathered { origin, voxel, solids };
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
+            std::thread::spawn(move || {
                 let _ = tx.send(rustudio_render::lightocc::fill(gathered));
             });
             st.lightocc_job = Some(rx);
@@ -4357,61 +3971,32 @@ impl Game {
         }
     }
 
-    /// Legacy surface atlas (studs, weld, inlet, universal), packed with its
-    /// pre-authored DDS mipmaps: R = plastic/diffuse AO, G/B = plastic/normal
-    /// bevel xy (DXT5nm A/G), A = legacy studs.dds baked diffuse (also used as
-    /// fallback when plastic/*.dds are absent). Without any atlas, surfaces
+    /// Studio's legacy surface atlas, read once from the Studio install
+    /// (PlatformContent/pc/textures/studs.dds, read only). Without it surfaces
     /// draw smooth.
     fn sync_studs(&mut self) {
         if std::mem::replace(&mut self.lighting.studs_tried, true) {
             return;
         }
-        let decode_opt = |rel: &str| {
-            rustudio_core::assets::read_studio_file(rel).and_then(|bytes| {
-                rustudio_core::texture::decode_dds_mips(&bytes)
-                    .ok()
-                    .filter(|m| !m.is_empty())
-            })
-        };
-        let plastic_diff = decode_opt("PlatformContent/pc/textures/plastic/diffuse.dds");
-        let plastic_norm = decode_opt("PlatformContent/pc/textures/plastic/normal.dds");
-        let legacy_studs = decode_opt("PlatformContent/pc/textures/studs.dds");
-        let Some(base_mips) = plastic_diff.as_ref().or(legacy_studs.as_ref()) else {
+        let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
             return;
         };
-        let mut packed = Vec::with_capacity(base_mips.len());
-        for (lvl, base) in base_mips.iter().enumerate() {
-            let n = (base.width * base.height) as usize;
-            let norm = plastic_norm
-                .as_ref()
-                .and_then(|m| m.get(lvl))
-                .filter(|m| m.width == base.width && m.height == base.height);
-            let leg = legacy_studs
-                .as_ref()
-                .and_then(|m| m.get(lvl))
-                .filter(|m| m.width == base.width && m.height == base.height);
-            let mut pixels = vec![128u8; n * 4];
-            for i in 0..n {
-                let o = i * 4;
-                let r = base.pixels[o];
-                let (nx, ny) = match norm {
-                    Some(nm) => (nm.pixels[o + 3], nm.pixels[o + 1]),
-                    None => (128, 128),
-                };
-                let a = leg.map_or(r, |lg| lg.pixels[o]);
-                pixels[o] = r;
-                pixels[o + 1] = nx;
-                pixels[o + 2] = ny;
-                pixels[o + 3] = a;
+        let path = dir.join("PlatformContent/pc/textures/studs.dds");
+        let img = match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| rustudio_core::texture::decode(&b))
+        {
+            Ok(img) => img,
+            Err(e) => {
+                self.warn(format!(
+                    "Legacy surfaces drawn smooth: {}: {e}",
+                    path.display()
+                ));
+                return;
             }
-            packed.push(rustudio_core::texture::Rgba {
-                width: base.width,
-                height: base.height,
-                pixels,
-            });
-        }
+        };
         if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-            renderer.set_studs_mips(&rs.device, &rs.queue, &packed);
+            renderer.set_studs(&rs.device, &rs.queue, img.width, img.height, &img.pixels);
         }
     }
 
@@ -4427,42 +4012,29 @@ impl Game {
         bool,
         [rustudio_render::sun_shadow::Cascade; rustudio_render::sun_shadow::CASCADES],
     ) {
-        let quality = self.quality_profile();
-        self.frame_lighting_opts(rect, true, quality)
-    }
-
-    fn frame_lighting_opts(
-        &mut self,
-        rect: Rect,
-        sync_grids: bool,
-        quality: Option<rustudio_render::quality::Profile>,
-    ) -> (
-        rustudio_render::render::Globals,
-        rustudio_render::postfx::PostFxParams,
-        Vec<rustudio_render::render::LightRaw>,
-        bool,
-        [rustudio_render::sun_shadow::Cascade; rustudio_render::sun_shadow::CASCADES],
-    ) {
-        if sync_grids {
-            {
-                let _s = rustudio_core::bench::scope("lt_sky");
-                self.sync_sky();
-            }
-            {
-                let _s = rustudio_core::bench::scope("lt_indoor");
-                self.sync_indoor();
-            }
-            self.sync_studs();
+        {
+            let _s = rustudio_core::bench::scope("lt_sky");
+            self.sync_sky();
         }
+        {
+            let _s = rustudio_core::bench::scope("lt_indoor");
+            self.sync_indoor();
+        }
+        self.sync_studs();
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
+        let quality = self.quality_profile();
         let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
         }, voxel_lights);
         drop(lt_gather);
-        if sync_grids {
-            self.lighting.drawn_lights = lights.len();
+        self.lighting.drawn_lights = lights.len();
+        if self.lighting.sky_irr == [Vec3::ZERO; 6] {
+            let top = rustudio_render::lighting::sq(mech::SKY_GRADIENT_TOP);
+            let hor = rustudio_render::lighting::sq(mech::SKY_GRADIENT_HORIZON);
+            let side = (top + hor) * 0.5;
+            self.lighting.sky_irr = [side, side, top, hor * 0.5, side, side];
         }
         let skybox = self.renderer.as_ref().is_some_and(|r| r.sky_size > 0);
         let mut fl = rustudio_render::lighting::globals(
@@ -4506,26 +4078,11 @@ impl Game {
             fl.globals.bloom[1] = -1.0;
             fl.postfx.bloom_allowed = false;
         }
-        if sync_grids {
-            fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
-            fl.globals.lightocc = if voxel_lights { [0.0; 4] } else {
-                let _s = rustudio_core::bench::scope("lt_occ");
-                self.sync_lightocc(&lights)
-            };
-        } else {
-            fl.globals.lightgrid = match self.lighting.lightgrid_shown {
-                Some(o) => [o[0] as f32, o[1] as f32, o[2] as f32, mech::LIGHTGRID_NORMAL_OFFSET],
-                None => [0.0; 4],
-            };
-            fl.globals.lightocc = if voxel_lights {
-                [0.0; 4]
-            } else {
-                match self.lighting.lightocc_shown {
-                    Some((o, v)) => [o[0] as f32, o[1] as f32, o[2] as f32, v],
-                    None => [0.0; 4],
-                }
-            };
-        }
+        fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
+        fl.globals.lightocc = if voxel_lights { [0.0; 4] } else {
+            let _s = rustudio_core::bench::scope("lt_occ");
+            self.sync_lightocc(&lights)
+        };
 
         // Terrain.Clouds' sun cover (clouds.rs): it softens and dims the sun
         // (shader.wgsl reads it from outdoor.w) and scales particle/beam
@@ -4550,7 +4107,7 @@ impl Game {
                 * cover
                 * if moon { mech::FX_MOON_PER_BRIGHTNESS / mech::MOON_IRRADIANCE_PER_BRIGHTNESS } else { 1.0 };
             fx.soft = g.sun_color[3] > 0.5;
-            fx.env = g.env.iter().map(|e| v3(*e)).sum::<Vec3>() / 6.0;
+            fx.env = g.env.iter().map(|e| v3(*e)).sum::<Vec3>() / 6.0 * v3(g.sky_tint);
             fx.lights.clone_from(&lights);
         }
         // The camera in the Terrain's water: Studio fogs the view toward the
@@ -4586,214 +4143,16 @@ impl Game {
 /// What the viewport last handed the renderer for each part.
 #[derive(Default)]
 pub struct DrawCache {
-    /// The part's CFrame when its draws were made (moves are applied relative to it).
-    pub xf: std::collections::HashMap<Ref, Xform>,
-    /// Parts with a mesh or texture still loading.
-    pub waiting: std::collections::HashSet<Ref>,
-    /// Parts to resolve that earlier frames' budgets (`DRAW_SYNC_BUDGET_MS`)
-    /// left, each with where it was when put off (what orders them nearest
-    /// the camera first). Entries not in `deferred_set` are stale (resolved
-    /// or removed since) and dropped as they come up.
-    deferred: Vec<(Vec3, Ref)>,
-    deferred_set: std::collections::HashSet<Ref>,
-    /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
-    flags: std::collections::HashMap<Ref, [u32; 4]>,
-    /// Parts drawn as one instance a restyle can patch: the factor from the
-    /// part's colour to the drawn one, and whether the drawn opacity is
-    /// forced (0 while a mesh is missing) rather than the part's.
-    style: std::collections::HashMap<Ref, ([f32; 3], bool)>,
-    /// Waiting parts held up only by these assets.
-    wait_ids: std::collections::HashMap<Ref, WaitIds>,
-    /// How each skinned part's skinned copies were made: what a re-pose
-    /// (`SceneChanges::reposed`) does again.
-    skin: std::collections::HashMap<Ref, SkinRecipe>,
+    pub xf: rustc_hash::FxHashMap<Ref, Xform>,
+    pub waiting: rustc_hash::FxHashSet<Ref>,
+    flags: rustc_hash::FxHashMap<Ref, [u32; 4]>,
+    style: rustc_hash::FxHashMap<Ref, ([f32; 3], bool)>,
+    wait_tex: rustc_hash::FxHashMap<Ref, Vec<String>>,
     totals: [usize; 4],
+    highlight_adornees: (u64, u64, rustc_hash::FxHashMap<Ref, Vec<Ref>>),
 }
 
 impl DrawCache {
-    /// Releases all GPU skinned-mesh slots owned by parts tracked in this cache.
-    pub fn forget_skin_slots(&mut self, renderer: &mut rustudio_render::render::Renderer) {
-        for r in self.skin.keys().copied() {
-            for slot in rustudio_render::skin::forget_part(r) {
-                renderer.free_skin_slot(slot);
-            }
-        }
-        self.skin.clear();
-    }
-
-    /// This frame's parts to resolve, nearest the camera first: `fresh`
-    /// (changed, ready …) with, when `budgeted`, the nearest
-    /// `DRAW_SYNC_WINDOW` put off by earlier frames (all of them otherwise).
-    /// Choosing that window is linear in what is put off, so a streamed
-    /// map's ten thousand far parts waiting their turn no longer cost a
-    /// sort, a dedup and a layered-garment check each every frame. Also
-    /// the fresh parts that keep their place among those put off (to
-    /// `follow`).
-    fn queue(&mut self, fresh: Vec<Ref>, scene: &rustudio_render::scene::Scene, cam: Vec3, budgeted: bool) -> (Vec<(Vec3, Ref)>, Vec<Ref>) {
-        // (stale entries go as they come up; all at once only when they
-        // outnumber the live ones)
-        if self.deferred.len() > 2 * self.deferred_set.len() + 1024 {
-            let deferred_set = &self.deferred_set;
-            self.deferred.retain(|(_, r)| deferred_set.contains(r));
-        }
-        let d2 = |p: &Vec3| if cam.is_finite() { p.distance_squared(cam) } else { 0.0 };
-        let window = rustudio_core::mech::DRAW_SYNC_WINDOW;
-        let take = if budgeted && self.deferred.len() > window {
-            self.deferred.select_nth_unstable_by(window, |a, b| d2(&a.0).total_cmp(&d2(&b.0)));
-            window
-        } else {
-            self.deferred.len()
-        };
-        let deferred_set = &self.deferred_set;
-        let mut queue: Vec<(Vec3, Ref)> = self.deferred.drain(..take).filter(|(_, r)| deferred_set.contains(r)).collect();
-        let mut seen = std::collections::HashSet::with_capacity(fresh.len());
-        let mut waiting_turn = Vec::new();
-        for r in fresh {
-            if !seen.insert(r) {
-                continue;
-            }
-            // (one put off already keeps its place)
-            if self.deferred_set.contains(&r) {
-                waiting_turn.push(r);
-                continue;
-            }
-            let pos = scene.get(r).map_or(Vec3::splat(f32::INFINITY), |sp| sp.xf.pos);
-            queue.push((pos, r));
-        }
-        queue.sort_by(|a, b| d2(&a.0).total_cmp(&d2(&b.0)));
-        (queue, waiting_turn)
-    }
-
-    /// Puts `r` off to a later frame (where it is now: `pos`).
-    fn put_off(&mut self, pos: Vec3, r: Ref) -> Ref {
-        self.deferred_set.insert(r);
-        self.deferred.push((pos, r));
-        r
-    }
-}
-
-/// What a waiting part waits on when nothing else holds it up (`wait_ids`):
-/// it is redone when one of these can get further.
-struct WaitIds {
-    textures: Vec<String>,
-    /// Its mesh's id (as `MeshCache::get_colored` was asked for it).
-    mesh: Option<String>,
-}
-
-/// A part's skinned copies (its mesh, its R15 clothing mesh, its skinned
-/// decals, the garments fitted over it) as last drawn.
-#[derive(Default)]
-struct SkinRecipe {
-    /// The part's skinned mesh base: its pose skins every job but the garments.
-    base: Option<std::sync::Arc<rustudio_render::skin::Base>>,
-    jobs: Vec<SkinJob>,
-}
-
-struct SkinJob {
-    /// The skin slot (skin.rs `slot_of_tag`): the part (a garment: its
-    /// Handle) and the tag.
-    slot: (Ref, u32),
-    base: std::sync::Arc<rustudio_render::skin::Base>,
-    /// The GPU skinning source's key.
-    key: String,
-    /// The base's vertex colours go up with it (CPU skinning).
-    colors: bool,
-    /// A fitted garment, posed by the body parts it is skinned to (wrap.rs);
-    /// else the part's pose.
-    garment: Option<(std::sync::Arc<rustudio_render::wrap::Fitted>, usize)>,
-    /// The mesh the part's draws use.
-    mesh: u32,
-}
-
-impl SkinRecipe {
-    fn job(&mut self, slot: (Ref, u32), base: &std::sync::Arc<rustudio_render::skin::Base>, key: &str, colors: bool, mesh: u32) {
-        self.jobs.push(SkinJob { slot, base: base.clone(), key: key.to_string(), colors, garment: None, mesh });
-    }
-}
-
-/// Poses a part's skinned copies again (`recipe`, as its last resolve made
-/// them) in the mesh slots its draws use. False when the part has to be
-/// resolved again instead: no record, its pose appeared or went, a garment
-/// lost its fitting, or a copy had to move to another slot.
-fn repose(
-    doc: &rustudio_core::doc::Document,
-    r: Ref,
-    recipe: Option<&SkinRecipe>,
-    renderer: &mut rustudio_render::render::Renderer,
-    device: &egui_wgpu::wgpu::Device,
-    queue: &egui_wgpu::wgpu::Queue,
-) -> bool {
-    use rustudio_render::skin;
-    let Some(recipe) = recipe else { return false };
-    // (a device without compute skinning draws the mesh skinned on the CPU
-    // and its other copies as `sync_draws_of` picks: resolved again there)
-    if !skin::cpu_skinning() && !renderer.can_skin_gpu() {
-        return false;
-    }
-    let pose = recipe.base.as_ref().and_then(|b| skin::pose(doc, r, b));
-    // (drawn at rest, or skinned, last time: the other now is a new draw)
-    let skinned_main = recipe.jobs.iter().any(|j| j.slot == (r, 0) && j.garment.is_none());
-    if recipe.base.is_some() && pose.is_some() != skinned_main {
-        return false;
-    }
-    for job in &recipe.jobs {
-        let garment;
-        let (palette, scale, origin) = match &job.garment {
-            Some((fit, i)) => {
-                let Some(p) = fit.garments.get(*i).and_then(|g| rustudio_render::wrap::garment_palette(doc, g)) else {
-                    return false;
-                };
-                garment = p;
-                (garment.as_slice(), Vec3::ONE, Vec3::ZERO)
-            }
-            None => match &pose {
-                Some((p, s, o)) => (p.as_slice(), *s, *o),
-                None => return false,
-            },
-        };
-        let (part, tag) = job.slot;
-        let corners = job.base.positions.len();
-        let have = skin::slot_of_tag(part, tag, corners);
-        if have != Some(job.mesh) {
-            return false;
-        }
-        // (the slots whose resolve records the pose it skinned with: the
-        // mesh and its R15 clothing, GPU skinned)
-        let recorded = !skin::cpu_skinning() && job.garment.is_none() && (tag == 0 || tag == skin::R15_CLOTHING_TAG);
-        if recorded && skin::same_pose(part, tag, &job.base, palette, scale, origin) {
-            continue;
-        }
-        let idx = if skin::cpu_skinning() {
-            let (p, n) = skin::deform(&job.base, palette, scale, origin);
-            let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
-            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
-        } else {
-            let req = rustudio_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
-            renderer.skin_mesh(device, queue, have, &req)
-        };
-        skin::set_slot_tag(part, tag, idx, corners);
-        if idx != job.mesh {
-            return false;
-        }
-    }
-    true
-}
-
-impl DrawCache {
-    /// What waits for a later frame's budget keeps its last draws until
-    /// then, but where its part is now: a part re-read as it moved (an
-    /// animated limb) was otherwise drawn where it last was, apart from the
-    /// parts moved beside it, for as long as the budget kept it waiting.
-    fn follow(&mut self, put_off: &[Ref], scene: &rustudio_render::scene::Scene, renderer: &mut rustudio_render::render::Renderer) {
-        for &r in put_off {
-            let (Some(sp), Some(old)) = (scene.get(r), self.xf.get(&r).copied()) else { continue };
-            if (sp.xf.pos.abs_diff_eq(old.pos, 1e-5) && sp.xf.rot.abs_diff_eq(old.rot, 1e-6)) || !renderer.move_item(r, old, sp.xf) {
-                continue;
-            }
-            self.xf.insert(r, sp.xf);
-        }
-    }
-
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -4820,9 +4179,7 @@ impl DrawCache {
         self.xf.remove(&r);
         self.waiting.remove(&r);
         self.style.remove(&r);
-        self.wait_ids.remove(&r);
-        self.deferred_set.remove(&r);
-        self.skin.remove(&r);
+        self.wait_tex.remove(&r);
     }
 
     pub fn totals(&self) -> [usize; 4] {
@@ -4830,75 +4187,23 @@ impl DrawCache {
     }
 }
 
-/// A sky ready for the GPU: face size, the mipped cube, its irradiance.
-type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
-/// What a sky job sends back: the unturned faces (kept for re-turning),
-/// the orientation it was turned by, and the sky.
-type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
-
-/// A skybox's faces before Sky.SkyboxOrientation turns them: square at one
-/// size, in the cube layout rustudio draws (+X, −X, +Y, −Y, +Z, −Z).
-#[derive(Debug, PartialEq)]
-struct SkyFaces {
-    size: u32,
-    cube: [Vec<u8>; 6],
-}
-
-/// The shortest time between two re-turns of an unchanged sky whose
-/// SkyboxOrientation keeps changing (seconds of the sim clock). A turn
-/// redoes the cube's mips, GGX prefilter and irradiance (~0.1–0.3 s of one
-/// worker) and uploads ~30 MB at 1024 px faces; a day-cycle script turning
-/// the Sky by 0.3°/s moves it 0.15° (under two texels) between turns.
-const SKY_TURN_EVERY_S: f32 = 0.5;
-
-/// Whether to start turning the prepared faces to `want`: the orientation
-/// differs from the one drawn, no sky job is running (one at a time, the
-/// newest orientation when it starts), and the last turn started at least
-/// SKY_TURN_EVERY_S ago.
-fn sky_turn_due(shown: Vec3, want: Vec3, job_running: bool, since_last: Option<std::time::Duration>) -> bool {
-    want != shown
-        && !job_running
-        && since_last.is_none_or(|t| t.as_secs_f32() >= SKY_TURN_EVERY_S)
-}
-
-/// The prepared faces turned by `orient`, mipped, with their irradiance.
-fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
-    let cube = orient_sky(base.cube.clone(), base.size, orient);
-    let irr = rustudio_render::lighting::sky_irradiance(&cube, base.size);
-    (base.size, rustudio_render::render::cube_mips(base.size, &cube), irr)
-}
-
 /// Decodes the six skybox faces (Bk, Dn, Ft, Lf, Rt, Up) into the cube
-/// rustudio draws, with its irradiance; None if any face doesn't decode.
-fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3) -> Option<PreparedSky> {
-    let base = std::sync::Arc::new(sky_faces_of(bytes)?);
-    let sky = turn_sky(&base, orient);
-    Some((base, orient, sky))
-}
-
-/// The six faces decoded, squared and laid out as a cube (unturned).
-fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
+/// rustudio draws, with its irradiance; Err if any face doesn't decode.
+fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3) -> Result<(u32, Vec<u8>, [Vec3; 6]), String> {
     let mut imgs = Vec::new();
-    for b in bytes {
-        imgs.push(rustudio_core::texture::decode(b).ok()?);
+    for (idx, b) in bytes.iter().enumerate() {
+        imgs.push(
+            rustudio_core::texture::decode(b)
+                .map_err(|e| format!("failed to decode skybox face {idx}: {e}"))?,
+        );
     }
         // All faces square at the smallest face's size.
-        // Cap on mobile/wasm32 to keep cubemap VRAM bounded on unified-memory devices.
-        let max_sky = if cfg!(target_arch = "wasm32") {
-            if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
-        } else if cfg!(target_os = "android") {
-            if rustudio_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
-        } else if cfg!(target_os = "ios") {
-            512
-        } else {
-            2048
-        };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
             .min()
             .unwrap_or(1)
-            .clamp(1, max_sky);
+            .clamp(1, 2048);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -4961,7 +4266,9 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
             flip(fit(&imgs[0])),
             flip(fit(&imgs[2])),
         ];
-    Some(SkyFaces { size, cube })
+        let cube = orient_sky(cube, size, orient);
+        let irr = rustudio_render::lighting::sky_irradiance(&cube, size);
+    Ok((size, rustudio_render::render::cube_mips(size, &cube), irr))
 }
 
 /// Turns a sky cube (+X, −X, +Y, −Y, +Z, −Z faces, wgpu's layout) by
@@ -5037,64 +4344,37 @@ fn orient_sky(cube: [Vec<u8>; 6], size: u32, orient: Vec3) -> [Vec<u8>; 6] {
 }
 
 
-/// The frame's wheel events, in notches each (raw, not egui's smoothed
-/// scroll, so each click moves at once); vertical only.
-pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
-    ctx.input(|i| {
-        i.raw
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
-                    egui::MouseWheelUnit::Line => delta.y,
-                    egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
-                    egui::MouseWheelUnit::Page => delta.y * 3.0,
-                }),
-                _ => None,
-            })
-            .filter(|n| *n != 0.0)
-            .collect()
-    })
-}
-
-/// The frame's wheel notches, summed.
 pub fn wheel_notches(ctx: &egui::Context) -> f32 {
-    wheel_events(ctx).iter().sum()
+        // Raw wheel notches (not egui's smoothed scroll) so each click moves at once.
+        ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                    }),
+                    _ => None,
+                })
+                .sum()
+        })
+
 }
 
 impl Game {
-    pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: rustudio_core::time::Instant) {
+    pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: std::time::Instant) {
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();
         rustudio_render::grass_temporal::tick(&mut self.cam, &ctx);
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
-        if inspecting_pixel && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            rustudio_core::profiler::pixel_inspect::set_armed(false);
-            ctx.request_repaint();
-        }
-        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
-        if self.play_game_input() && !inspecting_pixel {
+        if self.play_game_input() {
             let delta = ctx.input(|i| i.pointer.delta());
-            self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
+            self.update_game_mouse(&ctx, &resp, delta, wheel_notches(&ctx));
         } else {
             self.release_game_mouse(&ctx);
-        }
-        if inspecting_pixel && resp.clicked_by(egui::PointerButton::Primary) {
-            if let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
-                if rect.contains(p) && rect.width() > 0.0 && rect.height() > 0.0 {
-                    let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                    let v = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                    rustudio_core::profiler::pixel_inspect::request_pick(
-                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
-                            uv: [u, v],
-                            include_shader_probe: rustudio_core::profiler::pixel_inspect::include_shader_probe(),
-                        },
-                    );
-                    ctx.request_repaint();
-                }
-            }
         }
         {
             let _scope = rustudio_core::bench::scope("vp_scene_sync");
@@ -5104,712 +4384,12 @@ impl Game {
         }
         let painter = ui.painter_at(rect);
         self.sync_view_draws(&ctx);
-        self.draw_world(&ctx, &painter, rect, Vec::new(), started);
-        let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
+        self.draw_world(&ctx, &painter, rect, Vec::new(), &[], started);
+        let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &[]);
         self.render_viewport_frames(&Default::default());
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.finish_view_gui(&ctx, rect, dt);
-        self.finish_pixel_inspect();
-        self.poll_pixel_inspect(&ctx);
         self.game_viewport(ui, rect, &resp, gui_took);
-        self.draw_pixel_inspect_overlay(&ctx, &painter, rect, resp.hover_pos());
-    }
-
-    /// Renders one Client window (native OS viewport or in-app floating window)
-    /// in multi-window "Server & Clients" mode: its own 3D perspective (from
-    /// `win.cam`), its own `PlayerGui` / `CoreGui` (from `win.doc`), and its
-    /// own focus-gated mouse/keyboard input routed to the gameplay worker.
-    /// Swaps `Game`'s active 3D scene fields (`doc`, `scene`, `draw_cache`,
-    /// `draws_asset_gen`, `lighting.lights`, `highlight_index`, `forcefield_index`)
-    /// with `play.client_windows[idx]` so `sync_draws`, lighting, clouds,
-    /// highlights, and forcefields operate on that Client's own replicated +
-    /// local-script DataModel (`win.doc`) rather than the Server DataModel.
-    fn swap_client_window_scene(&mut self, idx: usize) -> bool {
-        let Game {
-            doc,
-            scene,
-            draw_cache,
-            draws_asset_gen,
-            lighting,
-            highlight_index,
-            forcefield_index,
-            play,
-            ..
-        } = self;
-        let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) else {
-            return false;
-        };
-        if win.doc.path.is_none() && doc.path.is_some() {
-            win.doc.path = doc.path.clone();
-        }
-        std::mem::swap(doc, &mut win.doc);
-        std::mem::swap(scene, &mut win.scene);
-        std::mem::swap(draw_cache, &mut win.draw_cache);
-        std::mem::swap(draws_asset_gen, &mut win.draws_asset_gen);
-        std::mem::swap(&mut lighting.lights, &mut win.lights);
-        std::mem::swap(highlight_index, &mut win.highlight_index);
-        std::mem::swap(forcefield_index, &mut win.forcefield_index);
-        true
-    }
-
-    pub fn render_client_window(
-        &mut self,
-        ui: &mut egui::Ui,
-        idx: usize,
-        started: rustudio_core::time::Instant,
-        dt: f32,
-    ) {
-        self.render_client_window_opts(ui, idx, started, dt, true, false);
-    }
-
-    /// Renders one Client window with explicit `window_focused` and `in_app`
-    /// flags. In `in_app` mode, focus is tracked per `egui::Window` inside the
-    /// main app and root viewport presents are never skipped.
-    pub fn render_client_window_opts(
-        &mut self,
-        ui: &mut egui::Ui,
-        idx: usize,
-        started: rustudio_core::time::Instant,
-        dt: f32,
-        window_focused: bool,
-        in_app: bool,
-    ) {
-        use egui::viewport::CursorGrab;
-        use egui::ViewportCommand as V;
-
-        let rect = ui.available_rect_before_wrap();
-        if rect.width() < 2.0 || rect.height() < 2.0 {
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
-        let focused = window_focused && ctx.input(|i| i.focused);
-        let pointer_delta = ctx.input(|i| i.pointer.delta());
-        let wheel = wheel_events(&ctx);
-
-        // 1. Capture window keyboard, mouse lock, and scroll wheel for this Client.
-        let (slot, client_cam, lock_center_held, now, core_scripts, flashes, kicked, full_quality) = {
-            let Some(s) = self.play.as_mut() else { return };
-            let now = s.time;
-            let Some(win) = s.client_windows.get_mut(idx) else { return };
-            win.viewport_rect = rect;
-
-            if focused {
-                // Read egui_wants_keyboard_input() BEFORE ctx.input() —
-                // ctx.input() holds the Context write lock and calling another
-                // Context reader inside its closure deadlocks on parking_lot::RwLock!
-                let egui_wants_kb = ctx.egui_wants_keyboard_input();
-                ctx.input(|i| {
-                    win.phys.ingest_events(&i.raw.events);
-                    if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
-                        win.pending_active = true;
-                    }
-                    if !egui_wants_kb && win.gui.focus.is_none() {
-                        for e in &i.raw.events {
-                            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
-                                if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                    win.pending_key_taps.push((*key, modifiers.shift));
-                                }
-                            }
-                        }
-                    }
-                });
-                let textbox = win.gui.focus.is_some();
-                win.pending_keyboard = Some(crate::play::PlayKeyboard::read(&ctx, textbox, false, false));
-                // Keep Tab for the game (leaderboard) unless a TextBox or egui widget owns keyboard.
-                if !textbox && !egui_wants_kb {
-                    ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                    });
-                }
-            } else {
-                win.phys.clear();
-                win.pending_keyboard = None;
-            }
-
-            // Mouse grab & cursor visibility scoped to THIS Client window.
-            let mut behavior = win.mouse_behavior;
-            let icon = win.mouse_icon;
-            if behavior != 0
-                && !ctx.input(|i| i.pointer.secondary_down())
-                && rustudio_engine::gui_modal::modal_shown(&win.doc, &win.gui.layout)
-            {
-                behavior = 0;
-            }
-            let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
-            if !focused {
-                win.grab_use_confined = !rustudio_engine::mouse_lock::platform_locks();
-                if let Some(g) = win.game_grab.take() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    for c in rustudio_engine::mouse_lock::release(g.start, g.confined) {
-                        match c {
-                            rustudio_engine::mouse_lock::Cmd::Release => ctx.send_viewport_cmd(V::CursorGrab(CursorGrab::None)),
-                            rustudio_engine::mouse_lock::Cmd::MoveTo(p) => ctx.send_viewport_cmd(V::CursorPosition(p)),
-                        }
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = g;
-                        web_set_pointer_lock(win.client_id, false);
-                    }
-                }
-                if std::mem::take(&mut win.cursor_hidden) {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    ctx.send_viewport_cmd(V::CursorVisible(true));
-                    #[cfg(target_arch = "wasm32")]
-                    rustudio_core::studio_vfs::set_cursor_visible(true);
-                }
-            } else {
-                // In-app windows only initiate cursor grab while the pointer is
-                // hovering this window's 3D viewport (never over title bars,
-                // other windows, or the Studio top bar). Allow an active RMB
-                // drag on this viewport so fast drags don't miss the 1-frame
-                // MouseBehavior round-trip.
-                let begin = if !in_app && behavior == 1 {
-                    inside
-                } else {
-                    resp.hovered() || (behavior == 2 && resp.dragged_by(PointerButton::Secondary))
-                };
-                let want = behavior != 0 && (begin || win.game_grab.is_some());
-                if want && win.game_grab.is_none() {
-                    let start = ctx
-                        .input(|i| i.pointer.latest_pos())
-                        .or(resp.hover_pos())
-                        .unwrap_or(rect.center());
-                    let confined = win.grab_use_confined;
-                    win.game_grab = Some(LookGrab { start, confined, frames: 0, moving: 0 });
-                    #[cfg(not(target_arch = "wasm32"))]
-                    ctx.send_viewport_cmd(V::CursorGrab(if confined {
-                        CursorGrab::Confined
-                    } else {
-                        CursorGrab::Locked
-                    }));
-                } else if !want {
-                    if let Some(g) = win.game_grab.take() {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        for c in rustudio_engine::mouse_lock::release(g.start, g.confined) {
-                            match c {
-                                rustudio_engine::mouse_lock::Cmd::Release => ctx.send_viewport_cmd(V::CursorGrab(CursorGrab::None)),
-                                rustudio_engine::mouse_lock::Cmd::MoveTo(p) => ctx.send_viewport_cmd(V::CursorPosition(p)),
-                            }
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let _ = g;
-                            web_set_pointer_lock(win.client_id, false);
-                        }
-                    }
-                }
-                let grabbed = win.game_grab.is_some();
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let want_lock = grabbed && rustudio_core::rustudio_settings::pointer_lock();
-                    web_set_pointer_lock(win.client_id, want_lock);
-                }
-                let mut fallback = false;
-                if let Some(g) = win.game_grab.as_mut() {
-                    g.frames += 1;
-                    if !g.confined
-                        && g.frames > 3
-                        && rustudio_engine::mouse_lock::may_fall_back(rustudio_engine::mouse_lock::platform_locks())
-                    {
-                        g.moving = if pointer_delta.length() > 24.0 { g.moving + 1 } else { 0 };
-                        if g.moving >= 3 {
-                            g.confined = true;
-                            fallback = true;
-                        }
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(at) = rustudio_engine::mouse_lock::hold_at(g.start, g.confined) {
-                        ctx.send_viewport_cmd(V::CursorPosition(at));
-                    }
-                }
-                if fallback {
-                    win.grab_use_confined = true;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    ctx.send_viewport_cmd(V::CursorGrab(CursorGrab::Confined));
-                }
-                let hidden = !icon || (grabbed && behavior == 1);
-                if hidden != win.cursor_hidden {
-                    win.cursor_hidden = hidden;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    ctx.send_viewport_cmd(V::CursorVisible(!hidden));
-                    #[cfg(target_arch = "wasm32")]
-                    if !hidden || rustudio_core::rustudio_settings::pointer_lock() || !icon {
-                        rustudio_core::studio_vfs::set_cursor_visible(!hidden);
-                    }
-                }
-                let pointer_moved = ctx.input(|i| {
-                    i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)))
-                });
-                let first = win.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
-                let d = if grabbed && first {
-                    Vec2::ZERO
-                } else if grabbed {
-                    raw_mouse_delta(&ctx).unwrap_or(if pointer_moved { pointer_delta } else { Vec2::ZERO })
-                } else {
-                    Vec2::ZERO
-                };
-                let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
-                let hover_pos = resp.hover_pos();
-                let wheel_sunk = hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
-                let move_sunk = win.gui.pointer_over_sink();
-                let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
-                win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
-                if moved || d != Vec2::ZERO {
-                    win.pending_mouse_moved = true;
-                    win.pending_mouse_move_processed |= move_sunk;
-                }
-                if (resp.hovered() || grabbed) && !wheel.is_empty() {
-                    win.pending_wheel.extend_from_slice(&wheel);
-                    win.pending_wheel_processed |= wheel_sunk;
-                }
-            }
-
-            let lock_center_held = win.game_grab.is_some() && win.mouse_behavior == 1;
-            (
-                win.client_id,
-                win.cam.clone(),
-                lock_center_held,
-                now,
-                win.core_scripts_active,
-                win.flashes.clone(),
-                win.kicked.clone(),
-                win.full_quality,
-            )
-        };
-
-        // 2. Render 3D scene from this Client's camera into its own display slot.
-        // The focused Client window (or any Client pinned to Full Quality) renders
-        // every frame at full quality; unfocused Client windows render at lightweight
-        // 1x quality on a time-based ~24 Hz cadence (at most one background 3D
-        // viewport per frame) and skip both GUI rebuild and swapchain present on
-        // unchanged in-between frames (in dedicated single-tab OS windows) so
-        // multi-client sessions stay smooth at 60–144+ FPS.
-        const BG_VIEWPORT_INTERVAL_S: f32 = 1.0 / 24.0;
-        let hi_q = focused || full_quality;
-        let saved_cam = std::mem::replace(&mut self.cam, client_cam);
-        let cached_tex = self.renderer.as_ref().and_then(|r| r.extra_viewport_texture(slot));
-        let frame_no = self.frame_no;
-        let render_3d = if hi_q || cached_tex.is_none() {
-            if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                win.bg_render_accum_s = 0.0;
-            }
-            true
-        } else {
-            self.play.as_mut().map_or(false, |s| {
-                let Some(win) = s.client_windows.get_mut(idx) else { return false };
-                win.bg_render_accum_s = (win.bg_render_accum_s + dt.clamp(0.0, 0.25)).min(0.25);
-                if win.bg_render_accum_s >= BG_VIEWPORT_INTERVAL_S && s.bg_3d_rendered_frame != frame_no {
-                    win.bg_render_accum_s = 0.0;
-                    s.bg_3d_rendered_frame = frame_no;
-                    true
-                } else {
-                    false
-                }
-            })
-        };
-        let ppp = ctx.pixels_per_point();
-        let px_size = [
-            (rect.width() * ppp).round().max(1.0) as u32,
-            (rect.height() * ppp).round().max(1.0) as u32,
-        ];
-        let has_pointer_or_events = resp.hovered()
-            || ctx.input(|i| !i.raw.events.is_empty());
-        let inspect_open = self.show_core_gui && rustudio_engine::gui::share().inspect.is_some();
-        let can_skip_present = !in_app
-            && !hi_q
-            && !render_3d
-            && cached_tex.is_some()
-            && flashes.is_empty()
-            && kicked.is_none()
-            && !inspect_open
-            && !has_pointer_or_events
-            && self
-                .play
-                .as_ref()
-                .and_then(|s| s.client_windows.get(idx))
-                .is_some_and(|w| {
-                    w.painted_frames >= 3
-                        && w.last_paint_size == px_size
-                        && (w.last_paint_ppp - ppp).abs() < 1e-4
-                        && w.game_grab.is_none()
-                });
-        if can_skip_present {
-            if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                win.effects_accum_dt = (win.effects_accum_dt + self.fixed_dt.unwrap_or(dt))
-                    .min(rustudio_core::mech::FX_DT_MAX);
-            }
-            self.cam = saved_cam;
-            #[cfg(not(target_arch = "wasm32"))]
-            egui_wgpu::prewarm::skip_viewport_present(ctx.viewport_id());
-            return;
-        }
-        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            if win.last_paint_size != px_size || (win.last_paint_ppp - ppp).abs() >= 1e-4 {
-                win.last_paint_size = px_size;
-                win.last_paint_ppp = ppp;
-                win.painted_frames = 1;
-            } else {
-                win.painted_frames = win.painted_frames.saturating_add(1);
-            }
-        }
-        let quality = if hi_q {
-            self.quality_profile()
-        } else {
-            Some(rustudio_render::quality::Profile::at(3))
-        };
-        let mut extra_active = false;
-        let (tex, wire_texts) = if render_3d {
-            let _s3d = rustudio_core::bench::scope("client_win_3d");
-            // Keep shared Terrain chunks streaming around this Client's camera
-            // even when Server's Tab::Viewport is hidden behind a docked Client tab.
-            if self.terrain_drawn.is_none() || self.scene.terrain_dirty {
-                self.scene.sync(&mut self.doc);
-                if std::mem::take(&mut self.scene.terrain_dirty) {
-                    self.sync_terrain();
-                }
-            }
-            let terrain_more = self.sync_terrain_stream();
-            self.sync_terrain_params();
-            let grass_more = self.sync_terrain_grass();
-            if terrain_more || grass_more {
-                ctx.request_repaint();
-            }
-            // Flush any in-flight render-thread submit from the previous window
-            // before swapping scene buffers or updating GPU uniforms.
-            rustudio_render::render_thread::wait();
-            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                // Swap in this Client window's persistent Target/TextureId/PostFxTargets
-                // AND its own per-Client 3D scene items/StaticLayout.
-                r.begin_extra_viewport(&rs.device, slot);
-                extra_active = true;
-            }
-            let swapped = self.swap_client_window_scene(idx);
-            if swapped {
-                // Sync this Client's own Document (`win.doc`) so client-only parts,
-                // LocalScript visibility/movement (`Transparency = 1`, `LocalTransparencyModifier`,
-                // `ClientParts`, moving client objects), and per-client Lighting/Clouds render
-                // accurately instead of showing the Server DataModel's 3D scene.
-                self.scene.sync(&mut self.doc);
-                self.sync_draws();
-                self.scene.terrain_dirty = false;
-            }
-            let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
-            let lines: Vec<LineVertex> = wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }).collect();
-            let ppp = capped_render_ppp(
-                ctx.pixels_per_point(),
-                ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
-                mobile_render_dpr_cap(),
-            );
-            let scale = rustudio_core::rustudio_settings::performance_value("resolution")
-                .parse::<f32>()
-                .unwrap_or(100.0)
-                / 100.0;
-            let res_scale = if hi_q { scale } else { (scale * 0.75).clamp(0.5, 0.75) };
-            let size = [
-                (rect.width() * ppp * res_scale).round().max(1.0) as u32,
-                (rect.height() * ppp * res_scale).round().max(1.0) as u32,
-            ];
-            let (globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality);
-            let clouds = quality
-                .is_none_or(|p| p.clouds())
-                .then(|| rustudio_render::clouds::look(&self.doc))
-                .flatten();
-            let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
-                (Some(r), Some(rs)) => {
-                    if !hi_q {
-                        r.set_preserve_shadow_cache(true);
-                    }
-                    r.render(
-                        rs,
-                        size,
-                        &Frame {
-                            globals,
-                            postfx,
-                            quality,
-                            cull_view_proj: self.cam.view_proj(rect),
-                            fov_y: self.cam.fov_deg.to_radians(),
-                            lights: &lights,
-                            shadows,
-                            immediate_shadows: false,
-                            sun_cascades,
-                            lines: &lines,
-                            sky: self.cam.ortho.is_none(),
-                            water: rustudio_render::water::WaterLook {
-                                time: rustudio_core::sim_clock::since(started).as_secs_f32(),
-                                ..self.water_waves
-                            },
-                            clouds,
-                            probe: None,
-                        },
-                    )
-                }
-                _ => None,
-            };
-            if swapped {
-                self.swap_client_window_scene(idx);
-            }
-            (tex, wire_texts)
-        } else {
-            (cached_tex, Vec::new())
-        };
-        match tex {
-            Some(id) => {
-                painter.image(
-                    id,
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            None => {
-                painter.rect_filled(rect, 0.0, theme::bg());
-            }
-        }
-        for (p, text, font_size, c) in wire_texts {
-            if let Some(at) = self.cam.project(rect, p) {
-                let col = Color32::from_rgba_unmultiplied(
-                    (c[0].clamp(0.0, 1.0) * 255.0) as u8,
-                    (c[1].clamp(0.0, 1.0) * 255.0) as u8,
-                    (c[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    (c[3] * 255.0) as u8,
-                );
-                painter.text(at, egui::Align2::LEFT_BOTTOM, text, egui::FontId::monospace(font_size), col);
-            }
-        }
-
-        // 3. Draw this Client's ScreenGuis / CoreGui / BillboardGuis / SurfaceGuis & handle GUI input.
-        let prev_scene = {
-            let mut sh = rustudio_engine::gui::share();
-            std::mem::replace(&mut sh.scene, tex.map(|id| (id, rect)))
-        };
-        let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-        let gui_took = {
-            let _sgui = rustudio_core::bench::scope("client_win_gui");
-            let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
-            let show_core_gui = *show_core_gui;
-            let mut took = false;
-            if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                win.gui.world_batches.clear();
-                win.gui.begin_vram_frame();
-                win.gui.pointer_override = lock_center_held.then(|| rect.center());
-                win.gui.device = None;
-                win.gui.pointer_map = None;
-                win.gui.touch_id = None;
-                win.gui.hide_core_gui = !show_core_gui;
-                win.gui.topbar_chat = Some(win.chat_on);
-                win.gui.topbar_inset = win.topbar_inset;
-                if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
-                    win.gui.sync_roots(&mut win.doc);
-                    win.gui.draw(
-                        &ctx,
-                        &painter,
-                        rustudio_engine::gui::DrawIn {
-                            render_state: render_state.as_ref(),
-                            doc: &win.doc,
-                            cam: &win.cam,
-                            rect,
-                            store: assets,
-                            doc_dir: doc_dir.as_deref(),
-                            playing: true,
-                            fixed_step: fixed_dt.is_some(),
-                            roots: rustudio_engine::gui::Roots::View,
-                        },
-                    );
-                    let (image, at) = if lock_center_held {
-                        (
-                            rustudio_engine::mouse_lock::locked_icon(win.mouse_icon, win.cursor_image.as_deref()),
-                            Some(rect.center()),
-                        )
-                    } else {
-                        (
-                            (win.mouse_icon && win.game_grab.is_none())
-                                .then(|| win.cursor_image.clone())
-                                .flatten(),
-                            ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
-                        )
-                    };
-                    if let (Some(id), Some(at)) = (image, at) {
-                        if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                            && !lock_center_held
-                        {
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        }
-                    }
-                }
-                if focused {
-                    took = win.gui.input(&ctx, &resp, rect);
-                    if win.gui.wheel_sunk() {
-                        win.pending_wheel_processed = true;
-                    }
-                    win.gui.keyboard(&ctx, &win.doc);
-                    win.gui.navigate(&ctx, &win.doc);
-                }
-                win.pending_gui_events.append(&mut win.gui.events);
-                if win.gui.take_layout_change() {
-                    win.pending_gui_layout = win.gui.layout.clone();
-                    win.pending_gui_layout_changed = true;
-                }
-            }
-            took
-        };
-        rustudio_engine::gui::share().scene = prev_scene;
-
-        // 4. Finish this Client's 3D pass (world GUIs + per-window particles +
-        //    postfx, plus forcefields/highlights on the focused Client) and
-        //    restore the Main window's render target.
-        let fx_step_dt = self.fixed_dt.unwrap_or(dt);
-        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            win.effects_accum_dt = (win.effects_accum_dt + fx_step_dt).min(rustudio_core::mech::FX_DT_MAX);
-        }
-        if render_3d {
-            let _sfx = rustudio_core::bench::scope("client_win_fx");
-            if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
-                let Game { cam, assets, play, gui, lighting, .. } = self;
-                if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                    let fx_dt = std::mem::take(&mut win.effects_accum_dt);
-                    let glass = if win.effects.is_empty() { Vec::new() } else { win.effects.glass(&win.scene, cam) };
-                    let _ = win.effects.frame(rustudio_render::effects::FrameIn {
-                        doc: &mut win.doc,
-                        cam,
-                        rect,
-                        dt: fx_dt,
-                        quality,
-                        texture: &mut |id| gui.fx_texture(&ctx, assets, doc_dir.as_deref(), id),
-                        light: &lighting.fx,
-                        glass: &glass,
-                        server: None,
-                    });
-                }
-            }
-            let swapped_fx = self.swap_client_window_scene(idx);
-            let ff = if hi_q { self.forcefield_draws() } else { Vec::new() };
-            if hi_q && !ff.is_empty() {
-                self.forcefield_clock += fx_step_dt.clamp(0.0, 0.1);
-            }
-            let hl = if hi_q { self.highlight_draws() } else { Vec::new() };
-            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
-            if swapped_fx {
-                self.swap_client_window_scene(idx);
-            }
-            let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
-            if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
-                let empty_batches = Vec::new();
-                let (world_batches, fx) = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                    Some(w) => (&w.gui.world_batches, w.effects.drawn()),
-                    None => (&empty_batches, None),
-                };
-                r.draw_world_gui(rs, ctx.font_texture_update(), world_batches, fx, curve);
-                if !ff.is_empty() {
-                    r.draw_forcefields(
-                        rs,
-                        &ff,
-                        cam.pos,
-                        cam.right(),
-                        cam.up(),
-                        mech::NEAR,
-                        *forcefield_clock,
-                    );
-                }
-                r.finish_frame(rs);
-                if !hl.is_empty() {
-                    r.draw_highlights(rs, &hl);
-                }
-                if extra_active {
-                    r.end_extra_viewport(slot);
-                }
-            }
-        }
-
-        // 5. Kick banner & InspectMenu over this Client's viewport (3D Explosion visuals render in effects.rs).
-        let _ = (flashes, now);
-        if let Some(msg) = kicked {
-            crate::play::game::draw_kicked(&painter, rect, &msg);
-        }
-        if inspect_open {
-            self.inspect_menu(ui, rect);
-        }
-
-        // 6. Pointer ray, ClickDetector clicks, world mouse buttons, and hotbar keys for this Client.
-        let pointer = rustudio_engine::mouse_lock::game_pointer(lock_center_held, rect, resp.hover_pos()).map(|p| {
-            let ray = self.cam.ray(rect, p);
-            crate::play::game::Pointer {
-                origin: ray.origin,
-                dir: ray.dir,
-                hit: None,
-                click: None,
-                xy: [p.x - rect.left(), p.y - rect.top()],
-                view: [rect.width(), rect.height()],
-                side: rustudio_engine::runtime::Side::Client,
-            }
-        });
-        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            let over_gui = gui_took || win.gui.pointer_over_sink();
-            if focused {
-                win.pending_input.pointer = pointer;
-                if let Some(p) = pointer.filter(|_| !over_gui) {
-                    for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                        if resp.clicked_by(btn) {
-                            win.pending_input.ray_clicks.push((p, id));
-                        }
-                    }
-                }
-                ctx.input(|i| {
-                    for e in &i.events {
-                        if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                            let b = match button {
-                                PointerButton::Primary => 1u8,
-                                PointerButton::Secondary => 2u8,
-                                _ => continue,
-                            };
-                            let was_held = win.world_mouse.is_held(b);
-                            let grabbed_here = win.game_grab.is_some();
-                            let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
-                            if resp.hovered() || grabbed_here || (!*pressed && was_held) {
-                                win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
-                            }
-                            if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
-                                win.pending_input.buttons.push((b, *pressed));
-                            }
-                        }
-                    }
-                    for (button, b) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                        if (!i.focused || !i.pointer.button_down(button))
-                            && win.world_mouse.event(b, false, false)
-                        {
-                            win.pending_input.buttons.push((b, false));
-                            win.pending_uis_mouse.push((b, false, true));
-                        }
-                    }
-                });
-                if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {
-                    use egui::Key::*;
-                    let keys = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
-                    for &(k, _) in &win.pending_key_taps {
-                        if let Some(slot_idx) = keys.iter().position(|&cand| cand == k) {
-                            win.pending_input.slots.push(slot_idx);
-                        } else if k == Backspace {
-                            win.pending_input.drop_tool = true;
-                        }
-                    }
-                }
-                if win.clickable && !over_gui && !lock_center_held {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-            } else {
-                for b in [1u8, 2u8] {
-                    if win.world_mouse.event(b, false, false) {
-                        win.pending_input.buttons.push((b, false));
-                        win.pending_uis_mouse.push((b, false, true));
-                    }
-                }
-            }
-        }
-
-        // Restore Main (Server) window camera.
-        self.cam = saved_cam;
     }
 }
 
@@ -5869,473 +4449,709 @@ fn pack_surface_maps(
     packed
 }
 
-#[cfg(test)]
-mod sky_turn_tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn png(rgb: [u8; 3]) -> std::sync::Arc<Vec<u8>> {
-        let img = image::RgbaImage::from_fn(16, 16, |x, y| {
-            image::Rgba([rgb[0].wrapping_add(x as u8 * 8), rgb[1].wrapping_add(y as u8 * 8), rgb[2], 255])
-        });
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-        std::sync::Arc::new(out.into_inner())
+/// Masks the 4 sharp 90-degree corners of `screen` with opaque bezel corner wedges
+/// so the simulated display renders with crisp rounded screen corners.
+fn paint_rounded_screen_corner_masks(
+    painter: &egui::Painter,
+    screen: Rect,
+    radius: f32,
+    color: Color32,
+) {
+    let r = radius
+        .min(screen.width() * 0.45)
+        .min(screen.height() * 0.45);
+    if r <= 0.5 {
+        return;
     }
-
-    fn faces() -> Vec<std::sync::Arc<Vec<u8>>> {
-        [[200, 0, 0], [0, 200, 0], [0, 0, 200], [200, 200, 0], [0, 200, 200], [200, 0, 200]]
-            .into_iter()
-            .map(png)
-            .collect()
-    }
-
-    /// A sky re-turned from the kept faces is the sky prepared from the
-    /// files at that orientation (the kept faces stay unturned).
-    #[test]
-    fn re_turning_the_kept_faces_matches_a_fresh_sky() {
-        let bytes = faces();
-        let (base, at, first) = prepare_sky(&bytes, Vec3::new(0.0, 10.0, 0.0)).unwrap();
-        assert_eq!(at, Vec3::new(0.0, 10.0, 0.0));
-        let to = Vec3::new(0.0, 37.5, 5.0);
-        let (_, _, fresh) = prepare_sky(&bytes, to).unwrap();
-        let again = turn_sky(&base, to);
-        assert_eq!(again.0, fresh.0);
-        assert!(again.1 == fresh.1, "re-turned cube differs from a fresh one");
-        assert_eq!(again.2, fresh.2);
-        assert!(first.1 != again.1, "the orientation changed nothing");
-        assert_eq!(*base, sky_faces_of(&bytes).unwrap());
-    }
-
-    /// One turn at a time, none while the orientation is the drawn one, and
-    /// a sky turning every frame re-turns at most every SKY_TURN_EVERY_S.
-    #[test]
-    fn a_turning_sky_is_re_turned_at_a_bounded_rate() {
-        let a = Vec3::ZERO;
-        let b = Vec3::new(0.0, 0.005, 0.0);
-        let long = Some(Duration::from_secs_f32(SKY_TURN_EVERY_S));
-        assert!(!sky_turn_due(a, a, false, long));
-        assert!(sky_turn_due(a, b, false, long));
-        assert!(sky_turn_due(a, b, false, None));
-        assert!(!sky_turn_due(a, b, true, long));
-        assert!(!sky_turn_due(a, b, false, Some(Duration::from_millis(16))));
-        // 60 frames a second for 10 s, a turn taking 0.2 s.
-        let (mut shown, mut job_end, mut last, mut turns) = (Vec3::ZERO, None::<f32>, None::<f32>, 0);
-        for frame in 0..600 {
-            let t = frame as f32 / 60.0;
-            if job_end.is_some_and(|e| t >= e) {
-                job_end = None;
-            }
-            let want = Vec3::new(0.0, 0.3 * t, 0.0);
-            if sky_turn_due(shown, want, job_end.is_some(), last.map(|l| Duration::from_secs_f32(t - l))) {
-                shown = want;
-                last = Some(t);
-                job_end = Some(t + 0.2);
-                turns += 1;
-            }
+    const STEPS: usize = 12;
+    let mut mesh = egui::epaint::Mesh::default();
+    let pad = 0.5;
+    let corners = [
+        // Top-left
+        (
+            Pos2::new(screen.left() - pad, screen.top() - pad),
+            Pos2::new(screen.left() + r, screen.top() + r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        // Top-right
+        (
+            Pos2::new(screen.right() + pad, screen.top() - pad),
+            Pos2::new(screen.right() - r, screen.top() + r),
+            1.5 * std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+        ),
+        // Bottom-right
+        (
+            Pos2::new(screen.right() + pad, screen.bottom() + pad),
+            Pos2::new(screen.right() - r, screen.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        // Bottom-left
+        (
+            Pos2::new(screen.left() - pad, screen.bottom() + pad),
+            Pos2::new(screen.left() + r, screen.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    for (sharp_corner, center, a0, a1) in corners {
+        let corner_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(sharp_corner, color);
+        let arc_start = mesh.vertices.len() as u32;
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let a = a0 + (a1 - a0) * t;
+            let p = Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r);
+            mesh.colored_vertex(p, color);
         }
-        assert!((18..=21).contains(&turns), "{turns} turns in 10 s");
-    }
-
-    /// Flat water's mesh and the camera fog must cross the same level,
-    /// including a partially filled top voxel at a negative elevation.
-    #[test]
-    fn terrain_water_surface_matches_camera_fog() {
-        use rustudio_core::terrain::{self, Voxels};
-        for (row, occupancy) in [(0, 1.0), (-2, 0.5), (0, 0.62)] {
-            let mut voxels = Voxels::empty();
-            for x in 0..4 {
-                for z in 0..4 {
-                    voxels.set([x, row - 1, z], terrain::WATER, 1.0);
-                    voxels.set([x, row, z], terrain::WATER, occupancy);
-                }
-            }
-            let expected = (row as f32 + voxels.water(1, row, 1)) * terrain::VOXEL;
-            let top = terrain::build_water_meshes(&voxels).iter()
-                .flat_map(|m| m.positions.iter().map(|p| p[1]))
-                .fold(f32::NEG_INFINITY, f32::max);
-            assert!((top - expected).abs() < 1e-4, "mesh={top}, water={expected}");
-            assert!(voxels.under_drawn_water([8.0, top - 0.1, 8.0]));
-            assert!(!voxels.under_drawn_water([8.0, top + 0.1, 8.0]));
+        for i in 0..(STEPS as u32) {
+            mesh.add_triangle(corner_idx, arc_start + i, arc_start + i + 1);
         }
     }
-
-    /// A full scene rebuild on the same `Document` (e.g. `mark_all()` or
-    /// `Reader::Scene` falling behind while hidden on another workspace) calls
-    /// `renderer.clear_items()`, which wipes the terrain water item. `sync_terrain`
-    /// must re-upload water even though `doc.id`, `terrain`, and voxels match.
-    #[test]
-    fn terrain_water_survives_full_scene_rebuild_on_same_doc() {
-        let instance = egui_wgpu::wgpu::Instance::default();
-        let Some(adapter) = rustudio_render::gpu_caps::block_on(
-            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
-        )
-        .ok() else {
-            return;
-        };
-        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
-        let desc = egui_wgpu::wgpu::DeviceDescriptor {
-            required_limits: limits,
-            required_features: adapter.features()
-                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            ..Default::default()
-        };
-        let (device, queue) =
-            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
-        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
-        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
-        let rs = egui_wgpu::RenderState {
-            adapter,
-            available_adapters: Vec::new(),
-            instance,
-            device: device.clone(),
-            queue,
-            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-                &device,
-                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-                Default::default(),
-            ))),
-            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
-        };
-
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let ws = doc.workspace().expect("Workspace");
-        let terrain = doc
-            .find_child(ws, "Terrain")
-            .unwrap_or_else(|| doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Terrain")));
-        let mut voxels = rustudio_core::terrain::Voxels::empty();
-        for x in 0..4 {
-            for z in 0..4 {
-                voxels.set([x, 0, z], rustudio_core::terrain::WATER, 1.0);
-            }
-        }
-        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
-            rbx_dom_weak::ustr("SmoothGrid"),
-            Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(voxels.encode())),
-        );
-
-        let mut game = Game::new(Some(rs));
-        game.doc = doc;
-        game.renderer = Some(Box::new(renderer));
-        let ctx = egui::Context::default();
-
-        game.scene.sync(&mut game.doc);
-        game.sync_view_draws(&ctx);
-        assert!(
-            game.renderer
-                .as_ref()
-                .unwrap()
-                .terrain_water_chunk_count()
-                > 0,
-            "initial sync should upload chunked terrain water"
-        );
-
-        // A full water voxel row ends at y=4. The uploaded chunked water mesh
-        // must retain that world-space top, not y=2 (a second WATER_RAY_DROP).
-        let assert_water_height = |game: &Game| {
-            let renderer = game.renderer.as_ref().unwrap();
-            assert!(renderer.terrain_water_chunk_count() > 0);
-            let (_, hi) = renderer.terrain_water_bounds().expect("water bounds");
-            let top = hi.y;
-            assert!((top - 4.0).abs() < 1e-4, "uploaded water top: {top}");
-            assert!(voxels.under_drawn_water([8.0, top - 0.1, 8.0]));
-            assert!(!voxels.under_drawn_water([8.0, top + 0.1, 8.0]));
-        };
-        assert_water_height(&game);
-
-        // Simulate Reader::Scene falling behind JOURNAL_READER_LAG while hidden.
-        game.doc.mark_all();
-        game.scene.sync(&mut game.doc);
-        game.sync_view_draws(&ctx);
-        assert!(
-            game.renderer
-                .as_ref()
-                .unwrap()
-                .terrain_water_chunk_count()
-                > 0,
-            "terrain water must survive a full scene rebuild on the same document"
-        );
-        assert_water_height(&game);
-    }
-
-    /// A part whose redraw the frame's draw budget put off
-    /// (`DrawCache::put_off`) is drawn where its part is now: a walking
-    /// character's limbs, re-read as they moved, were drawn where they had
-    /// been while the rest of the body went on.
-    #[test]
-    fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
-        let instance = egui_wgpu::wgpu::Instance::default();
-        let Some(adapter) = rustudio_render::gpu_caps::block_on(
-            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
-        )
-        .ok() else {
-            return;
-        };
-        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
-        let desc = egui_wgpu::wgpu::DeviceDescriptor {
-            required_limits: limits,
-            required_features: adapter.features()
-                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            ..Default::default()
-        };
-        let (device, queue) =
-            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
-        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
-        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
-        let rs = egui_wgpu::RenderState {
-            adapter,
-            available_adapters: Vec::new(),
-            instance,
-            device: device.clone(),
-            queue,
-            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-                &device,
-                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-                Default::default(),
-            ))),
-            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
-        };
-        let at = |x: f32| {
-            Variant::CFrame(Xform { pos: glam::Vec3::new(x, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe())
-        };
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let ws = doc.workspace().expect("Workspace");
-        let limb = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("LeftLowerLeg").with_property("CFrame", at(0.0)));
-        let mut game = Game::new(Some(rs));
-        game.doc = doc;
-        game.renderer = Some(Box::new(renderer));
-        let ctx = egui::Context::default();
-        game.scene.sync(&mut game.doc);
-        game.sync_view_draws(&ctx);
-        let drawn_x = |game: &Game| {
-            game.renderer.as_ref().unwrap().item_draws(limb).and_then(|d| d.first()).map(|d| d.xf.pos.x).expect("drawn")
-        };
-        assert!(drawn_x(&game).abs() < 1e-4);
-
-        // A frame re-reads the limb (a property besides its CFrame changed)
-        // as it moves 4 studs, and the budget puts its redraw off.
-        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 1.0)));
-        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("CFrame"), at(4.0));
-        game.scene.sync(&mut game.doc);
-        assert!(game.scene.take_changes().changed.contains(&limb));
-        let put_off = game.draw_cache.put_off(glam::Vec3::new(4.0, 5.0, 0.0), limb);
-        game.draw_cache.follow(&[put_off], &game.scene, game.renderer.as_mut().unwrap());
-        assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
-    }
-
-    /// Solid terrain and water chunks must stream only the chunks nearest to the
-    /// camera within the configured chunk/byte budget and evict distant chunks
-    /// when the camera moves across a multi-chunk world.
-    #[test]
-    fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
-        let instance = egui_wgpu::wgpu::Instance::default();
-        let Some(adapter) = rustudio_render::gpu_caps::block_on(
-            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
-        )
-        .ok() else {
-            return;
-        };
-        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
-        let desc = egui_wgpu::wgpu::DeviceDescriptor {
-            required_limits: limits,
-            required_features: adapter.features()
-                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            ..Default::default()
-        };
-        let (device, queue) =
-            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
-        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
-        let mut renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
-        let tiny_budget = rustudio_render::terrain_stream::StreamBudget {
-            max_chunks: 4,
-            max_bytes: 64 * 1024 * 1024,
-            first_frame_batch: 4,
-            per_frame_batch: 4,
-            eager_small_limit: 2,
-        };
-        renderer.terrain_stream.solid.set_budget(tiny_budget);
-        renderer.terrain_stream.water.set_budget(tiny_budget);
-
-        let rs = egui_wgpu::RenderState {
-            adapter,
-            available_adapters: Vec::new(),
-            instance,
-            device: device.clone(),
-            queue,
-            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-                &device,
-                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-                Default::default(),
-            ))),
-            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
-        };
-
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let ws = doc.workspace().expect("Workspace");
-        let terrain = doc
-            .find_child(ws, "Terrain")
-            .unwrap_or_else(|| doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Terrain")));
-
-        // 10 separated chunks along +X (each with both solid grass and water).
-        let mut voxels = rustudio_core::terrain::Voxels::empty();
-        for cx in 0..10i32 {
-            let bx = cx * 32 + 4;
-            for dx in 0..4 {
-                for dz in 0..4 {
-                    voxels.set([bx + dx, 0, 4 + dz], 2, 1.0);
-                    voxels.set([bx + dx, 0, 12 + dz], rustudio_core::terrain::WATER, 1.0);
-                }
-            }
-        }
-        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
-            rbx_dom_weak::ustr("SmoothGrid"),
-            Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(voxels.encode())),
-        );
-
-        let mut game = Game::new(Some(rs));
-        game.doc = doc;
-        game.renderer = Some(Box::new(renderer));
-        game.fixed_dt = Some(1.0 / 60.0);
-        game.cam.pos = Vec3::new(32.0, 20.0, 32.0);
-        let ctx = egui::Context::default();
-
-        game.scene.sync(&mut game.doc);
-        game.sync_view_draws(&ctx);
-        {
-            let r = game.renderer.as_ref().unwrap();
-            assert!(r.terrain_chunk_count() <= 4 && r.terrain_chunk_count() > 0);
-            assert!(r.terrain_water_chunk_count() <= 4 && r.terrain_water_chunk_count() > 0);
-            assert!(r.terrain_stream.solid.is_resident(&[0, 0, 0]));
-            assert!(!r.terrain_stream.solid.is_resident(&[9, 0, 0]));
-            assert!(r.terrain_stream.water.is_resident(&[0, 0, 0]));
-            assert!(!r.terrain_stream.water.is_resident(&[9, 0, 0]));
-            let (_, hi) = r.terrain_water_bounds().expect("water bounds near origin");
-            assert!((hi.y - 4.0).abs() < 1e-4, "WATER_RAY_DROP parity: {hi:?}");
-        }
-
-        // Move camera to chunk [9, 0, 0]: origin chunks evict and far chunks stream in.
-        game.cam.pos = Vec3::new(9.0 * 128.0 + 32.0, 20.0, 32.0);
-        game.sync_view_draws(&ctx);
-        {
-            let r = game.renderer.as_ref().unwrap();
-            assert!(r.terrain_chunk_count() <= 4 && r.terrain_chunk_count() > 0);
-            assert!(r.terrain_water_chunk_count() <= 4 && r.terrain_water_chunk_count() > 0);
-            assert!(r.terrain_stream.solid.is_resident(&[9, 0, 0]));
-            assert!(!r.terrain_stream.solid.is_resident(&[0, 0, 0]));
-            assert!(r.terrain_stream.water.is_resident(&[9, 0, 0]));
-            assert!(!r.terrain_stream.water.is_resident(&[0, 0, 0]));
-        }
-    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Collapse multiple `TouchPhase::Move` samples for the same finger within a
-/// single UI frame (e.g. 120Hz iOS touch digitizer vs 44-60 FPS frames) into a
-/// single `Move` at the finger's latest position, preserving `Start`/`End`/`Cancel`
-/// ordering and interleaved multi-touch fingers.
-fn coalesce_touch_moves(
-    touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)>,
-) -> Vec<(egui::TouchId, egui::TouchPhase, Pos2)> {
-    let mut out: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = Vec::with_capacity(touches.len());
-    let mut last_move: std::collections::HashMap<u64, usize> =
-        std::collections::HashMap::new();
-    for (id, phase, pos) in touches {
-        if matches!(phase, egui::TouchPhase::Move) {
-            if let Some(&idx) = last_move.get(&id.0) {
-                out[idx].2 = pos;
-                continue;
-            }
-            last_move.insert(id.0, out.len());
-        } else {
-            last_move.remove(&id.0);
-        }
-        out.push((id, phase, pos));
-    }
-    out
+/// Paints a soft outer drop shadow around the hardware chassis.
+fn paint_chassis_shadow(painter: &egui::Painter, chassis: Rect, chassis_r: f32) {
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 68)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        chassis.expand(3.5),
+        chassis_r + 3.5,
+        egui::Stroke::new(6.0, Color32::from_rgba_unmultiplied(0, 0, 0, 28)),
+        egui::StrokeKind::Outside,
+    );
 }
 
-#[cfg(test)]
-mod decal_tests {
-    use super::*;
+/// Paints a subtle metallic hardware button nub on the outer chassis.
+fn paint_side_button(painter: &egui::Painter, rect: Rect) {
+    let r = (rect.width().min(rect.height()) * 0.45).max(1.0);
+    painter.rect_filled(rect, r, Color32::from_rgb(56, 61, 72));
+    painter.rect_stroke(
+        rect,
+        r,
+        egui::Stroke::new(0.75, Color32::from_rgba_unmultiplied(158, 170, 192, 120)),
+        egui::StrokeKind::Inside,
+    );
+}
 
-    /// A face's Decal / Texture quad is that face of the part's unit box,
-    /// corner for corner (so drawn with the part's transform it has the
-    /// face's own vertices and only the depth bias puts it in front, at any
-    /// distance from the origin), with the image where Studio puts it.
-    #[test]
-    fn decal_quad_is_the_face_itself() {
-        let normals = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z];
-        let uv = [glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::ONE, glam::Vec2::Y];
-        for (face, n) in normals.into_iter().enumerate() {
-            let corners = decal_face_corners(face as u32, n);
-            for (k, c) in corners.iter().enumerate() {
-                assert!(c.to_array().iter().all(|e| e.abs() == 0.5), "face {face}: {c} is not a box corner");
-                assert_eq!(c.dot(n), 0.5, "face {face}: {c} is off the face");
-                assert_eq!(rustudio_render::scene::decal_face_uv(face as u32, *c), uv[k], "face {face} corner {k}");
-            }
-            for i in 0..4 {
-                for j in i + 1..4 {
-                    assert_ne!(corners[i], corners[j], "face {face}: corners {i} and {j} meet");
-                }
-            }
-            // Front faces (wgpu's counter-clockwise) seen from outside: lit
-            // with the face's normal, not turned into the part.
-            for t in DECAL_QUAD.chunks(3) {
-                let [a, b, c] = [corners[t[0]], corners[t[1]], corners[t[2]]];
-                assert!((b - a).cross(c - a).dot(n) > 0.0, "face {face}: triangle {t:?} faces into the part");
-            }
-        }
+/// Paints a translucent bottom home/gesture indicator pill inside `screen`.
+fn paint_home_indicator(
+    painter: &egui::Painter,
+    screen: Rect,
+    width_frac: f32,
+    height_frac: f32,
+    bottom_frac: f32,
+    alpha: u8,
+) {
+    let short_side = screen.width().min(screen.height());
+    let ind_w = (screen.width() * width_frac).clamp(38.0, 140.0);
+    let ind_h = (short_side * height_frac).clamp(2.8, 4.5);
+    let ind_y = screen.bottom() - (short_side * bottom_frac).clamp(5.0, 9.0);
+    let ind_rect = Rect::from_center_size(Pos2::new(screen.center().x, ind_y), Vec2::new(ind_w, ind_h));
+    let r = ind_h * 0.5;
+    painter.rect_filled(
+        ind_rect,
+        r,
+        Color32::from_rgba_unmultiplied(245, 248, 255, alpha),
+    );
+    painter.rect_stroke(
+        ind_rect,
+        r,
+        egui::Stroke::new(0.75, Color32::from_rgba_unmultiplied(0, 0, 0, 72)),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// iPhone 15: dark titanium chassis, specular rim, rounded screen corners,
+/// Dynamic Island pill cutout (top-center in portrait, left-center vertical in landscape),
+/// side power/volume/action button nubs, and translucent home indicator pill.
+fn paint_iphone_15_frame(
+    painter: &egui::Painter,
+    screen: Rect,
+    chassis: Rect,
+    landscape: bool,
+) {
+    let short_side = screen.width().min(screen.height());
+    let bezel = ((chassis.width() - screen.width()) * 0.5).max(1.0);
+    let screen_r = (short_side * 0.115).clamp(11.0, 26.0);
+    let chassis_r = screen_r + bezel;
+
+    paint_chassis_shadow(painter, chassis, chassis_r);
+
+    // Side hardware button nubs (protruding slightly from the outer titanium chassis).
+    let nub_thick = 2.6;
+    if !landscape {
+        let h = chassis.height();
+        let lx = chassis.left() - nub_thick + 0.5;
+        let rx = chassis.right() - 0.5;
+        // Left edge: Action button, Volume Up, Volume Down.
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(lx, chassis.top() + h * 0.17), Pos2::new(chassis.left() + 0.5, chassis.top() + h * 0.215)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(lx, chassis.top() + h * 0.255), Pos2::new(chassis.left() + 0.5, chassis.top() + h * 0.335)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(lx, chassis.top() + h * 0.36), Pos2::new(chassis.left() + 0.5, chassis.top() + h * 0.44)),
+        );
+        // Right edge: Side Power button.
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(rx, chassis.top() + h * 0.28), Pos2::new(chassis.right() + nub_thick - 0.5, chassis.top() + h * 0.40)),
+        );
+    } else {
+        let w = chassis.width();
+        let ty = chassis.top() - nub_thick + 0.5;
+        let by = chassis.bottom() - 0.5;
+        // Top edge: Side Power button (rotated 90 deg CCW from portrait).
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.28, ty), Pos2::new(chassis.left() + w * 0.40, chassis.top() + 0.5)),
+        );
+        // Bottom edge: Action button, Volume Up, Volume Down.
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.17, by), Pos2::new(chassis.left() + w * 0.215, chassis.bottom() + nub_thick - 0.5)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.255, by), Pos2::new(chassis.left() + w * 0.335, chassis.bottom() + nub_thick - 0.5)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.36, by), Pos2::new(chassis.left() + w * 0.44, chassis.bottom() + nub_thick - 0.5)),
+        );
     }
 
-    #[test]
-    fn coalesce_touch_moves_merges_same_finger_and_preserves_phases() {
-        let f1 = egui::TouchId(1);
-        let f2 = egui::TouchId(2);
-        let input = vec![
-            (f1, egui::TouchPhase::Start, egui::pos2(10.0, 10.0)),
-            (f1, egui::TouchPhase::Move, egui::pos2(15.0, 10.0)),
-            (f2, egui::TouchPhase::Move, egui::pos2(100.0, 20.0)),
-            (f1, egui::TouchPhase::Move, egui::pos2(25.0, 12.0)),
-            (f2, egui::TouchPhase::Move, egui::pos2(110.0, 25.0)),
-            (f1, egui::TouchPhase::End, egui::pos2(25.0, 12.0)),
+    // Inner black bezel + true rounded screen corner masks.
+    let bezel_black = Color32::from_rgb(10, 11, 14);
+    paint_rounded_screen_corner_masks(painter, screen, screen_r, bezel_black);
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(bezel, bezel_black),
+        egui::StrokeKind::Outside,
+    );
+
+    // Dark titanium metallic outer chassis rim + subtle specular highlight.
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(2.6, Color32::from_rgb(46, 50, 60)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(156, 168, 190, 132)),
+        egui::StrokeKind::Inside,
+    );
+    // Subtle inner screen glass edge.
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        egui::StrokeKind::Outside,
+    );
+
+    // Dynamic Island pill cutout.
+    let island_len = (short_side * 0.275).clamp(36.0, 86.0);
+    let island_thick = (short_side * 0.072).clamp(10.0, 22.0);
+    let island_inset = (short_side * 0.026).clamp(4.0, 9.0);
+    let (island_rect, lens_pos) = if !landscape {
+        let r = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.top() + island_inset + island_thick * 0.5),
+            Vec2::new(island_len, island_thick),
+        );
+        let lp = Pos2::new(r.right() - island_thick * 0.55, r.center().y);
+        (r, lp)
+    } else {
+        let r = Rect::from_center_size(
+            Pos2::new(screen.left() + island_inset + island_thick * 0.5, screen.center().y),
+            Vec2::new(island_thick, island_len),
+        );
+        let lp = Pos2::new(r.center().x, r.top() + island_thick * 0.55);
+        (r, lp)
+    };
+    let pill_r = island_thick * 0.5;
+    painter.rect_filled(island_rect, pill_r, Color32::from_rgb(6, 7, 10));
+    painter.rect_stroke(
+        island_rect,
+        pill_r,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(72, 78, 94, 95)),
+        egui::StrokeKind::Outside,
+    );
+    let lens_r = (island_thick * 0.25).clamp(2.0, 4.5);
+    painter.circle_filled(lens_pos, lens_r, Color32::from_rgb(18, 26, 44));
+    painter.circle_filled(
+        lens_pos + Vec2::new(-lens_r * 0.28, -lens_r * 0.28),
+        (lens_r * 0.32).max(0.8),
+        Color32::from_rgba_unmultiplied(125, 168, 232, 110),
+    );
+
+    // Translucent bottom home indicator pill (always along the bottom edge).
+    paint_home_indicator(
+        painter,
+        screen,
+        if landscape { 0.22 } else { 0.35 },
+        0.013,
+        0.022,
+        168,
+    );
+}
+
+/// Pixel 7: matte dark outer frame with subtle highlight rim, rounded corners,
+/// punch-hole camera cutout (top-center in portrait, left-center in landscape),
+/// side power + volume button nubs, and bottom gesture pill.
+fn paint_pixel_7_frame(
+    painter: &egui::Painter,
+    screen: Rect,
+    chassis: Rect,
+    landscape: bool,
+) {
+    let short_side = screen.width().min(screen.height());
+    let bezel = ((chassis.width() - screen.width()) * 0.5).max(1.0);
+    let screen_r = (short_side * 0.072).clamp(8.0, 18.0);
+    let chassis_r = screen_r + bezel;
+
+    paint_chassis_shadow(painter, chassis, chassis_r);
+
+    // Pixel 7 hardware buttons: Power + Volume rocker on the same side (right in portrait, top in landscape).
+    let nub_thick = 2.4;
+    if !landscape {
+        let h = chassis.height();
+        let rx = chassis.right() - 0.5;
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(rx, chassis.top() + h * 0.25), Pos2::new(chassis.right() + nub_thick - 0.5, chassis.top() + h * 0.32)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(rx, chassis.top() + h * 0.37), Pos2::new(chassis.right() + nub_thick - 0.5, chassis.top() + h * 0.50)),
+        );
+    } else {
+        let w = chassis.width();
+        let ty = chassis.top() - nub_thick + 0.5;
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.25, ty), Pos2::new(chassis.left() + w * 0.32, chassis.top() + 0.5)),
+        );
+        paint_side_button(
+            painter,
+            Rect::from_min_max(Pos2::new(chassis.left() + w * 0.37, ty), Pos2::new(chassis.left() + w * 0.50, chassis.top() + 0.5)),
+        );
+    }
+
+    // Matte black bezel + rounded screen corner masks.
+    let bezel_matte = Color32::from_rgb(14, 15, 19);
+    paint_rounded_screen_corner_masks(painter, screen, screen_r, bezel_matte);
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(bezel, bezel_matte),
+        egui::StrokeKind::Outside,
+    );
+
+    // Matte charcoal outer chassis + subtle highlight rim.
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(2.2, Color32::from_rgb(42, 46, 54)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(0.9, Color32::from_rgba_unmultiplied(138, 150, 168, 110)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(0.7, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+        egui::StrokeKind::Outside,
+    );
+
+    // Punch-hole camera circle cutout.
+    let cam_r = (short_side * 0.024).clamp(4.0, 7.5);
+    let cam_inset = (short_side * 0.048).clamp(8.0, 15.0);
+    let cam_pos = if !landscape {
+        Pos2::new(screen.center().x, screen.top() + cam_inset)
+    } else {
+        Pos2::new(screen.left() + cam_inset, screen.center().y)
+    };
+    painter.circle_filled(cam_pos, cam_r, Color32::from_rgb(7, 8, 11));
+    painter.circle_stroke(
+        cam_pos,
+        cam_r,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(74, 80, 96, 95)),
+    );
+    painter.circle_filled(cam_pos, cam_r * 0.56, Color32::from_rgb(20, 29, 46));
+    painter.circle_filled(
+        cam_pos + Vec2::new(-cam_r * 0.22, -cam_r * 0.22),
+        (cam_r * 0.22).max(0.8),
+        Color32::from_rgba_unmultiplied(135, 178, 238, 115),
+    );
+
+    // Bottom Android gesture pill.
+    paint_home_indicator(
+        painter,
+        screen,
+        if landscape { 0.18 } else { 0.30 },
+        0.011,
+        0.020,
+        155,
+    );
+}
+
+/// iPad Pro: uniform symmetrical tablet bezel with metallic aluminum outer rim,
+/// rounded tablet corners, small front camera dot centered on the top bezel,
+/// and bottom home indicator bar.
+fn paint_ipad_pro_frame(painter: &egui::Painter, screen: Rect, chassis: Rect) {
+    let short_side = screen.width().min(screen.height());
+    let bezel = ((chassis.width() - screen.width()) * 0.5).max(1.0);
+    let screen_r = (short_side * 0.036).clamp(6.0, 14.0);
+    let chassis_r = screen_r + bezel;
+
+    paint_chassis_shadow(painter, chassis, chassis_r);
+
+    // Uniform black tablet bezel + rounded screen corners.
+    let bezel_black = Color32::from_rgb(12, 13, 17);
+    paint_rounded_screen_corner_masks(painter, screen, screen_r, bezel_black);
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(bezel, bezel_black),
+        egui::StrokeKind::Outside,
+    );
+
+    // Brushed aluminum outer rim + specular highlight.
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(2.8, Color32::from_rgb(66, 72, 84)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        chassis,
+        chassis_r,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(182, 192, 210, 138)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        screen,
+        screen_r,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        egui::StrokeKind::Outside,
+    );
+
+    // Small front camera dot centered in the top bezel (does not intrude into screen).
+    let cam_pos = Pos2::new(screen.center().x, chassis.top() + bezel * 0.5);
+    let cam_r = (bezel * 0.24).clamp(2.2, 4.2);
+    painter.circle_filled(cam_pos, cam_r + 1.0, Color32::from_rgb(24, 26, 32));
+    painter.circle_filled(cam_pos, cam_r, Color32::from_rgb(22, 32, 50));
+    painter.circle_filled(
+        cam_pos + Vec2::new(-cam_r * 0.25, -cam_r * 0.25),
+        (cam_r * 0.30).max(0.7),
+        Color32::from_rgba_unmultiplied(145, 185, 240, 120),
+    );
+
+    // Bottom home indicator bar.
+    paint_home_indicator(painter, screen, 0.24, 0.010, 0.018, 160);
+}
+
+/// Desktop 1080p: sleek monitor bezel with slim dark border, bottom chin with power LED dot,
+/// and minimalist tapered metallic neck + base stand below when space permits.
+fn paint_desktop_monitor_frame(
+    painter: &egui::Painter,
+    viewport: Rect,
+    screen: Rect,
+    chassis: Rect,
+) {
+    let cr_f = 6.0_f32;
+    let cr_u = 6_u8;
+
+    // Minimalist monitor neck & stand below the bezel (drawn before chassis so it tucks cleanly behind chin).
+    let space_below = viewport.bottom() - chassis.bottom();
+    if space_below >= 18.0 {
+        let stand_h = (space_below - 6.0).clamp(14.0, 32.0);
+        let neck_top_w = (chassis.width() * 0.085).clamp(22.0, 48.0);
+        let neck_bot_w = neck_top_w * 1.24;
+        let neck_h = (stand_h * 0.78).max(8.0);
+        let base_w = (chassis.width() * 0.28).clamp(72.0, 180.0);
+        let base_h = (stand_h * 0.24).clamp(4.0, 6.5);
+        let cx = chassis.center().x;
+        let neck_top_y = chassis.bottom() - 1.0;
+        let neck_bot_y = neck_top_y + neck_h;
+
+        let neck_pts = vec![
+            Pos2::new(cx - neck_top_w * 0.5, neck_top_y),
+            Pos2::new(cx + neck_top_w * 0.5, neck_top_y),
+            Pos2::new(cx + neck_bot_w * 0.5, neck_bot_y),
+            Pos2::new(cx - neck_bot_w * 0.5, neck_bot_y),
         ];
-        let got = coalesce_touch_moves(input);
-        assert_eq!(
-            got,
-            vec![
-                (f1, egui::TouchPhase::Start, egui::pos2(10.0, 10.0)),
-                (f1, egui::TouchPhase::Move, egui::pos2(25.0, 12.0)),
-                (f2, egui::TouchPhase::Move, egui::pos2(110.0, 25.0)),
-                (f1, egui::TouchPhase::End, egui::pos2(25.0, 12.0)),
-            ]
+        painter.add(egui::Shape::convex_polygon(
+            neck_pts,
+            Color32::from_rgb(42, 46, 56),
+            egui::Stroke::new(1.0, Color32::from_rgb(76, 82, 96)),
+        ));
+
+        let base_rect = Rect::from_min_max(
+            Pos2::new(cx - base_w * 0.5, neck_bot_y - 1.0),
+            Pos2::new(cx + base_w * 0.5, neck_bot_y - 1.0 + base_h),
+        );
+        painter.rect_filled(base_rect, egui::CornerRadius::same(2), Color32::from_rgb(54, 59, 72));
+        painter.rect_stroke(
+            base_rect,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(142, 154, 176, 125)),
+            egui::StrokeKind::Inside,
         );
     }
 
-    #[test]
-    fn capped_render_ppp_is_invariant_under_ui_zoom() {
-        // iPhone 13 Pro Max: 2778×1284 physical pixels at 3.0 native DPR.
-        let phys_w = 2778.0_f32;
-        let phys_h = 1284.0_f32;
-        let native_ppp = 3.0_f32;
-        let cap = Some(1.75_f32);
-        let expected_w = (phys_w * (1.75 / native_ppp)).round() as u32;
-        let expected_h = (phys_h * (1.75 / native_ppp)).round() as u32;
-        assert_eq!((expected_w, expected_h), (1621, 749));
+    paint_chassis_shadow(painter, chassis, cr_f);
 
-        for zoom in [0.5_f32, 0.8, 1.0, 1.25] {
-            let ppp = native_ppp * zoom;
-            let rect_w = phys_w / ppp;
-            let rect_h = phys_h / ppp;
-            let render_ppp = capped_render_ppp(ppp, native_ppp, cap);
-            let w = (rect_w * render_ppp).round() as u32;
-            let h = (rect_h * render_ppp).round() as u32;
-            assert_eq!((w, h), (expected_w, expected_h), "zoom={zoom} must not change 3D size");
-        }
+    let bezel_dark = Color32::from_rgb(17, 19, 24);
+    let chin_col = Color32::from_rgb(24, 27, 34);
+    // Top slim bezel.
+    painter.rect_filled(
+        Rect::from_min_max(chassis.min, Pos2::new(chassis.right(), screen.top())),
+        egui::CornerRadius { nw: cr_u, ne: cr_u, sw: 0, se: 0 },
+        bezel_dark,
+    );
+    // Left & right slim bezels.
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(chassis.left(), screen.top()), Pos2::new(screen.left(), screen.bottom())),
+        0.0,
+        bezel_dark,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(screen.right(), screen.top()), Pos2::new(chassis.right(), screen.bottom())),
+        0.0,
+        bezel_dark,
+    );
+    // Bottom monitor chin.
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(chassis.left(), screen.bottom()), chassis.max),
+        egui::CornerRadius { nw: 0, ne: 0, sw: cr_u, se: cr_u },
+        chin_col,
+    );
+    // Subtle chin seam line.
+    painter.line_segment(
+        [Pos2::new(chassis.left() + 1.0, screen.bottom()), Pos2::new(chassis.right() - 1.0, screen.bottom())],
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+    );
 
-        // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
-        assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
-        assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
+    // Outer metallic monitor rim & inner display edge.
+    painter.rect_stroke(
+        chassis,
+        egui::CornerRadius::same(cr_u),
+        egui::Stroke::new(1.5, Color32::from_rgb(66, 72, 86)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        chassis,
+        egui::CornerRadius::same(cr_u),
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(150, 162, 184, 90)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        screen,
+        0.0,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        egui::StrokeKind::Outside,
+    );
+
+    // Subtle minimalist center emblem pill + power LED dot on the chin.
+    let chin_h = (chassis.bottom() - screen.bottom()).max(4.0);
+    let chin_mid_y = screen.bottom() + chin_h * 0.5;
+    let emblem_rect = Rect::from_center_size(Pos2::new(chassis.center().x, chin_mid_y), Vec2::new(14.0, 2.2));
+    painter.rect_filled(emblem_rect, 1.1, Color32::from_rgba_unmultiplied(150, 160, 178, 85));
+
+    let led_pos = Pos2::new(chassis.right() - (chin_h * 1.15).max(12.0), chin_mid_y);
+    painter.circle_filled(led_pos, 4.0, Color32::from_rgba_unmultiplied(88, 214, 152, 48));
+    painter.circle_filled(led_pos, 1.8, Color32::from_rgb(104, 224, 164));
+}
+
+/// Draws the Roblox Studio-style Device Emulator dim backdrop, vector hardware bezel/cutouts,
+/// and floating top control bar. Returns `true` when the pointer is interacting with the
+/// control bar so clicks/drags never leak through to the 3D viewport underneath.
+fn draw_device_emulator_chrome(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    playing: bool,
+) -> bool {
+    let Some((screen, chassis)) = rustudio_engine::gui::Gui::device_emulator_frame_rects(rect) else {
+        return false;
+    };
+
+    // Dim everything outside the simulated display rect so no stray 3D pixels bleed around rounded chassis corners.
+    let dim = Color32::from_rgba_unmultiplied(8, 10, 14, 195);
+    if screen.top() > rect.top() {
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, Pos2::new(rect.right(), screen.top())),
+            0.0,
+            dim,
+        );
     }
+    if screen.bottom() < rect.bottom() {
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(rect.left(), screen.bottom()), rect.max),
+            0.0,
+            dim,
+        );
+    }
+    if screen.left() > rect.left() {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), screen.top()),
+                Pos2::new(screen.left(), screen.bottom()),
+            ),
+            0.0,
+            dim,
+        );
+    }
+    if screen.right() < rect.right() {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(screen.right(), screen.top()),
+                Pos2::new(rect.right(), screen.bottom()),
+            ),
+            0.0,
+            dim,
+        );
+    }
+
+    let cur_preset = rustudio_engine::gui::Gui::device_emulator_preset();
+    let cur_landscape = rustudio_engine::gui::Gui::device_emulator_landscape();
+    let (rw, rh) = rustudio_engine::gui::Gui::device_emulator_resolution();
+
+    match cur_preset {
+        0 => paint_desktop_monitor_frame(painter, rect, screen, chassis),
+        1 => paint_iphone_15_frame(painter, screen, chassis, cur_landscape),
+        2 => paint_pixel_7_frame(painter, screen, chassis, cur_landscape),
+        _ => paint_ipad_pro_frame(painter, screen, chassis),
+    }
+
+    // Subtle non-interactive TopBar guide (58 logical pt) in Edit mode only;
+    // Playtest already draws the real CoreGui TopBar inside the emulated screen.
+    if !playing {
+        let disp_scale = rustudio_engine::gui::Gui::active_display_scale(rect, false);
+        let topbar_h = (58.0 * disp_scale).min(screen.height() * 0.25);
+        if topbar_h >= 6.0 {
+            let bar_r = Rect::from_min_size(screen.min, egui::vec2(screen.width(), topbar_h));
+            painter.rect_filled(bar_r, 0.0, Color32::from_rgba_unmultiplied(18, 22, 30, 42));
+            let pill_h = (topbar_h * 0.62).clamp(6.0, 36.0);
+            let pill_y = screen.min.y + (topbar_h - pill_h) * 0.5;
+            let pad_x = (12.0 * disp_scale).max(4.0);
+            let pill1 = Rect::from_min_size(Pos2::new(screen.min.x + pad_x, pill_y), egui::vec2(pill_h, pill_h));
+            let pill2 = Rect::from_min_size(Pos2::new(pill1.max.x + pad_x * 0.6, pill_y), egui::vec2(pill_h, pill_h));
+            let pill_col = Color32::from_rgba_unmultiplied(235, 240, 250, 46);
+            painter.rect_filled(pill1, pill_h * 0.5, pill_col);
+            painter.rect_filled(pill2, pill_h * 0.5, pill_col);
+            painter.line_segment(
+                [Pos2::new(screen.min.x, bar_r.max.y), Pos2::new(screen.max.x, bar_r.max.y)],
+                egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            );
+        }
+    }
+
+    let cur_scale = rustudio_engine::gui::Gui::device_emulator_scale();
+    let cur_is_touch = rustudio_engine::gui::Gui::device_emulator_preset_is_touch(cur_preset);
+    let mut bar_took = false;
+    let area_resp = egui::Area::new(egui::Id::new("device_emulator_top_bar"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .interactable(true)
+        .sense(egui::Sense::click_and_drag())
+        .constrain_to(rect)
+        .fixed_pos(Pos2::new(rect.left() + 8.0, rect.top() + 5.0))
+        .show(ctx, |ui| {
+            let frame_resp = egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(24, 26, 32, 240))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(58, 64, 78)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let combo_resp = egui::ComboBox::from_id_salt("device_emulator_preset_combo")
+                            .width(152.0)
+                            .selected_text(rustudio_engine::gui::Gui::device_emulator_preset_label(cur_preset))
+                            .show_ui(ui, |ui| {
+                                let count = rustudio_engine::gui::Gui::device_emulator_preset_count();
+                                for idx in 0..count {
+                                    let label = rustudio_engine::gui::Gui::device_emulator_preset_label(idx);
+                                    if ui.selectable_label(cur_preset == idx, label).clicked() {
+                                        rustudio_engine::gui::Gui::set_device_emulator_preset(idx);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                        if combo_resp.inner.is_some()
+                            || combo_resp.response.hovered()
+                            || combo_resp.response.clicked()
+                        {
+                            bar_took = true;
+                        }
+                        let orient_label = if cur_landscape { "Landscape ↻" } else { "Portrait ↻" };
+                        if ui.small_button(orient_label).on_hover_text("Flip Portrait / Landscape").clicked() {
+                            rustudio_engine::gui::Gui::toggle_device_emulator_orientation();
+                            ctx.request_repaint();
+                        }
+                        let scale_label = match cur_scale {
+                            None => "Fit".to_string(),
+                            Some(s) => format!("{}%", (s * 100.0).round() as u32),
+                        };
+                        if ui.small_button(scale_label).on_hover_text("Cycle Scale (Fit / 50% / 75% / 100%)").clicked() {
+                            rustudio_engine::gui::Gui::cycle_device_emulator_scale();
+                            ctx.request_repaint();
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{rw}×{rh}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                        if cur_is_touch {
+                            ui.label(
+                                egui::RichText::new("Touch")
+                                    .size(10.5)
+                                    .color(theme::ACCENT),
+                            )
+                            .on_hover_text("Touch Emulation active (UserInputService.TouchEnabled = true)");
+                        }
+                        if ui.small_button("×").on_hover_text("Close Device Emulator").clicked() {
+                            rustudio_engine::gui::Gui::set_device_emulator_enabled(false);
+                            ctx.request_repaint();
+                        }
+                    });
+                });
+            if frame_resp.response.hovered()
+                || frame_resp.response.is_pointer_button_down_on()
+                || frame_resp.response.clicked()
+                || frame_resp.response.dragged()
+            {
+                bar_took = true;
+            }
+        });
+    if area_resp.response.hovered()
+        || area_resp.response.is_pointer_button_down_on()
+        || area_resp.response.clicked()
+        || area_resp.response.dragged()
+    {
+        bar_took = true;
+    }
+    bar_took
 }

@@ -20,7 +20,7 @@
 #![allow(unused_imports, unused_variables)]
 
 use std::collections::{HashMap, HashSet};
-use rustudio_core::time::Instant;
+use std::time::Instant;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
@@ -28,7 +28,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::runtime::*;
 
 #[path = "services_core.rs"]
-pub(crate) mod core_members;
+mod core_members;
 #[path = "services_encoding.rs"]
 pub(crate) mod encoding;
 #[path = "services_http.rs"]
@@ -37,16 +37,6 @@ mod http;
 pub(crate) mod reflect;
 #[path = "services_stream.rs"]
 pub mod stream;
-
-/// The web answer Roblox's CoreScripts wait on first as they start (the
-/// GUAC app policy), fetched on a thread of its own so a client about to
-/// start them finds it answered: called before its DataModel is ready
-/// (Play's).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn prefetch_for_core_scripts() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| core_members::prefetch_guac("app-policy"));
-}
 
 pub const METHODS: &[(&str, &str)] = &[
     ("IsPropertyModified", "Instance"),
@@ -77,8 +67,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetCoreScriptVersion", "RunService"),
     ("SetRobloxGuiFocused", "RunService"),
     ("GetRobloxGuiFocused", "RunService"),
-    ("setThrottleFramerateEnabled", "RunService"),
-    ("getThrottleFramerateEnabled", "RunService"),
     // IXPService
     ("ClearCreatorLayers", "IXPService"),
     ("ClearUserLayers", "IXPService"),
@@ -168,17 +156,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RegisterForExperienceLeave", "ExperienceService"),
     ("StartCrossExperience", "ExperienceService"),
     ("StopCrossExperience", "ExperienceService"),
-    // AppUpdateService
-    ("CheckForUpdate", "AppUpdateService"),
-    ("CanPerformBinaryUpdate", "AppUpdateService"),
-    // ScriptProfilerService (the Developer Console's Script Profiler tab)
-    ("ClientStart", "ScriptProfilerService"),
-    ("ClientStop", "ScriptProfilerService"),
-    ("ClientRequestData", "ScriptProfilerService"),
-    ("ServerStart", "ScriptProfilerService"),
-    ("ServerStop", "ScriptProfilerService"),
-    ("ServerRequestData", "ScriptProfilerService"),
-    ("DeserializeJSON", "ScriptProfilerService"),
     // PolicyService / SafetyService / PermissionsService / UserGameSettings
     ("GetPolicyInfoForServerRobloxOnlyAsync", "PolicyService"),
     ("DecodeAvatarMovementProto", "SafetyService"),
@@ -460,19 +437,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetItem", "LocalStorageService"),
     ("Flush", "LocalStorageService"),
     ("WhenLoaded", "LocalStorageService"),
-    ("RegisterLuaUrl", "LinkingService"),
-    ("IsUrlRegistered", "LinkingService"),
-    ("DetectUrl", "LinkingService"),
-    ("GetLastLuaUrl", "LinkingService"),
-    ("GetAndClearLastPendingUrl", "LinkingService"),
-    ("StartLuaUrlDelivery", "LinkingService"),
-    ("StopLuaUrlDelivery", "LinkingService"),
-    ("OpenUrl", "LinkingService"),
-    ("SupportsSwitchToSettingsApp", "LinkingService"),
-    ("SwitchToSettingsApp", "LinkingService"),
-    ("CreateInternalDlic", "LinkingService"),
-    ("DetectDlic", "LinkingService"),
     ("BindToSimulation", "RunService"),
+    ("UnbindFromSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
@@ -583,7 +549,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("Error", "LogService"),
     ("Error", "Logger"),
     ("GetLogHistoryAsync", "LogService"),
-    ("GetCore", "StarterGui"),
     ("SavePlace", "DataModel"),
     ("RequestLimitedAsync", "HttpRbxApiService"),
     ("GetAsync", "HttpRbxApiService"),
@@ -612,10 +577,6 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("MessageOut", "Logger"),
     // LocalStorageService:SetItem (services_core.luau).
     ("ItemWasSet", "LocalStorageService"),
-    // LinkingService:DetectUrl / StartLuaUrlDelivery (services_core.luau).
-    ("OnLuaUrl", "LinkingService"),
-    // ScriptProfilerService:ClientRequestData / ServerRequestData (services_core.luau).
-    ("OnNewData", "ScriptProfilerService"),
     // StarterGui:SetCoreGuiEnabled (runtime_ext.rs).
     ("CoreGuiChangedSignal", "StarterGui"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
@@ -845,12 +806,6 @@ fn impl_fn(lua: &Lua, name: &str) -> mlua::Result<Function> {
     t.get(name)
 }
 
-/// The fixed simulation's callbacks of one kind ("anim" / "sim") due at
-/// `frame` (services.luau `run_binds`; Runtime::sim_binds).
-pub fn run_sim_binds(lua: &Lua, kind: &str, frame: u64) -> mlua::Result<()> {
-    impl_fn(lua, "run_binds")?.call::<()>((kind, frame))
-}
-
 fn lcall(lua: &Lua, name: &str, args: impl mlua::IntoLuaMulti) -> mlua::Result<MultiValue> {
     impl_fn(lua, name)?.call(args)
 }
@@ -954,11 +909,10 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("UserInputService", "GetPlatform")
         | ("GuiService", "GetNotificationTypeList")
         | ("StarterGui", "RegisterSetCore" | "RegisterGetCore")
-        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused"
-            | "setThrottleFramerateEnabled" | "getThrottleFramerateEnabled")
-        | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService" | "LinkingService"
+        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
+        | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService"
             | "IXPService" | "MemStorageService" | "MemStorageConnection"
-            | "RbxAnalyticsService" | "SessionService" | "ExperienceService" | "AppUpdateService"
+            | "RbxAnalyticsService" | "SessionService" | "ExperienceService"
             | "PolicyService" | "SafetyService" | "PermissionsService"
             | "ThirdPartyUserService" | "NotificationService" | "AdService"
             | "AchievementService" | "Animator" | "CaptureService" | "HttpRequest"
@@ -966,7 +920,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             | "VideoCaptureService" | "CoreGui" | "EventIngestService" | "SocialService"
             | "GroupService" | "AvatarCreationService" | "MarketplaceService"
             | "PlayerScripts" | "TelemetryService" | "AudioFocusService" | "SoundService"
-            | "MaterialService" | "ScriptProfilerService", _) => core_members::call(lua, owner, name, args),
+            | "MaterialService", _) => core_members::call(lua, owner, name, args),
         ("DataModel", "OpenScreenshotsFolder")
         | ("RenderSettings", "GetMaxQualityLevel")
         | ("HttpService", "RequestInternal" | "GetHttpEnabled" | "SetHttpEnabled" | "GetUserAgent" | "JSONDecodeAsync" | "JSONEncodeAsync")
@@ -979,24 +933,20 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- RunService
-        ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
+        ("RunService", "BindToSimulation" | "UnbindFromSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
-            // The server is authoritative over all of its instances; a
-            // client predicts under Server Authority only (prediction.rs).
-            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let v = crate::prediction::status(lua, r)?;
+            // Nothing is predicted: the server is authoritative over all of
+            // its instances; a client predicts nothing either (Studio's edit
+            // DataModel answers None).
+            let v = if world(lua)?.side == Side::Server { 0 } else { 2 };
             ok(enum_val(lua, "PredictionStatus", v)?)
         }
-        ("RunService", "IsResimulating") => {
-            let on = world(lua)?.predicted.is_resimulating;
-            ok(Value::Boolean(on))
-        }
+        ("RunService", "IsResimulating") => ok(Value::Boolean(false)),
         ("RunService", "SetPredictionMode") => {
-            let Some(r) = opt_inst(&arg(args, 1)) else {
+            if opt_inst(&arg(args, 1)).is_none() {
                 return Err(rt_err("Argument 1 missing or nil"));
-            };
-            let mode = enum_arg(args, 2, "PredictionMode")?;
-            crate::prediction::set_prediction_mode(lua, r, mode)?;
+            }
+            enum_arg(args, 2, "PredictionMode")?;
             nothing()
         }
 
@@ -1103,18 +1053,8 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
 
         // ---------------------------------------------------- HttpService
         ("HttpService", "GetSecret") => {
-            let key = arg_str(args, 1, "string")?;
-            let Some((value, domain)) = rustudio_core::experience_security::lookup_local_secret(&key) else {
-                return Err(rt_err("Can't find secret with given key"));
-            };
-            let ud = lua.create_userdata(LSecret {
-                key,
-                value,
-                domain,
-                prefix: String::new(),
-                suffix: String::new(),
-            })?;
-            ok(Value::UserData(ud))
+            arg_str(args, 1, "string")?;
+            Err(rt_err("Can't find secret with given key"))
         }
         ("HttpService", "CreateWebStreamClient") => create_stream(lua, this, args),
         ("WebStreamClient", "Send") => {
@@ -1226,16 +1166,11 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("UserGameSettings", "GetOnboardingCompleted") => {
             arg_str(args, 1, "string")?;
-            let is_core = crate::runtime::security::current(lua) >= crate::runtime::security::CORE;
-            ok(Value::Boolean(is_core))
+            ok(Value::Boolean(false))
         }
         ("UserGameSettings", "SetOnboardingCompleted") => {
             arg_str(args, 1, "string")?;
-            if crate::runtime::security::current(lua) >= crate::runtime::security::CORE {
-                ok(Value::Nil)
-            } else {
-                Err(rt_err("Invalid onboarding ID"))
-            }
+            Err(rt_err("Invalid onboarding ID"))
         }
         ("UserGameSettings", "InFullScreen") => {
             let fs = matches!(ugs(lua)?.raw_get::<Value>("Fullscreen")?, Value::Boolean(true));
@@ -1398,7 +1333,6 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
             rustudio_core::log::Level::Warn => 2,
             rustudio_core::log::Level::Info if info => 1,
             rustudio_core::log::Level::Info => 0,
-            rustudio_core::log::Level::System => 1,
         };
         lines.push((msg, ty, now));
     }
@@ -1444,61 +1378,6 @@ pub fn on_leave(lua: &Lua) {
 
 // ------------------------------------------------------------------ HTTP
 
-/// Roblox `Secret` datatype returned by `HttpService:GetSecret(key)`.
-/// Never exposes its plaintext via `tostring()` or indexing; only resolved
-/// inside `HttpService` (`RequestAsync` / `GetAsync` / `PostAsync` / `CreateWebStreamClient`)
-/// after validating the request hostname against `domain`.
-#[derive(Clone)]
-struct LSecret {
-    key: String,
-    value: String,
-    domain: String,
-    prefix: String,
-    suffix: String,
-}
-
-impl LSecret {
-    fn assembled(&self) -> String {
-        format!("{}{}{}", self.prefix, self.value, self.suffix)
-    }
-
-    fn resolve_for_url(&self, url: &str) -> mlua::Result<String> {
-        let host = rustudio_core::experience_security::url_host(url);
-        if !rustudio_core::experience_security::domain_matches(&self.domain, &host) {
-            return Err(rt_err(format!(
-                "Secret \"{}\" is not allowed for domain \"{}\"",
-                self.key, host
-            )));
-        }
-        Ok(self.assembled())
-    }
-
-    fn resolve_as_url(&self) -> mlua::Result<String> {
-        let url = self.assembled();
-        self.resolve_for_url(&url)
-    }
-}
-
-impl mlua::UserData for LSecret {
-    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field("__type", "Secret");
-    }
-
-    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Secret"));
-        methods.add_method("AddPrefix", |_, this, prefix: String| {
-            let mut next = this.clone();
-            next.prefix = format!("{prefix}{}", this.prefix);
-            Ok(next)
-        });
-        methods.add_method("AddSuffix", |_, this, suffix: String| {
-            let mut next = this.clone();
-            next.suffix = format!("{}{suffix}", this.suffix);
-            Ok(next)
-        });
-    }
-}
-
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
@@ -1539,12 +1418,6 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
     // 0.746 with HttpEnabled off still gives these).
     let url = match url {
         Value::String(s) => s.to_str()?.to_string(),
-        Value::UserData(u) => {
-            let sec = u
-                .borrow::<LSecret>()
-                .map_err(|_| rt_err("Invalid URL type, URL should be a string or secret."))?;
-            sec.resolve_as_url()?
-        }
         _ => return Err(rt_err("Invalid URL type, URL should be a string or secret.")),
     };
     let mut hv = Vec::new();
@@ -1556,12 +1429,6 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
             }
             let v = match v {
                 Value::String(s) => s.to_str()?.to_string(),
-                Value::UserData(u) => {
-                    let sec = u
-                        .borrow::<LSecret>()
-                        .map_err(|_| rt_err(format!("Header {k} must have its value be a string or secret!")))?;
-                    sec.resolve_for_url(&url)?
-                }
                 _ => return Err(rt_err(format!("Header {k} must have its value be a string or secret!"))),
             };
             hv.push((k, v));
@@ -1571,7 +1438,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         return Err(rt_err("URL must be http"));
     }
     http_enabled_check(lua, hs.0)?;
-    if http::is_roblox_domain(&url) {
+    if http::is_blocked_roblox_url(&url) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     // A plugin's request asks the store's permission check (the plugin
@@ -1650,7 +1517,7 @@ fn http_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
     match r {
         Ok(resp) => {
             out.push_back(Value::Boolean(true));
-            out.push_back(crate::lua_int(resp.status as i64));
+            out.push_back(Value::Integer(resp.status as mlua::Integer));
             out.push_back(s(lua, resp.status_message)?);
             let h = lua.create_table()?;
             for (k, v) in resp.headers {
@@ -1720,12 +1587,6 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     };
     let url = match opts.get::<Value>("Url")? {
         Value::String(u) => u.to_str()?.to_string(),
-        Value::UserData(u) => {
-            let sec = u
-                .borrow::<LSecret>()
-                .map_err(|_| rt_err("Invalid URL type, URL should be a string or secret."))?;
-            sec.resolve_as_url()?
-        }
         Value::Nil => return Err(rt_err("Invalid request options")),
         _ => return Err(rt_err("Invalid URL type, URL should be a string or secret.")),
     };
@@ -1744,12 +1605,6 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
                 }
                 let v = match v {
                     Value::String(v) => v.to_str()?.to_string(),
-                    Value::UserData(u) => {
-                        let sec = u
-                            .borrow::<LSecret>()
-                            .map_err(|_| rt_err(format!("Header {k} must have its value be a string or secret!")))?;
-                        sec.resolve_for_url(&url)?
-                    }
                     _ => return Err(rt_err(format!("Header {k} must have its value be a string or secret!"))),
                 };
                 hv.push((k, v));
@@ -1774,7 +1629,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     }
     http_enabled_check(lua, hs)?;
     let purl = permission_url(&url);
-    if http::is_roblox_domain(&purl) {
+    if http::is_blocked_roblox_url(&purl) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE") {
@@ -1844,13 +1699,13 @@ fn pump_streams(lua: &Lua) -> mlua::Result<()> {
                 match ev {
                     stream::Event::Opened(code, headers) => {
                         o.state = 1;
-                        fires.push((*r, "Opened", vec![crate::lua_int(code as i64), s(lua, headers)?]));
+                        fires.push((*r, "Opened", vec![Value::Integer(code as mlua::Integer), s(lua, headers)?]));
                     }
                     stream::Event::Message(m) => fires.push((*r, "MessageReceived", vec![s(lua, m)?])),
                     stream::Event::Error(code, m) => {
                         o.state = 2;
                         ended = true;
-                        fires.push((*r, "Error", vec![crate::lua_int(code), s(lua, m)?]));
+                        fires.push((*r, "Error", vec![Value::Integer(code as mlua::Integer), s(lua, m)?]));
                     }
                     stream::Event::Closed => {
                         o.state = 3;
@@ -2009,7 +1864,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             return Err(rt_err(format!("{key} is not a valid member of {class} \"{full}\"")));
         }
         // File-backed Studio sessions have no deployed server region.
-        "ServerRegion" if class == "DataModel" => s(lua, "")?,
+        "ServerRegion" if class == "DataModel" => s(lua, "Local")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
         "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
@@ -2074,8 +1929,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             enum_val(lua, "WebStreamClientState", v)?
         }
         "SchedulerDutyCycle" | "SchedulerRate" if class == "TaskScheduler" => Value::Number(0.0),
-        "ThreadPoolSize" if class == "TaskScheduler" => crate::lua_int(
-            std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
+        "ThreadPoolSize" if class == "TaskScheduler" => Value::Integer(
+            std::thread::available_parallelism().map(|n| n.get() as mlua::Integer).unwrap_or(1),
         ),
         _ if class == "Stats" => match stats_prop(lua, key)? {
             Some(v) => v,
@@ -2114,7 +1969,7 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
         "InstanceCount" => {
             let w = world(lua)?;
             let d = w.d();
-            crate::lua_int(d.dom.descendants_of(d.dom.root_ref()).count() as i64)
+            Value::Integer(d.dom.descendants_of(d.dom.root_ref()).count() as mlua::Integer)
         }
         "PrimitivesCount" | "MovingPrimitivesCount" => {
             let w = world(lua)?;
@@ -2128,9 +1983,9 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
                     .filter(|i| w.velocities.get(&i.referent()).is_some_and(|v| v.length_squared() > 1e-6))
                     .count()
             };
-            crate::lua_int(n as i64)
+            Value::Integer(n as mlua::Integer)
         }
-        "ContactsCount" => crate::lua_int(perf::contacts(world(lua)?.d().id) as i64),
+        "ContactsCount" => Value::Integer(perf::contacts(world(lua)?.d().id) as mlua::Integer),
         "MemoryTrackingEnabled" => Value::Boolean(true),
         "FrameTime" => Value::Number(st(|s| s.frame_time)?),
         "HeartbeatTime" => Value::Number(st(|s| s.heartbeat_time)?),
@@ -2155,14 +2010,14 @@ fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
             match key {
                 "RenderCPUFrameTime" => Value::Number(f.cpu_s),
                 "RenderGPUFrameTime" => Value::Number(f.gpu_s),
-                "SceneDrawcallCount" => crate::lua_int(f.n[0] as i64),
-                "SceneTriangleCount" => crate::lua_int(f.n[1] as i64),
-                "ShadowsDrawcallCount" => crate::lua_int(f.n[2] as i64),
-                "ShadowsTriangleCount" => crate::lua_int(f.n[3] as i64),
-                "UI2DDrawcallCount" => crate::lua_int(f.n[4] as i64),
-                "UI2DTriangleCount" => crate::lua_int(f.n[5] as i64),
-                "UI3DDrawcallCount" => crate::lua_int(f.n[6] as i64),
-                "UI3DTriangleCount" => crate::lua_int(f.n[7] as i64),
+                "SceneDrawcallCount" => Value::Integer(f.n[0] as mlua::Integer),
+                "SceneTriangleCount" => Value::Integer(f.n[1] as mlua::Integer),
+                "ShadowsDrawcallCount" => Value::Integer(f.n[2] as mlua::Integer),
+                "ShadowsTriangleCount" => Value::Integer(f.n[3] as mlua::Integer),
+                "UI2DDrawcallCount" => Value::Integer(f.n[4] as mlua::Integer),
+                "UI2DTriangleCount" => Value::Integer(f.n[5] as mlua::Integer),
+                "UI3DDrawcallCount" => Value::Integer(f.n[6] as mlua::Integer),
+                "UI3DTriangleCount" => Value::Integer(f.n[7] as mlua::Integer),
                 _ => return Ok(None),
             }
         }
@@ -2178,7 +2033,7 @@ pub mod perf {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Mutex;
-    use rustudio_core::time::Instant;
+    use std::time::Instant;
 
     use rbx_dom_weak::types::Variant;
 
@@ -2269,6 +2124,25 @@ pub mod perf {
             X::Brick(_) | X::EnumItem(_) => 5,
             X::UDim(_) => 9,
             X::UDim2(_) => 17,
+            X::Rect(_) => 17,
+            X::Ray(_) => 25,
+            X::Region3(_) => 25,
+            X::NumberRange(_) => 9,
+            X::NumberSequence(ns) => 3 + ns.keypoints.len() as u64 * 12,
+            X::ColorSequence(cs) => 3 + cs.keypoints.len() as u64 * 16,
+            X::PhysicalProperties(_) => 21,
+            X::DateTime(_) => 9,
+            X::Font(f) => f.0.family.len() as u64 + 6,
+            X::TweenInfo(_) => 25,
+            X::Vector2int16(_) => 5,
+            X::Vector3int16(_) => 7,
+            X::Axes(_) | X::Faces(_) => 5,
+            X::Content(c) => c.0.as_uri().map_or(0, str::len) as u64 + 4,
+            X::Region3int16(_) => 13,
+            X::NumberSequenceKeypoint(_) => 13,
+            X::ColorSequenceKeypoint(_) => 17,
+            X::FloatCurveKey(_) => 21,
+            X::Enum(e) => e.0.len() as u64 + 4,
         }
     }
 
@@ -2442,6 +2316,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("CustomEventReceiver", "Source")) || class == "UserGameSettings"
+        || (class == "Lighting" && !matches!(key, "Name" | "Parent" | "Archivable"))
         || crate::runtime::domains::settings_host::is_item_class(class)
         || key == "Sandboxed"
 }
@@ -2451,18 +2326,6 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(State::default());
     let rs = lua.create_table()?;
-    // StarterGui:GetCore's engine answers (runtime_ext.rs get_core_native),
-    // after services.luau LM.GetCore found no registered handler.
-    rs.set(
-        "get_core",
-        lua.create_function(|lua, key: Value| crate::runtime::ext::get_core_native(lua, &key))?,
-    )?;
-    // Whether Roblox's CoreScripts run in this DataModel (services.luau
-    // LM.GetCore: then an unregistered name fails).
-    rs.set(
-        "core_scripts_running",
-        lua.create_function(|lua, ()| Ok(!world(lua)?.core_scripts.scripts.is_empty()))?,
-    )?;
     rs.set(
         "fire_sync",
         lua.create_function(|lua, args: MultiValue| {
@@ -2503,15 +2366,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             emit(lua, lv, t)
         })?,
     )?;
-    // A diagnostic for whoever runs rustudio (stderr), not the game's Output:
-    // what an engine error's own text leaves out (QueryDescendants' selector).
-    rs.set(
-        "diag",
-        lua.create_function(|_, text: String| {
-            eprintln!("rustudio: {text}");
-            Ok(())
-        })?,
-    )?;
     rs.set(
         "create_logger",
         lua.create_function(|lua, (name, path): (String, String)| {
@@ -2544,12 +2398,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             state(lua)?.sim_hooked = true;
             Ok(())
         })?,
-    )?;
-    // Enum.StepFrequency value → simulation frames between calls
-    // (rustudio_core::fixed_sim).
-    rs.set(
-        "sim_period",
-        lua.create_function(|_, v: u8| Ok(rustudio_core::fixed_sim::FixedSim::period_frames(v)))?,
     )?;
     rs.set(
         "frame_dt",
@@ -2813,17 +2661,15 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
     let key = (r, name.to_string());
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8, Option<Ref>)> =
-            s.conns.get(&key).map(|v| v.iter().map(|c| (c.func.clone(), c.ident, c.owner)).collect()).unwrap_or_default();
+        let funcs: Vec<(Function, u8)> = s.conns.get(&key).map(|v| v.iter().map(|c| (c.func.clone(), c.ident)).collect()).unwrap_or_default();
         s.remove_connections(&key, false, |c| c.once);
         let waiters: Vec<mlua::Thread> = s.waiters.remove(&key).unwrap_or_default().into_iter().map(|(_, t)| t).collect();
         (funcs, waiters)
     };
-    for (f, ident, owner) in funcs {
+    for (f, ident) in funcs {
         match lua.create_thread(f) {
             Ok(th) => {
                 crate::runtime::security::set(&th, ident);
-                crate::runtime::security::set_script(lua, &th, owner);
                 resume(lua, &th, args.clone())
             }
             Err(e) => report(lua, &e),
@@ -2855,10 +2701,8 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         st.sim_hooked
     };
     // BindToSimulation / BindToAnimation run inside the physics step: just
-    // before this frame's PostSimulation. (Under fixed simulation Play runs
-    // them per simulation frame instead: Runtime::sim_binds.)
-    let fixed = world(lua).is_ok_and(|w| w.sim.fixed);
-    if hooked && !fixed {
+    // before this frame's PostSimulation.
+    if hooked {
         let mut w = world(lua)?;
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
@@ -3048,7 +2892,7 @@ fn serialize(lua: &Lua, list: Table) -> mlua::Result<Value> {
     let mut out = Vec::new();
     {
         let w = world(lua)?;
-        rustudio_core::doc::binary_to_writer(&mut out, &w.d().dom, &refs).map_err(|e| rt_err(e.to_string()))?;
+        rbx_binary::to_writer(&mut out, &w.d().dom, &refs).map_err(|e| rt_err(e.to_string()))?;
     }
     Ok(Value::Buffer(lua.create_buffer(out)?))
 }
@@ -3057,10 +2901,7 @@ fn serialize(lua: &Lua, list: Table) -> mlua::Result<Value> {
 fn deserialize(lua: &Lua, v: Value) -> mlua::Result<Table> {
     let Value::Buffer(b) = v else { return Err(rt_err("Argument 1 missing or nil")) };
     let bytes = b.to_vec();
-    if !bytes.starts_with(b"<roblox!") {
-        return Err(rt_err("Serializer::checkHeaderForXML can't read header"));
-    }
-    let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| rt_err(e.to_string()))?;
+    let dom = rustudio_core::doc::Document::decode(&bytes).map_err(rt_err)?;
     let roots = dom.root().children().to_vec();
     let made: Vec<Ref> = {
         let mut w = world(lua)?;
@@ -3108,7 +2949,7 @@ mod offline_data_model_tests {
         runtime.enter(World::new(Document::new_place(), RunMode::Run));
         runtime.bind_globals().unwrap();
         runtime.lua.load(r#"
-            assert(game.ServerRegion == "")
+            assert(game.ServerRegion == "Local")
             local ok, err = pcall(function() game.ServerRegion = "invalid" end)
             assert(not ok and err == "Unable to assign property ServerRegion. Property is read only")
         "#).exec().unwrap();
@@ -3172,257 +3013,156 @@ mod offline_data_model_tests {
         assert!(!crate::gui::share().core_menu_open);
         runtime.leave();
     }
-}
 
-/// BindToSimulation / BindToAnimation under fixed simulation (Studio 0.749,
-/// measured), driven frame by frame as Play does (Runtime::sim_binds).
-#[cfg(test)]
-mod fixed_simulation_bind_tests {
-    use crate::runtime::{BindKind, RunMode, Runtime, World};
-    use rustudio_core::doc::Document;
-    use rustudio_core::log::Level;
-
-    fn server_world(fixed: bool) -> Runtime {
+    #[test]
+    fn http_service_enabled_and_routing_rules() {
         let mut doc = Document::new_place();
-        if fixed {
-            rustudio_core::authority::set_server(&mut doc);
-        }
+        let root = doc.dom.root_ref();
+        let hs = doc
+            .find_child(root, "HttpService")
+            .unwrap_or_else(|| doc.insert(root, rbx_dom_weak::InstanceBuilder::new("HttpService").with_name("HttpService")));
+
+        // 1. Default HttpEnabled = false blocks GetAsync.
         let runtime = Runtime::new().unwrap();
-        let mut w = World::new(doc, RunMode::Run);
-        w.sim.fixed = fixed;
-        runtime.enter(w);
+        runtime.enter(World::new(doc.clone_for_play("Play Off".into()), RunMode::Play));
         runtime.bind_globals().unwrap();
         runtime
-    }
-
-    fn run(rt: &Runtime, code: &str) {
-        rt.lua.load(code).set_name("=ReplicatedStorage.Module").exec().unwrap();
-        rt.dispatch();
-    }
-
-    fn frames(rt: &Runtime, range: std::ops::Range<u64>) {
-        for f in range {
-            rt.sim_binds(BindKind::Animation, f);
-            rt.sim_binds(BindKind::Simulation, f);
-        }
-    }
-
-    fn global(rt: &Runtime, code: &str) -> String {
-        rt.lua.load(code).eval::<String>().unwrap()
-    }
-
-    #[test]
-    fn priority_runs_low_first_and_ties_later_first() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.order = {}
-            local rs = game:GetService("RunService")
-            for _, p in { { 3000, "3000" }, { 1000, "1000" }, { 2000, "a" }, { 2000, "b" } } do
-                rs:BindToSimulation(function() table.insert(_G.order, p[2]) end, Enum.StepFrequency.Hz60, p[1])
-            end
-        "#);
-        frames(&rt, 0..1);
-        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "1000,b,a,3000");
-        rt.leave();
-    }
-
-    /// Studio 0.749: six bindings at the default priority, made Hz60 first … Hz1 last,
-    /// ran Hz60 first at frame 0.
-    #[test]
-    fn equal_priority_runs_the_faster_frequency_first() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.order = {}
-            local rs = game:GetService("RunService")
-            for _, f in { "Hz60", "Hz30", "Hz1" } do
-                rs:BindToSimulation(function() table.insert(_G.order, f) end, Enum.StepFrequency[f])
-            end
-        "#);
-        frames(&rt, 0..1);
-        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "Hz60,Hz30,Hz1");
-        rt.leave();
-    }
-
-    #[test]
-    fn delta_time_is_the_frequency_period() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.calls = {}
-            game:GetService("RunService"):BindToSimulation(function(dt)
-                table.insert(_G.calls, string.format("%d:%.4f", _G.frame, dt))
-            end, Enum.StepFrequency.Hz15)
-        "#);
-        for f in 0..10 {
-            rt.lua.load(format!("_G.frame = {f}")).exec().unwrap();
-            frames(&rt, f..f + 1);
-        }
-        assert_eq!(global(&rt, "return table.concat(_G.calls, ' ')"), "0:0.0667 4:0.0667 8:0.0667");
-        rt.leave();
-    }
-
-    #[test]
-    fn disconnect_inside_the_callback_stops_the_next_call() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.n = 0
-            local c
-            c = game:GetService("RunService"):BindToSimulation(function()
-                _G.n += 1
-                c:Disconnect()
-            end, Enum.StepFrequency.Hz60)
-        "#);
-        frames(&rt, 0..5);
-        assert_eq!(global(&rt, "return tostring(_G.n)"), "1");
-        rt.leave();
-    }
-
-    #[test]
-    fn erroring_callback_stays_bound() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.n = 0
-            game:GetService("RunService"):BindToSimulation(function()
-                _G.n += 1
-                if _G.n <= 3 then error("boom " .. _G.n) end
-            end, Enum.StepFrequency.Hz60)
-        "#);
-        frames(&rt, 0..10);
-        assert_eq!(global(&rt, "return tostring(_G.n)"), "10");
-        let errors: Vec<String> = rt
-            .world_mut()
-            .unwrap()
-            .output
-            .iter()
-            .filter(|(l, m)| *l == Level::Error && m.contains("boom"))
-            .map(|(_, m)| m.clone())
-            .collect();
-        assert_eq!(errors.len(), 3, "{errors:?}");
-        assert!(errors.iter().all(|m| m.contains("ReplicatedStorage.Module")), "{errors:?}");
-        rt.leave();
-    }
-
-    #[test]
-    fn bind_to_animation_runs_before_bind_to_simulation() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.order = {}
-            local rs = game:GetService("RunService")
-            rs:BindToSimulation(function() table.insert(_G.order, "sim") end, Enum.StepFrequency.Hz60, 1)
-            rs:BindToAnimation(function() table.insert(_G.order, "anim") end, Enum.StepFrequency.Hz60, 9000)
-        "#);
-        frames(&rt, 0..1);
-        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "anim,sim");
-        rt.leave();
-    }
-
-    #[test]
-    fn a_binding_made_in_a_frame_starts_on_the_next() {
-        let rt = server_world(true);
-        run(&rt, r#"
-            _G.late = 0
-            local rs = game:GetService("RunService")
-            local made = false
-            rs:BindToAnimation(function()
-                if made then return end
-                made = true
-                -- (BindToSimulation itself has no simulation access: a
-                -- deferred thread binds, between this frame's animation
-                -- and simulation callbacks.)
-                task.defer(function()
-                    rs:BindToSimulation(function() _G.late += 1 end, Enum.StepFrequency.Hz60)
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == false, "HttpEnabled should default to false")
+                local ok, err = pcall(function()
+                    return hs:GetAsync("https://example.com/")
                 end)
-            end, Enum.StepFrequency.Hz60)
-        "#);
-        frames(&rt, 0..1);
-        assert_eq!(global(&rt, "return tostring(_G.late)"), "0");
-        frames(&rt, 1..3);
-        assert_eq!(global(&rt, "return tostring(_G.late)"), "2");
-        rt.leave();
+                assert(not ok and string.find(tostring(err), "HTTP requests are not enabled", 1, true),
+                    "expected disabled error, got: " .. tostring(err))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+
+        // 2. Enabling HttpService.HttpEnabled on the Document persists across clone_for_play
+        //    and routes Open Cloud URLs past the Roblox domain block while still blocking
+        //    non-Open-Cloud *.roblox.com URLs and path traversal.
+        doc.set_props(
+            "HttpService.HttpEnabled",
+            vec![(hs, rbx_dom_weak::ustr("HttpEnabled"), rbx_dom_weak::types::Variant::Bool(true))],
+            None,
+        );
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("Play On".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == true, "HttpEnabled=true must survive clone_for_play")
+
+                local ok_rbx, err_rbx = pcall(function()
+                    return hs:RequestAsync({ Url = "https://users.roblox.com/v1/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_rbx and string.find(tostring(err_rbx), "not allowed to access that Roblox resource", 1, true),
+                    "expected Roblox resource block, got: " .. tostring(err_rbx))
+
+                local ok_trav, err_trav = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/../secret", Method = "BADMETHOD" })
+                end)
+                assert(not ok_trav and string.find(tostring(err_trav), "not allowed to access that Roblox resource", 1, true),
+                    "expected traversal block, got: " .. tostring(err_trav))
+
+                local ok_oc, err_oc = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_oc and string.find(tostring(err_oc), "HttpError: Aborted", 1, true),
+                    "Open Cloud URL should pass domain check and reach method validation, got: " .. tostring(err_oc))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
     }
 
-    /// Studio 0.749: without fixed simulation both return connections
-    /// and run about once per rendered frame (not per simulation frame).
     #[test]
-    fn binding_without_fixed_simulation_runs_per_frame() {
-        let rt = server_world(false);
-        run(&rt, r#"
-            _G.n, _G.a = 0, 0
-            local rs = game:GetService("RunService")
-            local c = rs:BindToSimulation(function() _G.n += 1 end, Enum.StepFrequency.Hz60)
-            local d = rs:BindToAnimation(function() _G.a += 1 end, Enum.StepFrequency.Hz60)
-            assert(typeof(c) == "RBXScriptConnection" and typeof(d) == "RBXScriptConnection")
-        "#);
+    fn run_service_named_bind_and_unbind_simulation() {
+        let doc = Document::new_place();
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("SimBind".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local RunService = game:GetService("RunService")
+                _G.log = {}
+
+                -- Legacy signature: BindToSimulation(fn, freq?, priority?)
+                local legacy_conn = RunService:BindToSimulation(function(dt)
+                    table.insert(_G.log, "legacy")
+                end, Enum.StepFrequency.Hz60, 300)
+                assert(legacy_conn and legacy_conn.Connected)
+
+                -- Named signature: BindToSimulation(name, priority, fn)
+                local first_conn = RunService:BindToSimulation("HeroSim", 200, function(dt)
+                    table.insert(_G.log, "first")
+                end)
+                assert(first_conn and first_conn.Connected)
+
+                -- Replacing a prior bind with the same name disconnects the old connection
+                local second_conn = RunService:BindToSimulation("HeroSim", 100, function(dt)
+                    table.insert(_G.log, "second")
+                end)
+                assert(not first_conn.Connected, "re-binding same name should disconnect prior bind")
+                assert(second_conn and second_conn.Connected)
+                _G.second_conn = second_conn
+                _G.legacy_conn = legacy_conn
+                "#,
+            )
+            .exec()
+            .unwrap();
+
         let rs = {
-            let w = rt.world_mut().unwrap();
-            let d = w.doc.as_ref().unwrap();
+            let w = runtime.world_mut().unwrap();
+            let d = w.d();
             d.find_child(d.dom.root_ref(), "RunService").unwrap()
         };
-        for _ in 0..3 {
-            rt.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 60.0)]);
-            rt.step(1.0 / 60.0);
-        }
-        assert_eq!(global(&rt, "return _G.n .. ',' .. _G.a"), "3,3");
-        rt.leave();
-    }
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
 
-    #[test]
-    fn linking_service_registers_and_delivers_urls_without_stub_warnings() {
-        let rt = server_world(false);
-        let denied = rt
+        runtime
             .lua
-            .load(r#"game:GetService("LinkingService"):RegisterLuaUrl("roblox://experiences")"#)
-            .set_name("=ReplicatedStorage.Module")
-            .exec();
-        assert!(denied.is_err(), "regular script must lack RobloxScript capability");
+            .load(
+                r#"
+                assert(#_G.log == 2 and _G.log[1] == "second" and _G.log[2] == "legacy",
+                    "expected priority-ordered [second, legacy], got: " .. table.concat(_G.log, ","))
+                _G.log = {}
 
-        crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
-            rt.lua
-                .load(r#"
-                    local ls = game:GetService("LinkingService")
-                    assert(ls:IsUrlRegistered("roblox://experiences") == false)
-                    ls:RegisterLuaUrl("roblox://experiences")
-                    assert(ls:IsUrlRegistered("roblox://experiences") == true)
-                    assert(ls:GetLastLuaUrl() == nil)
-                    assert(next(ls:GetAndClearLastPendingUrl()) == nil)
+                local RunService = game:GetService("RunService")
+                RunService:UnbindFromSimulation("HeroSim")
+                assert(not _G.second_conn.Connected, "UnbindFromSimulation must disconnect matching bind")
+                -- Unbinding a missing name is a safe no-op
+                RunService:UnbindFromSimulation("DoesNotExist")
+                "#,
+            )
+            .exec()
+            .unwrap();
 
-                    local seen = {}
-                    ls.OnLuaUrl:Connect(function(u) table.insert(seen, u) end)
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
 
-                    -- Queued while delivery is stopped; delivered on StartLuaUrlDelivery.
-                    ls:DetectUrl("roblox://experiences/start?placeId=1")
-                    assert(ls:GetLastLuaUrl() == "roblox://experiences/start?placeId=1")
-                    assert(#seen == 0)
-                    ls:StartLuaUrlDelivery()
-                    assert(#seen == 1 and seen[1] == "roblox://experiences/start?placeId=1")
-                    assert(next(ls:GetAndClearLastPendingUrl()) == nil)
-
-                    -- Delivered immediately while delivery is active.
-                    ls:DetectUrl("roblox://experiences/start?placeId=2")
-                    assert(#seen == 2 and seen[2] == "roblox://experiences/start?placeId=2")
-
-                    -- Queued again after StopLuaUrlDelivery and readable via GetAndClearLastPendingUrl.
-                    ls:StopLuaUrlDelivery()
-                    ls:DetectUrl("roblox://experiences/start?placeId=3")
-                    assert(#seen == 2)
-                    local pending = ls:GetAndClearLastPendingUrl()
-                    assert(pending.url == "roblox://experiences/start?placeId=3")
-                    assert(next(ls:GetAndClearLastPendingUrl()) == nil)
-
-                    assert(ls:OpenUrl("https://www.roblox.com") == false)
-                    assert(ls:SupportsSwitchToSettingsApp() == false)
-                    ls:SwitchToSettingsApp()
-                    _G.ok = true
-                "#)
-                .set_name("=CoreGui.RobloxGui.CoreScripts/LinkingTest")
-                .exec()
-                .unwrap();
-        });
-        rt.dispatch();
-        assert_eq!(global(&rt, "return tostring(_G.ok)"), "true");
-        let output = rt.leave().output;
-        assert!(
-            output.iter().all(|(_, msg)| !msg.contains("is a stub")),
-            "unexpected stub warning: {output:?}"
-        );
+        runtime
+            .lua
+            .load(
+                r#"
+                assert(#_G.log == 1 and _G.log[1] == "legacy",
+                    "only legacy bind should run after UnbindFromSimulation, got: " .. table.concat(_G.log, ","))
+                _G.legacy_conn:Disconnect()
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
     }
 }

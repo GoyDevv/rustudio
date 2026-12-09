@@ -14,13 +14,7 @@ impl PhysicalKeys {
     /// Folds this frame's raw input in (from the frame's input hook, before
     /// egui reads the events).
     pub fn ingest(&mut self, raw: &egui::RawInput) {
-        self.ingest_events(&raw.events);
-    }
-
-    /// Folds raw egui events in (used by secondary OS client windows whose
-    /// events arrive inside `show_viewport_immediate`).
-    pub fn ingest_events(&mut self, events: &[egui::Event]) {
-        for e in events {
+        for e in &raw.events {
             match e {
                 egui::Event::Key {
                     key,
@@ -42,11 +36,6 @@ impl PhysicalKeys {
                 _ => {}
             }
         }
-    }
-
-    /// Clears all held keys (e.g. when a secondary OS window loses focus).
-    pub fn clear(&mut self) {
-        self.down.clear();
     }
 
     /// Play has the keyboard: Tab is the game's (the player list toggle),

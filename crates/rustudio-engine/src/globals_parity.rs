@@ -17,7 +17,7 @@
 //!   (`lua_setpointerencodekey`, as Roblox does) with a random key per VM.
 //! * collectgarbage/loadstring/version/require/task.cancel… as measured.
 
-use mlua::{ffi, Function, Lua, Table, Thread, Value};
+use mlua::{ffi, Function, Lua, Table, Value};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 
@@ -28,38 +28,6 @@ pub const LOCKED: &str = "The metatable is locked";
 unsafe extern "C-unwind" {
     // vendor/luau0-src lapi.cpp (rustudio patch)
     fn lua_setcfunctionname(l: *mut ffi::lua_State, idx: c_int, name: *const c_char);
-    // vendor/luau0-src lbaselib.cpp (rustudio patch)
-    fn lua_rsthreadenv(l: *mut ffi::lua_State) -> c_int;
-}
-
-/// The running thread's Roblox-visible `getfenv(0)` table, without clearing
-/// `safeenv` (so `RBXScriptSignal:Connect` can preserve the connector's
-/// environment when invoking wrapper closures such as Roact's
-/// `SingleEventManager`).
-pub fn current_thread_env(lua: &Lua) -> Option<Table> {
-    unsafe {
-        lua.exec_raw::<Value>((), |l| {
-            if lua_rsthreadenv(l) == 0 {
-                ffi::lua_pushnil(l);
-            }
-        })
-        .ok()
-        .and_then(|v| match v {
-            Value::Table(t) => Some(t),
-            _ => None,
-        })
-    }
-}
-
-/// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
-/// in registry `"rs_thread_envs"` (checked by `lbaselib.cpp:threadenv`).
-pub fn set_thread_env(lua: &Lua, th: &Thread, env: Option<&Table>) {
-    let Ok(tbl) = lua.named_registry_value::<Table>("rs_thread_envs") else { return };
-    let val = match env {
-        Some(t) => Value::Table(t.clone()),
-        None => Value::Nil,
-    };
-    let _ = tbl.raw_set(th.clone(), val);
 }
 
 /// Per-VM pointer-encoding key. Studio's addresses are 16 lowercase hex
@@ -75,8 +43,8 @@ pub fn init_vm(lua: &Lua) {
         h.write_usize(i);
         h.write_usize(lua as *const Lua as usize);
         h.write_u128(
-            rustudio_core::time::SystemTime::now()
-                .duration_since(rustudio_core::time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0),
         );
@@ -196,13 +164,122 @@ unsafe extern "C-unwind" fn collectgarbage(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// loadstring in game scripts (ServerScriptService.LoadStringEnabled isn't a
-/// property in this Studio build; both sides refuse, without a position).
-unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
+/// True when `loadstring()` may compile code in this VM:
+/// * Studio plugins (`PLUGIN_IDENT` / `BUILTIN_PLUGIN`), or
+/// * Server scripts when `ServerScriptService.LoadStringEnabled` is `true`.
+/// Client VMs always refuse, matching Roblox.
+fn loadstring_allowed(lua: &Lua) -> bool {
+    if matches!(
+        crate::runtime::security::current(lua),
+        crate::runtime::security::PLUGIN_IDENT | crate::runtime::security::BUILTIN_PLUGIN
+    ) {
+        return true;
+    }
+    let Ok(w) = crate::runtime::world(lua) else {
+        return false;
+    };
+    if !matches!(w.side, crate::runtime::Side::Server) {
+        return false;
+    }
+    let Some(doc) = w.doc.as_ref() else {
+        return false;
+    };
+    let sss = doc
+        .dom
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .find(|&c| doc.dom.get_by_ref(c).is_some_and(|inst| inst.class == "ServerScriptService"));
+    sss.and_then(|r| doc.prop(r, "LoadStringEnabled"))
+        .is_some_and(|v| matches!(v, rbx_types::Variant::Bool(true)))
+}
+
+/// C-API dispatcher for `loadstring` so refusal and argument errors raise
+/// plain Luau string errors via `lua_error` (matching Roblox `pcall` output
+/// without mlua's `"runtime error: ...\nstack traceback:..."` wrapper).
+unsafe extern "C-unwind" fn loadstring_dispatch(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        ffi::lua_settop(l, 0);
-        ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
-        ffi::lua_error(l)
+        let n = ffi::lua_gettop(l);
+        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+        ffi::lua_insert(l, 1);
+        ffi::lua_call(l, n, 3);
+        match ffi::lua_tointeger(l, 1) {
+            0 => {
+                ffi::lua_remove(l, 1);
+                2
+            }
+            1 => {
+                ffi::lua_pushvalue(l, 2);
+                ffi::lua_error(l)
+            }
+            _ => {
+                ffi::luaL_where(l, 1);
+                ffi::lua_pushvalue(l, 2);
+                ffi::lua_concat(l, 2);
+                ffi::lua_error(l)
+            }
+        }
+    }
+}
+
+/// Roblox `loadstring(contents: string, chunkname: string?) -> (fn?, err?)`.
+/// Respects `ServerScriptService.LoadStringEnabled` on the server and refuses
+/// on the client (or when disabled) with `"loadstring() is not available"`.
+fn make_loadstring(lua: &Lua) -> mlua::Result<Function> {
+    let inner = lua.create_function(|lua, args: mlua::MultiValue| {
+        if !loadstring_allowed(lua) {
+            return Ok((
+                1i32,
+                Value::String(lua.create_string("loadstring() is not available")?),
+                Value::Nil,
+            ));
+        }
+        let mut it = args.into_iter();
+        let src = match it.next().unwrap_or(Value::Nil) {
+            Value::String(s) => String::from_utf8_lossy(s.as_bytes().as_ref()).into_owned(),
+            Value::Integer(n) => n.to_string(),
+            Value::Number(n) => n.to_string(),
+            other => {
+                let msg = format!(
+                    "invalid argument #1 to 'loadstring' (string expected, got {})",
+                    other.type_name()
+                );
+                return Ok((2i32, Value::String(lua.create_string(msg)?), Value::Nil));
+            }
+        };
+        let name = match it.next() {
+            None | Some(Value::Nil) => src.clone(),
+            Some(Value::String(s)) => String::from_utf8_lossy(s.as_bytes().as_ref()).into_owned(),
+            Some(Value::Integer(n)) => n.to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(other) => {
+                let msg = format!(
+                    "invalid argument #2 to 'loadstring' (string expected, got {})",
+                    other.type_name()
+                );
+                return Ok((2i32, Value::String(lua.create_string(msg)?), Value::Nil));
+            }
+        };
+        let env = new_env(lua, None)?;
+        let chunk = lua
+            .load(&src)
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .set_name(name)
+            .set_environment(env);
+        match chunk.into_function() {
+            Ok(f) => Ok((0i32, Value::Function(f), Value::Nil)),
+            Err(e) => Ok((
+                0i32,
+                Value::Nil,
+                Value::String(lua.create_string(crate::runtime::describe_error(&e))?),
+            )),
+        }
+    })?;
+    unsafe {
+        lua.exec_raw::<Function>(inner, |l| {
+            ffi::lua_pushcclosurek(l, loadstring_dispatch, c"loadstring".as_ptr(), 1, None);
+        })
     }
 }
 
@@ -227,11 +304,11 @@ unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// Pushes the environment of the function that called require (level 2:
-/// the C function asking, require, its caller), read without getfenv
-/// (which would clear the caller's safeenv and with it Luau's fast paths);
-/// with only C frames below (pcall(require, "./x")), the thread's globals.
-unsafe fn push_caller_env(l: *mut ffi::lua_State) {
+/// `__rs_caller_script()` for require-by-string: the `script` of the
+/// function that called require (level 2: this, require, its caller), read
+/// from that function's environment without getfenv (which would clear the
+/// caller's safeenv and with it Luau's fast paths).
+unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         ffi::lua_settop(l, 0);
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
@@ -244,41 +321,18 @@ unsafe fn push_caller_env(l: *mut ffi::lua_State) {
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
-                    return;
+                    ffi::lua_pushstring(l, c"script".as_ptr());
+                    ffi::lua_rawget(l, -2);
+                    return 1;
                 }
                 ffi::lua_pop(l, 1);
             }
             ffi::lua_pop(l, 1);
             level += 1;
         }
-        ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
-    }
-}
-
-/// `__rs_caller_script()` for require-by-string: the `script` of the
-/// function that called require.
-unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
-    unsafe {
-        push_caller_env(l);
+        // Only C frames below (pcall(require, "./x")): the thread's script.
         ffi::lua_pushstring(l, c"script".as_ptr());
-        ffi::lua_rawget(l, -2);
-        1
-    }
-}
-
-/// `__rs_caller_vm()` for require: the Luau VM (`actor_vm`) of the function
-/// that called require, nil for the main one.
-unsafe extern "C-unwind" fn caller_vm(l: *mut ffi::lua_State) -> c_int {
-    unsafe {
-        push_caller_env(l);
-        ffi::lua_pushstring(l, c"rs_env_vm".as_ptr());
-        ffi::lua_rawget(l, ffi::LUA_REGISTRYINDEX);
-        if ffi::lua_istable(l, -1) == 0 {
-            ffi::lua_pushnil(l);
-            return 1;
-        }
-        ffi::lua_pushvalue(l, -2);
-        ffi::lua_rawget(l, -2);
+        ffi::lua_rawget(l, ffi::LUA_GLOBALSINDEX);
         1
     }
 }
@@ -311,17 +365,9 @@ fn extends(c: char) -> bool {
 pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // _G: its own table per VM, shared by every script of the main VM on
-    // this side; an Actor's scripts have their VM's (`actor_vm`), which
-    // each of their environments maps to here (weakly).
+    // _G: its own table per VM, shared by every script on this side.
     let script_g = lua.create_table()?;
     lua.set_named_registry_value("rs_script_G", script_g)?;
-    lua.set_named_registry_value("rs_actor_vms", lua.create_table()?)?;
-    let env_vm = lua.create_table()?;
-    let weak_keys = lua.create_table()?;
-    weak_keys.raw_set("__mode", "k")?;
-    env_vm.set_metatable(Some(weak_keys))?;
-    lua.set_named_registry_value("rs_env_vm", env_vm)?;
 
     // The environments' shared, locked metatable.
     let env_mt = lua.create_table()?;
@@ -349,14 +395,6 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     let default_env = new_env(lua, None)?;
     lua.set_named_registry_value("rs_public_env", default_env)?;
 
-    // Weak-keyed map of thread -> Roblox-visible getfenv(0) environment
-    // (inherited from the connecting thread by RBXScriptSignal handlers).
-    let thread_envs = lua.create_table()?;
-    let te_mt = lua.create_table()?;
-    te_mt.raw_set("__mode", "k")?;
-    thread_envs.set_metatable(Some(te_mt))?;
-    lua.set_named_registry_value("rs_thread_envs", thread_envs)?;
-
     // The string metatable is locked as well.
     unsafe {
         lua.exec_raw::<()>((), |l| {
@@ -371,7 +409,6 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // require-by-string's context.
     g.raw_set("__rs_caller_script", named_c(lua, "", caller_script)?)?;
-    g.raw_set("__rs_caller_vm", named_c(lua, "", caller_vm)?)?;
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
@@ -406,8 +443,10 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
             let len = bytes.len() as i64;
             let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
             let start = norm(i.unwrap_or(1)).max(1) as usize;
-            let end = (norm(j.unwrap_or(len)).min(len)) as usize;
-            let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
+            let end = norm(j.unwrap_or(len)).clamp(0, len) as usize;
+            let lo = (start - 1).min(bytes.len());
+            let hi = end.min(bytes.len()).max(lo);
+            let text = String::from_utf8_lossy(&bytes[lo..hi]).into_owned();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for (off, c) in text.char_indices() {
                 let a = start + off;
@@ -469,7 +508,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
         public.raw_set(k, v)?;
     }
     // Library functions keep their own names (task.spawn → "spawn", os.clock).
-    for lib in ["task", "os", "debug", "coroutine", "string", "math", "table", "utf8", "buffer", "bit32", "vector", "Instance"] {
+    for lib in ["task", "os", "debug", "coroutine", "string", "math", "table", "utf8", "buffer", "bit32", "vector"] {
         if let Ok(t) = g.raw_get::<Table>(lib) {
             for pair in t.pairs::<Value, Value>() {
                 let (k, v) = pair?;
@@ -481,7 +520,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     }
     public.raw_set("_VERSION", "Luau")?;
     public.raw_set("collectgarbage", named_c(lua, "collectgarbage", collectgarbage)?)?;
-    public.raw_set("loadstring", named_c(lua, "loadstring", loadstring)?)?;
+    public.raw_set("loadstring", make_loadstring(lua)?)?;
     public.raw_set("version", named_c(lua, "version", version)?)?;
     public.raw_set("Version", named_c(lua, "Version", version)?)?;
     // elapsedTime: seconds since the process started (Studio's includes its
@@ -509,56 +548,15 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
 /// reading through to the public globals. Flagged safe for Luau's fast
 /// paths (Luau clears it if the script calls getfenv/setfenv).
 pub fn new_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Table> {
-    new_env_in(lua, script, None)
-}
-
-/// `new_env` in a given Luau VM: `vm` (`actor_vm`) for a script under an
-/// Actor or a module it requires, None for the main one.
-pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua::Result<Table> {
     let env = lua.create_table_with_capacity(0, 4)?;
-    match vm {
-        Some(vm) => {
-            env.raw_set("_G", vm.raw_get::<Table>("G")?)?;
-            env.raw_set("shared", vm.raw_get::<Table>("shared")?)?;
-            reg::<Table>(lua, "rs_env_vm")?.raw_set(&env, vm)?;
-        }
-        None => {
-            env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
-            env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
-        }
-    }
+    env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
+    env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
     if let Some(s) = script {
         env.raw_set("script", s)?;
     }
     env.set_metatable(Some(reg::<Table>(lua, "rs_env_mt")?))?;
     env.set_safeenv(true);
     Ok(env)
-}
-
-/// The Luau VM the scripts under `actor` run in: its own `_G`, `shared`
-/// and module cache (`loaded_by` / `loading_by`, runtime.rs require), made
-/// on first use. Roblox runs Actors' scripts in Luau VMs apart from the
-/// main one: a script there sees neither the main VM's `_G` and `shared`
-/// nor its module results, and a module it requires runs again there.
-/// [verified: Roblox engineers on the DevForum, "Insufficient documentation
-/// about actors" (2619278) and "Data stored in Roblox global `shared` seems
-/// to cross actor boundaries" (2746571): `shared` and `_G` belong to a VM;
-/// several Actors may share one, as many as the CPU has cores. Each Actor
-/// getting a VM to itself is an estimate of that assignment, which the
-/// engine picks and scripts can't observe]
-pub fn actor_vm(lua: &Lua, actor: rbx_dom_weak::types::Ref) -> mlua::Result<Table> {
-    let vms = reg::<Table>(lua, "rs_actor_vms")?;
-    let key = actor.to_string();
-    if let Some(vm) = vms.raw_get::<Option<Table>>(key.as_str())? {
-        return Ok(vm);
-    }
-    let vm = lua.create_table_with_capacity(0, 4)?;
-    vm.raw_set("G", lua.create_table()?)?;
-    vm.raw_set("shared", lua.create_table()?)?;
-    vm.raw_set("loaded_by", lua.create_table()?)?;
-    vm.raw_set("loading_by", lua.create_table()?)?;
-    vms.raw_set(key, &vm)?;
-    Ok(vm)
 }
 
 /// The test harness's environment: scripts' `_G` and `shared`, and every
@@ -774,22 +772,6 @@ mod tests {
         );
     }
 
-    /// A module still loading on another thread (it yielded) is waited for
-    /// and run once, not reported as a cycle: Roblox's cycle check covers only
-    /// the requires on the caller's own stack (runtime.rs `require_impl`).
-    #[test]
-    fn a_require_waits_for_another_threads_load() {
-        let src = r#"
-            local got = {}
-            task.spawn(function() got[1] = require(script.Slow) end)
-            task.spawn(function() got[2] = require(script.Slow) end)
-            task.wait(0.5)
-            print("both", got[1], got[2], _G.slow_loads)
-        "#;
-        let out = run(Side::Server, &[("T", src)], &[("Slow", "_G.slow_loads = (_G.slow_loads or 0) + 1 task.wait(0.1) return 'slow'")]);
-        expect(&out, &["both slow slow 1"]);
-    }
-
     #[test]
     fn require_and_scheduler_messages() {
         let src = r##"
@@ -853,201 +835,93 @@ mod tests {
     }
 
     #[test]
-    fn ael_conformance_parity() {
-        let src = r#"
-            local function info_ok(fn, want_name)
-                local s, l, n, pc, va = debug.info(fn, "slna")
-                return s == "[C]" and l == -1 and n == want_name and pc == 0 and va == true
-            end
-            local function cap_idx(v)
-                local f
-                xpcall(function() return (v :: any).____ end, function() f = debug.info(2, "f") end)
-                return f
-            end
-            local function cap_nc(v)
-                local f
-                xpcall(function() return (v :: any):____() end, function() f = debug.info(2, "f") end)
-                return f
-            end
-
-            -- Missing / unregistered datatypes + debug.info + locked metatables
-            local dw = DockWidgetPluginGuiInfo.new()
-            assert(typeof(dw) == "DockWidgetPluginGuiInfo" and info_ok(DockWidgetPluginGuiInfo.new, "new"))
-            assert(getmetatable(dw) == "The metatable is locked")
-
-            assert(info_ok(CFrame.fromRotationBetweenVectors, "fromRotationBetweenVectors"))
-            local rot = CFrame.fromRotationBetweenVectors(Vector3.xAxis, Vector3.yAxis)
-            assert(typeof(rot) == "CFrame" and (rot:VectorToWorldSpace(Vector3.xAxis) - Vector3.yAxis).Magnitude < 1e-4)
-            assert(pcall(CFrame.fromRotationBetweenVectors, Vector3.zero, Vector3.zero))
-
-            for _, item in {
-                { Path2DControlPoint, Path2DControlPoint.new(), true },
-                { RotationCurveKey, RotationCurveKey.new(1, CFrame.new()), true },
-                { FloatCurveKey, FloatCurveKey.new(1, 1, Enum.KeyInterpolationMode.Linear), true },
-                { ValueCurveKey, ValueCurveKey.new(1, 1), true },
-                { SecurityCapabilities, SecurityCapabilities.fromCurrent(), false },
-            } do
-                local ctor, v, same_nc = item[1], item[2], item[3]
-                assert(info_ok(ctor.new, "new"), typeof(v) .. " ctor name")
-                assert(getmetatable(v) == "The metatable is locked", typeof(v) .. " mt")
-                local idx, nc = cap_idx(v), cap_nc(v)
-                assert(info_ok(idx, "") and info_ok(nc, ""), typeof(v) .. " meta")
-                assert((idx == nc) == same_nc, typeof(v) .. " nc/idx")
-            end
-            assert(info_ok(SecurityCapabilities.fromCurrent, "fromCurrent"))
-            assert(info_ok(Instance.new, "new"))
-
-            -- Distinct deprecated Instance method closures vs auto-lowercased aliases
-            local idx = cap_idx(game)
-            assert(idx(workspace, "GetChildren") == idx(game, "GetChildren"))
-            assert(idx(workspace, "GetChildren") ~= idx(game, "getChildren"))
-            assert(idx(workspace, "FindFirstChild") ~= idx(game, "findFirstChild"))
-            assert(idx(workspace, "FindFirstChildWhichIsA") == idx(game, "findFirstChildWhichIsA"))
-            assert(idx(workspace, "IsA") ~= idx(game, "isA"))
-            assert(idx(game, "getService") ~= idx(game, "GetService"))
-            assert(idx(workspace, "GetAttribute") == idx(game, "getAttribute"))
-
-            -- Embedded NUL-byte truncation in Instance.new, __index errors, QueryDescendants, GetService, Signals, Enums
-            local s, e = pcall(idx, game, "GetChildren" .. string.rep("\0", 245))
-            assert(not s and string.find(e, "GetChildren is not a valid member of DataModel", 1, true))
-            local part = Instance.new("Part\0trailing")
-            assert(typeof(part) == "Instance" and part.ClassName == "Part")
-            assert(part.Elasticity == 0.5 and math.abs(part.Friction - 0.3) < 1e-6)
-            assert(part.CurrentPhysicalProperties == PhysicalProperties.new(0.7, 0.3, 0.5, 1, 1, 0.3))
-
-            -- Lowercase __newindex rules & brickColor sync
-            local ni
-            xpcall(function() (game :: any)[nil] = nil end, function() ni = debug.info(2, "f") end)
-            s, e = pcall(ni, part, "position", Vector3.new(1, 2, 3))
-            assert(not s and e == 'position is not a valid member of Part "Part"')
-            local red = BrickColor.Red()
-            s, e = pcall(ni, part, "brickColor", red)
-            assert(s and part.BrickColor == red and not rawequal(part.BrickColor, red))
-
-            -- Random __namecall self-check (real Instance + spoofed __type proxy) and NextUnitVector
-            local rnc = cap_nc(Random.new(1))
-            local proxy = newproxy(true)
-            getmetatable(proxy).__namecall = function() return true end
-            proxy:NextInteger()
-            s, e = pcall(rnc, part)
-            assert(not s and e == "invalid argument #1 (Random expected, got Instance)")
-            local proxy2 = newproxy(true)
-            getmetatable(proxy2).__type = "Random"
-            s, e = pcall(rnc, proxy2)
-            assert(not s and e == "invalid argument #1 (Random expected, got userdata)")
-            local uv = Random.new(67):NextUnitVector()
-            assert(uv == vector.create(-0.6120325922966003, 0.7562759518623352, -0.23122042417526245))
-
-            -- Service names, GetService NUL truncation & capability checks, QueryDescendants
-            assert(game:GetService("RunService").Name == "Run Service")
-            assert(game:GetService("TeleportService").Name == "Teleport Service")
-            assert(game:GetService("ScriptContext").Name == "Script Context")
-            assert(game:GetService("Players\0x") == game:GetService("Players"))
-            s, e = pcall(function() return game:GetService("NetworkClient\0x") end)
-            assert(not s and e == "The current thread cannot create 'NetworkClient' (lacking capability Plugin)")
-            s, e = pcall(function() return game:GetService("Player\0x") end)
-            assert(not s and e == "The current thread cannot create 'Player' (lacking capability WritePlayer)")
-            s, e = pcall(function() return game:GetService("AuroraScript\0x") end)
-            assert(not s and e == "This type can not be instantiated")
-            assert(game:QueryDescendants(">ReplicatedFirst\0x")[1] == game:GetService("ReplicatedFirst"))
-
-            -- Read-only Ref property checks type before read-only
-            local players = game:GetService("Players")
-            s, e = pcall(ni, players, "localPlayer", 1)
-            assert(not s and e == "Unable to assign property localPlayer. Player expected, got number")
-            s, e = pcall(ni, players, "localPlayer", players.LocalPlayer)
-            assert(not s and e == "Unable to assign property localPlayer. Property is read only")
-
-            -- GetPropertyChangedSignal rejects non-properties
-            s, e = pcall(function() return part:GetPropertyChangedSignal("Changed") end)
-            assert(not s and e == "Changed is not a valid property name.")
-
-            -- Color3 NaN ToHSV/ToHex & fromHex NUL truncation/length
-            local c1, c2 = Color3.new(0/0, 0, 0), Color3.new(0, 0/0, 0/0)
-            local h1, s1, v1 = c1:ToHSV()
-            local h2, s2, v2 = c2:ToHSV()
-            assert(h1 ~= h1 and s1 ~= s1 and v1 ~= v1)
-            assert(h2 == h2 and s2 == s2 and v2 == v2)
-            s, e = pcall(function() return c1:ToHex() end)
-            assert(not s and e == "Unable to convert color to valid hex code")
-            assert(pcall(Color3.fromHex, "000\0hello"))
-            s, e = pcall(Color3.fromHex, "00000\0hello")
-            assert(not s and e == "Unable to convert characters to hex value")
-
-            -- DateTime bounds & overflow (no Rust panic)
-            local lim = DateTime.fromUnixTimestamp(253402300799.99997)
-            assert(lim.UnixTimestampMillis == 253402300799000)
-            s, e = pcall(DateTime.fromUnixTimestamp, 253402300800)
-            assert(not s and e == "Error interpreting timestamp as a precise point in time. Fields out of range. UnixTimestamp should be between -17987443200 and 253402300799.")
-            s, e = pcall(DateTime.fromUnixTimestampMillis, 253402300800000)
-            assert(not s and e == "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.")
-            s, e = pcall(DateTime.fromUniversalTime, 1399.9)
-            assert(not s and e == "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.")
-            s, e = pcall(DateTime.fromUniversalTime, 5848, 11, 20, 4, -math.huge, 0/0, 0/0)
-            assert(not s)
-
-            -- task.spawn refuses already-waiting thread with plain string error
-            local main = coroutine.running()
-            local spawn_err
-            task.defer(function()
-                local _, err = pcall(task.spawn, main)
-                spawn_err = err
+    fn loadstring_respects_server_script_service_flag() {
+        let script_src = r#"
+            local ok, res, err = pcall(function()
+                local f, compile_err = loadstring("return 20 + 22", "MathChunk")
+                if not f then
+                    return nil, compile_err
+                end
+                return f(), nil
             end)
-            task.wait()
-            assert(spawn_err == "Cannot call task.spawn on a thread that is already 'waiting' in the task library")
+            print("run", ok, res, err)
 
-            print("ALL_OK")
-        "#;
-        let out = run(Side::Server, &[("AEL", src)], &[]);
-        expect(&out, &["ALL_OK"]);
-        assert_eq!(out, vec!["ALL_OK"], "unexpected output: {out:#?}");
-    }
+            local ok_syn, f_syn, err_syn = pcall(loadstring, "if then")
+            print("syntax", ok_syn, f_syn, type(err_syn))
 
-    #[test]
-    fn signal_wrapper_preserves_connector_fenv() {
-        // Mirrors Roact's SingleEventManager connecting an event on behalf of
-        // F3X's Core ModuleScript: inside the callback, getfenv(0) must be the
-        // connecting thread's environment (Core), not the wrapper module's,
-        // while requiring a nested ModuleScript inside the callback still gives
-        // that module its own getfenv(0).
-        let main = r#"
-            local Core = require(script.Core)
-            Core.Fire()
-            task.wait(0.05)
-            print("DONE", Core.Result)
-        "#;
-        let wrapper = r#"
-            local W = {}
-            function W.connect(ev, fn)
-                return ev:Connect(function(...)
-                    fn(...)
-                end)
-            end
-            return W
-        "#;
-        let inner = r#"
-            return { own = getfenv(0) == getfenv(1), script = getfenv(0).script == script }
-        "#;
-        let core = r#"
-            local Core = getfenv(0)
-            Scope = "Workspace"
-            local W = require(script.Parent.Wrapper)
-            local ev = Instance.new("BindableEvent")
-            W.connect(ev.Event, function()
-                local e0 = getfenv(0)
-                local nested = require(script.Parent.Inner)
-                Core.Result = tostring(e0 == Core) .. "/" .. tostring(e0.Scope) .. "/" .. tostring(nested.own) .. "/" .. tostring(nested.script)
+            local ok_g, val_g = pcall(function()
+                _G.ls_probe = 99
+                return assert(loadstring("return _G.ls_probe + math.floor(1.5)"))()
             end)
-            function Core.Fire()
-                ev:Fire()
-            end
-            return Core
+            print("globals", ok_g, val_g)
         "#;
-        let out = run(
-            Side::Server,
-            &[("Main", main)],
-            &[("Wrapper", wrapper), ("Inner", inner), ("Core", core)],
+
+        let run_with_flag = |side: Side, enabled: bool| -> Vec<String> {
+            super::TEST_INTERNALS.with(|t| t.set(false));
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let sss = d.find_child(root, "ServerScriptService").unwrap();
+            if enabled {
+                if let Some(inst) = d.dom.get_by_ref_mut(sss) {
+                    inst.properties.insert(
+                        rbx_dom_weak::ustr("LoadStringEnabled"),
+                        rbx_types::Variant::Bool(true),
+                    );
+                }
+            }
+            let parent = match side {
+                Side::Server => sss,
+                _ => {
+                    let sp = d.find_child(root, "StarterPlayer").unwrap();
+                    d.find_child(sp, "StarterPlayerScripts").unwrap()
+                }
+            };
+            let class = if matches!(side, Side::Server) { "Script" } else { "LocalScript" };
+            let r = d.dom.insert(
+                parent,
+                InstanceBuilder::new(class)
+                    .with_name("LS")
+                    .with_property("Source", script_src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Run);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.run_script(r);
+            for _ in 0..10 {
+                rt.step(1.0 / 60.0);
+            }
+            rt.leave()
+                .output
+                .iter()
+                .map(|(_, t)| t.split("  —").next().unwrap_or("").to_string())
+                .collect()
+        };
+
+        // Server with LoadStringEnabled = true compiles and runs Luau code.
+        let out_enabled = run_with_flag(Side::Server, true);
+        expect(
+            &out_enabled,
+            &[
+                "run true 42 nil",
+                "syntax true nil string",
+                "globals true 100",
+            ],
         );
-        expect(&out, &["DONE true/Workspace/true/true"]);
+
+        // Server with LoadStringEnabled = false refuses.
+        let out_disabled = run_with_flag(Side::Server, false);
+        expect(
+            &out_disabled,
+            &["syntax false loadstring() is not available nil"],
+        );
+
+        // Client always refuses even when ServerScriptService.LoadStringEnabled = true.
+        let out_client = run_with_flag(Side::Client, true);
+        expect(
+            &out_client,
+            &["syntax false loadstring() is not available nil"],
+        );
     }
 }

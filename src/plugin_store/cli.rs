@@ -94,26 +94,12 @@ pub fn run(argv: &[String]) -> Option<i32> {
                 store.merge_cloud(&rows);
                 store.merge_details(&info, &det);
                 store.save().map_err(|e| e.to_string())?;
-                let stale = store.stale_cloud_rows(&rows);
-                if !stale.is_empty() {
-                    if let Err(f) = rp::update_metadata_batch(s, &stale) {
-                        eprintln!("warning: couldn't sync plugin metadata to Roblox: {}", f.describe());
-                    }
-                }
                 list(&store, has("--json"));
             } else if has("--install-plugin") || has("--update-plugin") {
-                let is_install = has("--install-plugin");
-                let a = id_arg(if is_install { "--install-plugin" } else { "--update-plugin" })?;
-                let (meta, bytes) = manager::fetch_for_install(s, client.user_id(), a, is_install).map_err(|f| f.describe())?;
+                let a = id_arg(if has("--install-plugin") { "--install-plugin" } else { "--update-plugin" })?;
+                let (meta, bytes) = manager::fetch_for_install(s, client.user_id(), a, has("--install-plugin")).map_err(|f| f.describe())?;
                 let n = super::check_model_bytes(&bytes)?;
                 let p = store.install_bytes(meta, &bytes)?;
-                if let Some(row) = store.cloud_row(a) {
-                    let sync = if is_install { rp::create_metadata(s, &row) } else { rp::upsert_metadata(s, &row) };
-                    match sync {
-                        Ok(()) => store.mark_cloud_synced(a),
-                        Err(f) => eprintln!("warning: couldn't sync plugin metadata to Roblox: {}", f.describe()),
-                    }
-                }
                 println!("installed {} \"{}\" v{} ({} bytes, {n} instances) -> {}", p.id, p.name, p.version.unwrap_or(0), bytes.len(), p.path.display());
             } else if has("--search-plugins") {
                 let i = pos("--search-plugins").unwrap();
@@ -154,9 +140,9 @@ pub fn to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.starts_with(b"<roblox!") {
         return Ok(bytes.to_vec());
     }
-    let dom = rbx_xml::from_reader_default(bytes).map_err(|e| e.to_string())?;
+    let dom = rustudio_core::doc::Document::decode_xml(bytes)?;
     let mut out = Vec::new();
-    rustudio_core::doc::binary_to_writer(&mut out, &dom, dom.root().children()).map_err(|e| e.to_string())?;
+    rbx_binary::to_writer(&mut out, &dom, dom.root().children()).map_err(|e| e.to_string())?;
     Ok(out)
 }
 

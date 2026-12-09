@@ -16,20 +16,22 @@
 //! stored form ("[Server] msg  —  Path.To.Script:12", which the harnesses
 //! read); this only draws them.
 
-use std::collections::HashSet;
-
 use egui::{Color32, FontId, RichText, Sense, Vec2};
 
 use crate::app::{Editor, Level, LogLine};
 use rustudio_engine::runtime::{error_origin, STACK_MARK};
-use rustudio_engine::theme;
 
+#[allow(dead_code)]
 pub const PRINT: Color32 = Color32::from_rgb(188, 190, 200);
+#[allow(dead_code)]
 pub const WARN: Color32 = Color32::from_rgb(245, 118, 48);
+#[allow(dead_code)]
 pub const ERROR: Color32 = Color32::from_rgb(231, 87, 80);
+#[allow(dead_code)]
 pub const INFO: Color32 = Color32::from_rgb(143, 180, 255);
-pub const SYSTEM: Color32 = Color32::from_rgb(223, 106, 247);
+#[allow(dead_code)]
 pub const SERVER_BAR: Color32 = Color32::from_rgb(0, 204, 103);
+#[allow(dead_code)]
 pub const CLIENT_BAR: Color32 = Color32::from_rgb(52, 154, 213);
 const LINE_H: f32 = 15.0;
 
@@ -53,7 +55,6 @@ pub enum Kind {
     Info,
     Warn,
     Error,
-    System,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,27 @@ pub struct Shown<'a> {
     pub message: &'a str,
     /// "Script:line" (the last part of the source path), when there is one.
     pub source: Option<String>,
+    /// Full `(script_path, line)` when known, used for click-to-jump.
+    pub source_full: Option<(String, u32)>,
+}
+
+/// A clickable script reference span in a rendered output line (char offsets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptLink {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub script: String,
+    pub line: u32,
+}
+
+fn parse_path_line(loc: &str) -> Option<(String, u32)> {
+    let (path, line_str) = loc.rsplit_once(':')?;
+    let path = path.trim();
+    if path.is_empty() || !line_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let line: u32 = line_str.parse().ok()?;
+    (line >= 1).then(|| (path.to_string(), line))
 }
 
 fn short_loc(loc: &str) -> String {
@@ -85,61 +107,100 @@ fn short_loc(loc: &str) -> String {
     }
 }
 
-/// Matches a multi-client tag prefix like `"[Player1] "` and returns the rest.
-fn strip_player_tag(t: &str) -> Option<&str> {
-    let after = t.strip_prefix("[Player")?;
-    let end = after.find("] ")?;
-    let digits = &after[..end];
-    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-        Some(&after[end + 2..])
-    } else {
-        None
-    }
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
 }
 
-/// Extracts the full script DataModel path and optional 1-based line number
-/// from a stored Output log line (for clickable jump-to-script).
-pub fn parse_script_location(l: &LogLine) -> Option<(String, Option<u32>)> {
-    let mut t = l.text.as_str();
-    if let Some(rest) = t
-        .strip_prefix("[Server] ")
-        .or_else(|| t.strip_prefix("[Client] "))
-        .or_else(|| strip_player_tag(t))
-    {
-        t = rest;
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_valid_script_path(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
     }
-    if let Some(rest) = t.strip_prefix(STACK_MARK) {
-        t = rest;
-    }
-    if let Some((_, loc)) = t.rsplit_once("  —  ") {
-        let loc = loc.trim();
-        if let Some((path, num)) = loc.rsplit_once(':') {
-            if let Ok(line) = num.parse::<u32>() {
-                if !path.is_empty() {
-                    return Some((path.to_string(), Some(line)));
+    s.split('.').all(|seg| {
+        let b = seg.as_bytes();
+        !b.is_empty() && is_ident_start(b[0]) && b.iter().all(|&c| is_ident_char(c))
+    })
+}
+
+/// Scans `text` for clickable `ScriptName:Line`, `Path.To.Script:Line`, and
+/// `Script 'Path.To.Script', Line N` references, returning spans as
+/// `(byte_start, byte_end, script_path, line)`.
+fn scan_script_refs_bytes(text: &str) -> Vec<(usize, usize, String, u32)> {
+    let mut out: Vec<(usize, usize, String, u32)> = Vec::new();
+    let bytes = text.as_bytes();
+
+    // Pattern 1: `'Path.To.Script', Line 123` (Roblox stack frames)
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if let Some(rel_end) = text[i + 1..].find('\'') {
+                let q_end = i + 1 + rel_end;
+                let path = &text[i + 1..q_end];
+                let after = &text[q_end + 1..];
+                if let Some(rest) = after.strip_prefix(", Line ") {
+                    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digits_len > 0 && !path.is_empty() {
+                        if let Ok(line) = rest[..digits_len].parse::<u32>() {
+                            if line >= 1 {
+                                let span_end = q_end + 1 + ", Line ".len() + digits_len;
+                                out.push((i, span_end, path.to_string(), line));
+                                i = span_end;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if !loc.is_empty() {
-            return Some((loc.to_string(), None));
-        }
+        i += 1;
     }
-    if let Some((path, line)) = error_origin(t) {
-        return Some((path.to_string(), Some(line as u32)));
-    }
-    if let Some(rest) = t.strip_prefix("Script '") {
-        if let Some((path, tail)) = rest.split_once('\'') {
-            let line = tail
-                .split("Line ")
-                .nth(1)
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                .and_then(|n| n.parse::<u32>().ok());
-            if !path.is_empty() {
-                return Some((path.to_string(), line));
+
+    // Pattern 2: `Path.To.Script:Line` or `ScriptName:Line`
+    let mut colon = 0;
+    while colon < bytes.len() {
+        if bytes[colon] == b':' {
+            // Digits immediately after ':'
+            let mut end = colon + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let valid_after = end > colon + 1
+                && !(end < bytes.len() && bytes[end] == b':' && bytes.get(end + 1).is_some_and(|b| b.is_ascii_digit()))
+                && !bytes.get(end).is_some_and(|&b| is_ident_char(b));
+            if valid_after {
+                // Walk backwards across identifier segments separated by '.'
+                let mut start = colon;
+                while start > 0 && (is_ident_char(bytes[start - 1]) || bytes[start - 1] == b'.') {
+                    start -= 1;
+                }
+                // Trim leading dots
+                while start < colon && bytes[start] == b'.' {
+                    start += 1;
+                }
+                let boundary_ok = start == 0 || !matches!(bytes[start - 1], b'/' | b':');
+                let candidate = &text[start..colon];
+                if boundary_ok && is_valid_script_path(candidate) {
+                    if let Ok(line) = text[colon + 1..end].parse::<u32>() {
+                        if line >= 1 {
+                            let overlaps = out.iter().any(|(a, b, _, _)| start < *b && end > *a);
+                            if !overlaps {
+                                out.push((start, end, candidate.to_string(), line));
+                            }
+                        }
+                    }
+                }
+                colon = end;
+                continue;
             }
         }
+        colon += 1;
     }
-    None
+
+    out.sort_by_key(|(a, _, _, _)| *a);
+    out
 }
 
 pub fn parse(l: &LogLine) -> Shown<'_> {
@@ -150,10 +211,6 @@ pub fn parse(l: &LogLine) -> Shown<'_> {
     } else if let Some(rest) = t.strip_prefix("[Client] ") {
         t = rest;
         Context::Client
-    } else if strip_player_tag(t).is_some() {
-        // Keep "[Player1] " visible in multi-client Output while giving it the
-        // Client context bar and Client filter behavior.
-        Context::Client
     } else {
         Context::None
     };
@@ -162,26 +219,27 @@ pub fn parse(l: &LogLine) -> Shown<'_> {
         Some(rest) => (rest, true),
         None => (t, false),
     };
-    let (message, source) = match t.rsplit_once("  —  ") {
-        Some((m, loc)) => (m, Some(short_loc(loc))),
+    let (message, source, source_full) = match t.rsplit_once("  —  ") {
+        Some((m, loc)) => (m, Some(short_loc(loc)), parse_path_line(loc)),
         // An error names its script in front: "Full.Name:3: boom - Name:3".
-        None if l.level == Level::Error => (t, error_origin(t).map(|(p, n)| short_loc(&format!("{p}:{n}")))),
-        None => (t, None),
+        None if l.level == Level::Error => match error_origin(t) {
+            Some((p, n)) => (t, Some(short_loc(&format!("{p}:{n}"))), Some((p.to_string(), n))),
+            None => (t, None, None),
+        },
+        None => (t, None, None),
     };
     if stack {
-        return Shown { kind: Kind::Info, context: Context::None, message, source };
+        return Shown { kind: Kind::Info, context: Context::None, message, source, source_full };
     }
     // Script output (from a side, or with a source) prints in the normal
-    // colour; rustudio's own lines are Studio's blue info lines; publish /
-    // save / system lines are Studio's purple System lines (MESSAGE_SYSTEM).
+    // colour; rustudio's own lines are Studio's blue info lines.
     let kind = match l.level {
         Level::Warn => Kind::Warn,
         Level::Error => Kind::Error,
-        Level::System => Kind::System,
         Level::Info if context != Context::None || source.is_some() => Kind::Print,
         Level::Info => Kind::Info,
     };
-    Shown { kind, context, message, source }
+    Shown { kind, context, message, source, source_full }
 }
 
 /// The run of same-kind characters (word chars, spaces, or one other mark)
@@ -237,30 +295,13 @@ fn line_at(text: &str, c: TextPos) -> (TextPos, TextPos) {
     ((c.0, 0), (c.0, text.chars().count()))
 }
 
-fn print_color() -> Color32 {
-    if theme::is_dark() && theme::panel() == theme::defaults::PANEL {
-        PRINT
-    } else {
-        theme::text()
-    }
-}
-
 pub fn kind_color(k: Kind) -> Color32 {
-    if theme::is_dark() {
-        return match k {
-            Kind::Print => print_color(),
-            Kind::Info => INFO,
-            Kind::Warn => WARN,
-            Kind::Error => ERROR,
-            Kind::System => SYSTEM,
-        };
-    }
+    let pal = crate::studio_ui::theme::current();
     match k {
-        Kind::Print => theme::text(),
-        Kind::Info => theme::accent(),
-        Kind::Warn => theme::warn(),
-        Kind::Error => theme::error(),
-        Kind::System => Color32::from_rgb(154, 48, 178),
+        Kind::Print => pal.output_print,
+        Kind::Info => pal.output_info,
+        Kind::Warn => pal.output_warn,
+        Kind::Error => pal.output_error,
     }
 }
 
@@ -271,7 +312,6 @@ pub enum MessageFilter {
     Info,
     Warnings,
     Errors,
-    System,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -301,82 +341,40 @@ pub struct OutputSelection {
 pub struct OutputState {
     pub messages: MessageFilter,
     pub contexts: ContextFilter,
+    pub show_output: bool,
+    pub show_info: bool,
+    pub show_warn: bool,
+    pub show_error: bool,
     pub filter: String,
     pub show_timestamp: bool,
     pub show_context: bool,
     pub show_source: bool,
-    pub wrap_text: bool,
-    /// On touch/mobile UI, enables drag-to-select text in the Output log
-    /// instead of drag-to-scroll.
-    pub touch_select: bool,
-    /// Last rendered screen rect of the Output log viewport (used by `TouchScroll`
-    /// so drag-to-select bypasses touch scrolling inside Output).
-    pub last_log_rect: Option<egui::Rect>,
+    pub collapse_duplicates: bool,
+    pub pending_jump: Option<(String, u32)>,
     pub sel: OutputSelection,
     rows: OutputRows,
+    galley_cache: OutputGalleyCache,
     pub(crate) log_generation: u64,
-    /// Monotonic count of drained log lines since last clear, used to key
-    /// collapsible download groups stably across appends and drains.
-    log_base: u64,
-    /// Collapsible download groups explicitly expanded by the user (keyed by
-    /// the first entry's monotonic log ID `log_base + log_idx`).
-    expanded_groups: HashSet<u64>,
-    /// Download groups auto-expanded by a search filter that the user then
-    /// manually collapsed; cleared whenever the filter text changes.
-    filter_collapsed_groups: HashSet<u64>,
-    /// Bumped whenever group expansion state changes.
-    expand_gen: u64,
-    /// Pending jump-to-script triggered by clicking an error/source line.
-    pub pending_open_script: Option<(String, Option<u32>)>,
+    copied_until: Option<f64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AssetDownloadKind {
-    Downloaded,
-    Downloading,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DisplayRow {
-    /// A single visible log line (either normal or an indented child inside an
-    /// expanded asset-download group).
-    Line {
-        log_idx: usize,
-        indent: bool,
-    },
-    /// A collapsible header summarizing a consecutive run of `>= 2` visible
-    /// asset-download log entries.
-    DownloadGroup {
-        key: u64,
-        shown_start: usize,
-        shown_end: usize,
-        downloaded: usize,
-        downloading: usize,
-        expanded: bool,
-        auto_expanded_by_filter: bool,
-    },
+#[derive(Default)]
+struct OutputGalleyCache {
+    key: (u64, u32, u8, [u8; 4]),
+    entries: std::collections::HashMap<usize, (std::sync::Arc<egui::Galley>, Vec<ScriptLink>)>,
 }
 
 #[derive(Default)]
 struct OutputRows {
-    filter: Option<(MessageFilter, ContextFilter, String)>,
+    filter: Option<(MessageFilter, ContextFilter, u8, String, bool)>,
     indexed: usize,
     shown: Vec<usize>,
-    display: Vec<DisplayRow>,
+    counts: Vec<usize>,
     tops: Vec<f32>,
     height: f32,
     row_height: f32,
-    /// Active wrap width when `wrap_text` is enabled, else `None`.
-    wrap_width: Option<f32>,
-    /// Line-format flags that affect rendered width when wrapping.
-    line_opts: (bool, bool, bool),
-    pixels_per_point: f32,
-    expand_gen: u64,
-    /// Cached trailing asset-download run `(shown_start, display_start)` for
-    /// O(1) incremental appends as assets stream in.
-    trailing_download_run: Option<(usize, usize)>,
-    /// The widest line drawn so far (the content's width when not wrapping:
-    /// long lines scroll sideways, as Studio's Output does).
+    /// The widest line drawn so far (the content's width: long lines
+    /// scroll sideways, as Studio's Output does).
     width: f32,
 }
 
@@ -384,15 +382,10 @@ impl OutputRows {
     fn clear(&mut self) {
         self.indexed = 0;
         self.shown.clear();
-        self.clear_display();
-    }
-
-    fn clear_display(&mut self) {
-        self.display.clear();
+        self.counts.clear();
         self.tops.clear();
         self.height = 0.0;
         self.width = 0.0;
-        self.trailing_download_run = None;
     }
 }
 
@@ -401,9 +394,6 @@ impl OutputState {
     pub fn log_drained(&mut self, n: usize) {
         self.rows.clear();
         self.log_generation = self.log_generation.wrapping_add(1);
-        self.log_base = self.log_base.saturating_add(n as u64);
-        self.expanded_groups.retain(|&k| k >= self.log_base);
-        self.filter_collapsed_groups.retain(|&k| k >= self.log_base);
         let s = &mut self.sel;
         let shift = |p: &mut TextPos| *p = if p.0 >= n { (p.0 - n, p.1) } else { (0, 0) };
         shift(&mut s.anchor);
@@ -413,71 +403,11 @@ impl OutputState {
     pub fn log_cleared(&mut self) {
         self.rows.clear();
         self.log_generation = self.log_generation.wrapping_add(1);
-        self.log_base = 0;
-        self.expanded_groups.clear();
-        self.filter_collapsed_groups.clear();
+        self.copied_until = None;
         let s = &mut self.sel;
         s.anchor = (0, 0);
         s.head = (0, 0);
         s.drag = None;
-    }
-
-    fn group_expansion_state(
-        &self,
-        key: u64,
-        filter_lower: &str,
-        downloaded: usize,
-        downloading: usize,
-    ) -> (bool, bool) {
-        let auto_expanded = !filter_lower.is_empty()
-            && !group_summary(downloaded, downloading).to_lowercase().contains(filter_lower);
-        let expanded = if auto_expanded {
-            !self.filter_collapsed_groups.contains(&key)
-        } else {
-            self.expanded_groups.contains(&key)
-        };
-        (expanded, auto_expanded)
-    }
-
-    fn toggle_group(&mut self, key: u64, auto_expanded_by_filter: bool) {
-        let set = if auto_expanded_by_filter {
-            &mut self.filter_collapsed_groups
-        } else {
-            &mut self.expanded_groups
-        };
-        if !set.remove(&key) {
-            set.insert(key);
-        }
-        self.expand_gen = self.expand_gen.wrapping_add(1);
-    }
-
-    pub fn has_selection(&self) -> bool {
-        self.sel.anchor != self.sel.head
-    }
-
-    pub fn selected_text(&self, log: &[LogLine]) -> Option<String> {
-        let (lo, hi) = if self.sel.anchor <= self.sel.head {
-            (self.sel.anchor, self.sel.head)
-        } else {
-            (self.sel.head, self.sel.anchor)
-        };
-        if lo == hi {
-            return None;
-        }
-        let mut out = String::new();
-        for &i in self.rows.shown.iter().filter(|&&i| i >= lo.0 && i <= hi.0) {
-            let Some(l) = log.get(i) else { continue };
-            let t = line_job(self, l, &parse(l)).text;
-            let n = t.chars().count();
-            let a = if i == lo.0 { lo.1.min(n) } else { 0 };
-            let b = if i == hi.0 { hi.1.min(n) } else { n };
-            if !out.is_empty() || i > lo.0 {
-                out.push('\n');
-            }
-            out.extend(t.chars().skip(a).take(b.saturating_sub(a)));
-        }
-        let text = out.trim_start_matches('\n').to_string();
-        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -486,89 +416,38 @@ impl Default for OutputState {
         OutputState {
             messages: MessageFilter::All,
             contexts: ContextFilter::All,
+            show_output: true,
+            show_info: true,
+            show_warn: true,
+            show_error: true,
             filter: String::new(),
             show_timestamp: false,
             show_context: false,
             show_source: true,
-            wrap_text: true,
-            touch_select: false,
-            last_log_rect: None,
+            collapse_duplicates: false,
+            pending_jump: None,
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
+            galley_cache: OutputGalleyCache::default(),
             log_generation: 0,
-            log_base: 0,
-            expanded_groups: HashSet::new(),
-            filter_collapsed_groups: HashSet::new(),
-            expand_gen: 0,
-            pending_open_script: None,
+            copied_until: None,
         }
     }
 }
 
-fn asset_download_kind(s: &Shown) -> Option<AssetDownloadKind> {
-    if s.kind != Kind::Info || s.context != Context::None || s.source.is_some() {
-        return None;
-    }
-    if s.message.starts_with("Downloaded asset ") {
-        Some(AssetDownloadKind::Downloaded)
-    } else if s.message.starts_with("Downloading asset ")
-        && !s.message.starts_with("Downloading asset failed")
-    {
-        Some(AssetDownloadKind::Downloading)
-    } else {
-        None
-    }
-}
-
-fn group_summary(downloaded: usize, downloading: usize) -> String {
-    let total = downloaded + downloading;
-    if downloading == 0 {
-        format!("Downloaded {total} assets")
-    } else if downloaded == 0 {
-        format!("Downloading {total} assets")
-    } else {
-        format!("Downloaded {downloaded}, downloading {downloading} assets")
-    }
-}
-
-/// The collapsible header row for a run of consecutive asset download lines.
-fn group_header_job(
-    st: &OutputState,
-    first: &LogLine,
-    last: &LogLine,
-    downloaded: usize,
-    downloading: usize,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let mono = mono_font();
-    let plain = |c: Color32| egui::TextFormat {
-        font_id: mono.clone(),
-        color: c,
-        line_height: Some(line_h()),
-        ..Default::default()
-    };
-    if st.show_timestamp {
-        let ts = if first.at == last.at || last.at.is_empty() {
-            format!("{}  ", first.at)
-        } else if first.at.is_empty() {
-            format!("{}  ", last.at)
-        } else {
-            format!("{} - {}  ", first.at, last.at)
-        };
-        job.append(&ts, 0.0, plain(print_color()));
-    }
-    job.append(&group_summary(downloaded, downloading), 0.0, plain(kind_color(Kind::Info)));
-    job
-}
-
 fn wanted(st: &OutputState, filter: &str, s: &Shown, l: &LogLine) -> bool {
-    let kind_ok = match st.messages {
+    let box_ok = match s.kind {
+        Kind::Print => st.show_output,
+        Kind::Info => st.show_info,
+        Kind::Warn => st.show_warn,
+        Kind::Error => st.show_error,
+    };
+    let kind_ok = box_ok && match st.messages {
         MessageFilter::All => true,
         MessageFilter::Output => s.kind == Kind::Print,
         MessageFilter::Info => s.kind == Kind::Info,
         MessageFilter::Warnings => s.kind == Kind::Warn,
         MessageFilter::Errors => s.kind == Kind::Error,
-        MessageFilter::System => s.kind == Kind::System,
     };
     let ctx_ok = match st.contexts {
         ContextFilter::All => true,
@@ -579,33 +458,148 @@ fn wanted(st: &OutputState, filter: &str, s: &Shown, l: &LogLine) -> bool {
     kind_ok && ctx_ok && text_ok
 }
 
-/// The line as one LayoutJob in Studio's colours (bold for warnings / errors / system).
-pub fn line_job(st: &OutputState, l: &LogLine, s: &Shown) -> egui::text::LayoutJob {
+fn has_visible_output(st: &OutputState, lines: &[LogLine]) -> bool {
+    let filter = st.filter.to_lowercase();
+    lines.iter().any(|line| {
+        let shown = parse(line);
+        wanted(st, &filter, &shown, line)
+    })
+}
+
+/// Formats all currently visible/filtered output lines in chronological order,
+/// applying timestamp, context, source, and duplicate-collapse settings.
+pub fn format_all_visible_output(st: &OutputState, lines: &[LogLine]) -> String {
+    let filter = st.filter.to_lowercase();
+    let mut visible: Vec<(&LogLine, Shown<'_>, usize)> = Vec::new();
+    for line in lines {
+        let shown = parse(line);
+        if !wanted(st, &filter, &shown, line) {
+            continue;
+        }
+        if st.collapse_duplicates {
+            if let Some((prev, _, count)) = visible.last_mut() {
+                if prev.level == line.level && prev.text == line.text {
+                    *count += 1;
+                    continue;
+                }
+            }
+        }
+        visible.push((line, shown, 1));
+    }
+
+    let mut out = String::new();
+    for (idx, (line, shown, count)) in visible.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if count > 1 {
+            out.push_str(&format!("[x{count}] "));
+        }
+        if st.show_timestamp {
+            out.push_str(&line.at);
+            out.push_str("  ");
+        }
+        if st.show_context && shown.context != Context::None {
+            let ctx = if shown.context == Context::Server { "Server" } else { "Client" };
+            out.push_str(ctx);
+            out.push_str(" - ");
+        }
+        out.push_str(shown.message);
+        if st.show_source {
+            if let Some(src) = &shown.source {
+                out.push_str(" - ");
+                out.push_str(src);
+            }
+        }
+    }
+    out
+}
+
+/// The line as one LayoutJob in Studio's colours (bold for warnings / errors),
+/// together with clickable script-reference spans (in char offsets).
+pub fn line_job_with_links(st: &OutputState, l: &LogLine, s: &Shown) -> (egui::text::LayoutJob, Vec<ScriptLink>) {
+    let pal = crate::studio_ui::theme::current();
     let mut job = egui::text::LayoutJob::default();
+    let mut links = Vec::new();
+    let mut char_offset = 0usize;
     let mono = mono_font();
     let plain = |c: Color32| egui::TextFormat { font_id: mono.clone(), color: c, line_height: Some(line_h()), ..Default::default() };
-    let pr = print_color();
     if st.show_timestamp {
-        job.append(&format!("{}  ", l.at), 0.0, plain(pr));
+        let ts = format!("{}  ", l.at);
+        char_offset += ts.chars().count();
+        job.append(&ts, 0.0, plain(pal.text_dim));
     }
     if st.show_context && s.context != Context::None {
         let c = if s.context == Context::Server { "Server" } else { "Client" };
-        job.append(&format!("{c} - "), 0.0, plain(pr));
+        let ctx_s = format!("{c} - ");
+        char_offset += ctx_s.chars().count();
+        job.append(&ctx_s, 0.0, plain(pal.text_dim));
     }
     let mut fmt = plain(kind_color(s.kind));
-    if matches!(s.kind, Kind::Warn | Kind::Error | Kind::System) {
-        // (Studio draws types above Information DemiBold; egui's
-        // monospace has no semi-bold face, so a heavier look comes from the
-        // "mono-bold" family when it is installed)
+    if matches!(s.kind, Kind::Warn | Kind::Error) {
+        // (Studio draws them bold; egui's monospace has no bold face, so a
+        // heavier look comes from the "bold" family when it is installed)
         fmt.font_id = FontId::new(mono_px(), egui::FontFamily::Name("mono-bold".into()));
     }
-    job.append(s.message, 0.0, fmt);
-    if st.show_source {
-        if let Some(src) = &s.source {
-            job.append(&format!(" - {src}"), 0.0, plain(pr));
+    let msg_refs = scan_script_refs_bytes(s.message);
+    if msg_refs.is_empty() {
+        char_offset += s.message.chars().count();
+        job.append(s.message, 0.0, fmt);
+    } else {
+        let mut cursor = 0usize;
+        for (a, b, script, line) in msg_refs {
+            if a > cursor {
+                let seg = &s.message[cursor..a];
+                char_offset += seg.chars().count();
+                job.append(seg, 0.0, fmt.clone());
+            }
+            let link_text = &s.message[a..b];
+            let link_chars = link_text.chars().count();
+            let mut link_fmt = fmt.clone();
+            link_fmt.underline = egui::Stroke::new(1.0, link_fmt.color);
+            job.append(link_text, 0.0, link_fmt);
+            links.push(ScriptLink {
+                start_char: char_offset,
+                end_char: char_offset + link_chars,
+                script,
+                line,
+            });
+            char_offset += link_chars;
+            cursor = b;
+        }
+        if cursor < s.message.len() {
+            let tail = &s.message[cursor..];
+            char_offset += tail.chars().count();
+            job.append(tail, 0.0, fmt);
         }
     }
-    job
+    if st.show_source {
+        if let Some(src) = &s.source {
+            job.append(" - ", 0.0, plain(pal.text_dim));
+            char_offset += 3;
+            let src_target = s.source_full.clone().or_else(|| parse_path_line(src));
+            if let Some((script, line)) = src_target {
+                let src_chars = src.chars().count();
+                let mut src_fmt = plain(pal.output_info);
+                src_fmt.underline = egui::Stroke::new(1.0, pal.output_info);
+                job.append(src, 0.0, src_fmt);
+                links.push(ScriptLink {
+                    start_char: char_offset,
+                    end_char: char_offset + src_chars,
+                    script,
+                    line,
+                });
+            } else {
+                job.append(src, 0.0, plain(pal.text_dim));
+            }
+        }
+    }
+    (job, links)
+}
+
+/// The line as one LayoutJob in Studio's colours (bold for warnings / errors).
+pub fn line_job(st: &OutputState, l: &LogLine, s: &Shown) -> egui::text::LayoutJob {
+    line_job_with_links(st, l, s).0
 }
 
 impl Editor {
@@ -613,866 +607,505 @@ impl Editor {
         let _p = rustudio_core::bench::scope("output_build");
         self.ui_rects.insert("output.panel", ui.max_rect());
         self.flush_output_changes();
+        let pal = crate::studio_ui::theme::current();
         let st = &mut self.output_view;
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("out_messages")
-                .width(96.0)
-                .selected_text(match st.messages {
-                    MessageFilter::All => "All Messages",
-                    MessageFilter::Output => "Output",
-                    MessageFilter::Info => "Info",
-                    MessageFilter::Warnings => "Warnings",
-                    MessageFilter::Errors => "Errors",
-                    MessageFilter::System => "System",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [
-                        (MessageFilter::All, "All Messages"),
-                        (MessageFilter::Output, "Output"),
-                        (MessageFilter::Info, "Info"),
-                        (MessageFilter::Warnings, "Warnings"),
-                        (MessageFilter::Errors, "Errors"),
-                        (MessageFilter::System, "System"),
-                    ] {
-                        ui.selectable_value(&mut st.messages, v, n);
-                    }
-                });
-            egui::ComboBox::from_id_salt("out_contexts")
-                .width(96.0)
-                .selected_text(match st.contexts {
-                    ContextFilter::All => "All Contexts",
-                    ContextFilter::Server => "Server",
-                    ContextFilter::Client => "Client",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [(ContextFilter::All, "All Contexts"), (ContextFilter::Server, "Server"), (ContextFilter::Client, "Client")] {
-                        ui.selectable_value(&mut st.contexts, v, n);
-                    }
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Output Settings");
-                rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", theme::text());
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.checkbox(&mut st.show_timestamp, "Show Timestamp");
-                    ui.checkbox(&mut st.show_context, "Show Context");
-                    ui.checkbox(&mut st.show_source, "Show Source");
-                    ui.checkbox(&mut st.wrap_text, "Wrap Text");
-                    // Studio Settings > Output > Clear Output On Start (the same setting).
-                    let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
-                    if ui.checkbox(&mut clear, "Clear On Play").changed() {
-                        crate::studio_settings::set("Studio", "Clear Output On Start", crate::studio_settings::Val::Bool(clear));
-                    }
-                    if let Some(path) = rustudio_core::diagnostics::path() {
-                        if ui.button("Copy Diagnostic Log Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
+        egui::Frame::new()
+            .fill(pal.bar)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let narrow = avail_w < 360.0;
+                let combo_w = if narrow {
+                    ((avail_w - 8.0) * 0.5).clamp(68.0, 96.0)
+                } else if avail_w < 440.0 {
+                    82.0
+                } else {
+                    96.0
+                };
+
+                let show_combos = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    egui::ComboBox::from_id_salt("out_messages")
+                        .width(combo_w)
+                        .selected_text(match st.messages {
+                            MessageFilter::All => "All Messages",
+                            MessageFilter::Output => "Output",
+                            MessageFilter::Info => "Info",
+                            MessageFilter::Warnings => "Warnings",
+                            MessageFilter::Errors => "Errors",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (MessageFilter::All, "All Messages"),
+                                (MessageFilter::Output, "Output"),
+                                (MessageFilter::Info, "Info"),
+                                (MessageFilter::Warnings, "Warnings"),
+                                (MessageFilter::Errors, "Errors"),
+                            ] {
+                                ui.selectable_value(&mut st.messages, v, n);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("out_contexts")
+                        .width(combo_w)
+                        .selected_text(match st.contexts {
+                            ContextFilter::All => "All Contexts",
+                            ContextFilter::Server => "Server",
+                            ContextFilter::Client => "Client",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (ContextFilter::All, "All Contexts"),
+                                (ContextFilter::Server, "Server"),
+                                (ContextFilter::Client, "Client"),
+                            ] {
+                                ui.selectable_value(&mut st.contexts, v, n);
+                            }
+                        });
+                };
+
+                let mut cleared = false;
+                let mut copy_all = false;
+                let has_visible = has_visible_output(st, &self.game.log);
+                let mut show_filter_and_actions = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let more = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Output Settings");
+                        rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", pal.text);
+                        egui::Popup::menu(&more)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                if ui.checkbox(&mut st.show_timestamp, "Show Timestamp").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_context, "Show Context").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_source, "Show Source").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.collapse_duplicates, "Collapse Duplicates").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                // Studio Settings > Output > Clear Output On Start (the same setting).
+                                let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
+                                if ui.checkbox(&mut clear, "Clear On Play").changed() {
+                                    crate::studio_settings::set(
+                                        "Studio",
+                                        "Clear Output On Start",
+                                        crate::studio_settings::Val::Bool(clear),
+                                    );
+                                }
+                                if let Some(path) = rustudio_core::diagnostics::path() {
+                                    if ui.button("Copy Diagnostic Log Path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                    }
+                                }
+                            });
+                        let clear = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Clear Output");
+                        rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", pal.text);
+                        if clear.clicked() {
+                            cleared = true;
                         }
-                    }
-                });
-                let clear = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Clear Output");
-                rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", theme::text());
-                if clear.clicked() {
+                        let now = ui.input(|i| i.time);
+                        let copied_recently = st.copied_until.is_some_and(|until| now < until);
+                        if copied_recently {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        } else {
+                            st.copied_until = None;
+                        }
+                        let copy_label = if copied_recently {
+                            RichText::new("Copied!").small().color(pal.success)
+                        } else {
+                            RichText::new("Copy All").small()
+                        };
+                        let copy_btn = ui
+                            .add_enabled(
+                                has_visible,
+                                egui::Button::new(copy_label).min_size(Vec2::new(56.0, 20.0)),
+                            )
+                            .on_hover_text("Copy All Visible Output");
+                        if copy_btn.clicked() {
+                            copy_all = true;
+                        }
+                        let filter_w = (ui.available_width() - 4.0).clamp(60.0, 220.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.filter)
+                                .hint_text("Filter...")
+                                .desired_width(filter_w),
+                        );
+                    });
+                };
+
+                if narrow {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("out_toolbar_combos")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                show_combos(ui, st);
+                                ui.checkbox(&mut st.show_output, RichText::new("Output").small().color(pal.output_print));
+                                ui.checkbox(&mut st.show_info, RichText::new("Info").small().color(pal.output_info));
+                                ui.checkbox(&mut st.show_warn, RichText::new("Warn").small().color(pal.output_warn));
+                                ui.checkbox(&mut st.show_error, RichText::new("Error").small().color(pal.output_error));
+                            });
+                        });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        show_filter_and_actions(ui, st);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        show_combos(ui, st);
+                        ui.checkbox(&mut st.show_output, RichText::new("Output").small().color(pal.output_print));
+                        ui.checkbox(&mut st.show_info, RichText::new("Info").small().color(pal.output_info));
+                        ui.checkbox(&mut st.show_warn, RichText::new("Warn").small().color(pal.output_warn));
+                        ui.checkbox(&mut st.show_error, RichText::new("Error").small().color(pal.output_error));
+                        show_filter_and_actions(ui, st);
+                    });
+                }
+                if cleared {
                     self.game.log.clear();
                     st.log_cleared();
-                }
-                if (cfg!(target_os = "android") || rustudio_core::rustudio_settings::touch_device())
-                    && !rustudio_core::rustudio_settings::mobile_ui()
-                {
-                    let has_sel = st.has_selection();
-                    let copy_tip = if has_sel { "Copy Selection" } else { "Copy All Output" };
-                    let copy_btn = ui
-                        .add(
-                            egui::Button::new(String::default())
-                                .min_size(Vec2::new(24.0, 20.0))
-                                .fill(if has_sel { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
-                        )
-                        .on_hover_text(copy_tip);
-                    rustudio_engine::ti::paint(
-                        ui.painter(),
-                        copy_btn.rect.shrink(2.0),
-                        "copy",
-                        if has_sel { Color32::WHITE } else { theme::text() },
-                    );
-                    if copy_btn.clicked() {
-                        let text = st.selected_text(&self.game.log).unwrap_or_else(|| {
-                            self.game
-                                .log
-                                .iter()
-                                .map(|l| l.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        });
-                        if !text.is_empty() {
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
-                            crate::android_bridge::clipboard_set(&text);
-                            ui.ctx().copy_text(text);
-                        }
-                    }
-                    let sel_tip = if st.touch_select {
-                        "Text Select Mode (On — drag to highlight)"
-                    } else {
-                        "Text Select Mode (Off — tap to drag-select)"
-                    };
-                    let sel_btn = ui
-                        .add(
-                            egui::Button::new(String::default())
-                                .min_size(Vec2::new(24.0, 20.0))
-                                .fill(if st.touch_select { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
-                        )
-                        .on_hover_text(sel_tip);
-                    rustudio_engine::ti::paint(
-                        ui.painter(),
-                        sel_btn.rect.shrink(2.0),
-                        "cursor-text",
-                        if st.touch_select { Color32::WHITE } else { theme::text() },
-                    );
-                    if sel_btn.clicked() {
-                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                        st.touch_select = !st.touch_select;
+                } else if copy_all {
+                    let text = format_all_visible_output(st, &self.game.log);
+                    if !text.is_empty() {
+                        ui.ctx().copy_text(text);
+                        st.copied_until = Some(ui.input(|i| i.time) + 1.5);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
                 }
-                let filter_w = (ui.available_width() - 4.0).clamp(60.0, 240.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.filter)
-                        .id(egui::Id::new("output_filter_edit"))
-                        .hint_text("Filter...")
-                        .desired_width(filter_w),
-                );
             });
-        });
+        ui.add_space(2.0);
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
-        if let Some((path, line)) = self.output_view.pending_open_script.take() {
-            self.open_script_named(&path, line);
+        if let Some((script_ref, line)) = self.output_view.pending_jump.take() {
+            self.jump_to_output_script(&script_ref, line);
         }
         let _ = RichText::new("");
     }
-}
 
-struct LayoutMetrics {
-    row_height: f32,
-    wrap_width: Option<f32>,
-    header_wrap_width: Option<f32>,
-    child_wrap_width: Option<f32>,
-    max_ascii_w: f32,
-}
+    fn jump_to_output_script(&mut self, script_ref: &str, line: u32) {
+        let root = self.game.doc.dom.root_ref();
+        let short_name = script_ref.rsplit('.').next().unwrap_or(script_ref);
+        let suffix = format!(".{script_ref}");
+        let mut exact = None;
+        let mut by_suffix = None;
+        let mut by_name = None;
 
-fn measure_line_height(
-    ui: &mut egui::Ui,
-    st: &OutputState,
-    line: &LogLine,
-    parsed: &Shown,
-    wrap_w: Option<f32>,
-    metrics: &LayoutMetrics,
-) -> f32 {
-    match wrap_w {
-        None => metrics.row_height * (line.text.matches('\n').count() + 1) as f32,
-        Some(w) => {
-            let mut job = line_job(st, line, parsed);
-            let single = !job.text.bytes().any(|b| b < 0x20 || b >= 0x80)
-                && (job.text.len() as f32) * metrics.max_ascii_w + 1.0 <= w;
-            if single {
-                metrics.row_height
-            } else {
-                job.wrap.max_width = w;
-                ui.fonts_mut(|f| f.layout_job(job)).size().y.max(metrics.row_height)
+        for inst in self.game.doc.dom.descendants() {
+            if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                continue;
             }
+            let r = inst.referent();
+            let mut parts = Vec::new();
+            let mut cur = r;
+            while let Some(node) = self.game.doc.dom.get_by_ref(cur) {
+                if cur == root {
+                    break;
+                }
+                parts.push(node.name.as_str());
+                cur = node.parent();
+            }
+            parts.reverse();
+            let full = parts.join(".");
+            if full == script_ref {
+                exact = Some(r);
+                break;
+            }
+            if by_suffix.is_none()
+                && (full.ends_with(&suffix) || script_ref.ends_with(&format!(".{full}")))
+            {
+                by_suffix = Some(r);
+            }
+            if by_name.is_none() && inst.name == short_name {
+                by_name = Some(r);
+            }
+        }
+
+        if let Some(r) = exact.or(by_suffix).or(by_name) {
+            self.scripts.goto.insert(r, line as usize);
+            self.open_script.push(r);
         }
     }
-}
-
-fn measure_header_height(
-    ui: &mut egui::Ui,
-    st: &OutputState,
-    first: &LogLine,
-    last: &LogLine,
-    downloaded: usize,
-    downloading: usize,
-    metrics: &LayoutMetrics,
-) -> f32 {
-    match metrics.header_wrap_width {
-        None => metrics.row_height,
-        Some(w) => {
-            let mut job = group_header_job(st, first, last, downloaded, downloading);
-            let single = !job.text.bytes().any(|b| b < 0x20 || b >= 0x80)
-                && (job.text.len() as f32) * metrics.max_ascii_w + 1.0 <= w;
-            if single {
-                metrics.row_height
-            } else {
-                job.wrap.max_width = w;
-                ui.fonts_mut(|f| f.layout_job(job)).size().y.max(metrics.row_height)
-            }
-        }
-    }
-}
-
-/// Incrementally appends `index.shown[shown_idx]` into `index.display` / `index.tops`,
-/// collapsing consecutive runs of `>= 2` visible asset-download lines into a single
-/// `DisplayRow::DownloadGroup` (plus indented children when expanded).
-fn push_display_for_shown(
-    ui: &mut egui::Ui,
-    st: &OutputState,
-    log: &[LogLine],
-    index: &mut OutputRows,
-    shown_idx: usize,
-    filter_lower: &str,
-    metrics: &LayoutMetrics,
-) {
-    let log_idx = index.shown[shown_idx];
-    let line = &log[log_idx];
-    let parsed = parse(line);
-    let Some(dl_kind) = asset_download_kind(&parsed) else {
-        index.trailing_download_run = None;
-        let h = measure_line_height(ui, st, line, &parsed, metrics.wrap_width, metrics);
-        index.display.push(DisplayRow::Line { log_idx, indent: false });
-        index.tops.push(index.height);
-        index.height += h;
-        return;
-    };
-
-    let Some((shown_start, display_start)) = index.trailing_download_run else {
-        // First download line in a potential run: stays a normal single line.
-        let display_start = index.display.len();
-        index.trailing_download_run = Some((shown_idx, display_start));
-        let h = measure_line_height(ui, st, line, &parsed, metrics.wrap_width, metrics);
-        index.display.push(DisplayRow::Line { log_idx, indent: false });
-        index.tops.push(index.height);
-        index.height += h;
-        return;
-    };
-
-    let first_log_idx = index.shown[shown_start];
-    let key = st.log_base + first_log_idx as u64;
-    let shown_end = shown_idx + 1;
-
-    match index.display.get(display_start).cloned() {
-        Some(DisplayRow::DownloadGroup {
-            mut downloaded,
-            mut downloading,
-            expanded: was_expanded,
-            ..
-        }) => {
-            match dl_kind {
-                AssetDownloadKind::Downloaded => downloaded += 1,
-                AssetDownloadKind::Downloading => downloading += 1,
-            }
-            let (expanded, auto_expanded_by_filter) =
-                st.group_expansion_state(key, filter_lower, downloaded, downloading);
-            let new_header_h = measure_header_height(
-                ui,
-                st,
-                &log[first_log_idx],
-                line,
-                downloaded,
-                downloading,
-                metrics,
-            );
-            let old_header_h = if display_start + 1 < index.tops.len() {
-                index.tops[display_start + 1] - index.tops[display_start]
-            } else {
-                index.height - index.tops[display_start]
-            };
-
-            if was_expanded && expanded && (new_header_h - old_header_h).abs() < 0.01 {
-                if let DisplayRow::DownloadGroup {
-                    shown_end: se,
-                    downloaded: dl,
-                    downloading: ding,
-                    auto_expanded_by_filter: aef,
-                    ..
-                } = &mut index.display[display_start]
-                {
-                    *se = shown_end;
-                    *dl = downloaded;
-                    *ding = downloading;
-                    *aef = auto_expanded_by_filter;
-                }
-                let ch = measure_line_height(ui, st, line, &parsed, metrics.child_wrap_width, metrics);
-                index.display.push(DisplayRow::Line { log_idx, indent: true });
-                index.tops.push(index.height);
-                index.height += ch;
-                return;
-            }
-
-            if !was_expanded && !expanded {
-                index.height = index.tops[display_start] + new_header_h;
-                index.display[display_start] = DisplayRow::DownloadGroup {
-                    key,
-                    shown_start,
-                    shown_end,
-                    downloaded,
-                    downloading,
-                    expanded: false,
-                    auto_expanded_by_filter,
-                };
-                return;
-            }
-
-            index.height = index.tops[display_start];
-            index.display.truncate(display_start);
-            index.tops.truncate(display_start);
-            index.display.push(DisplayRow::DownloadGroup {
-                key,
-                shown_start,
-                shown_end,
-                downloaded,
-                downloading,
-                expanded,
-                auto_expanded_by_filter,
-            });
-            index.tops.push(index.height);
-            index.height += new_header_h;
-            if expanded {
-                for &child_log_idx in &index.shown[shown_start..shown_end] {
-                    let cl = &log[child_log_idx];
-                    let cp = parse(cl);
-                    let ch = measure_line_height(ui, st, cl, &cp, metrics.child_wrap_width, metrics);
-                    index.display.push(DisplayRow::Line { log_idx: child_log_idx, indent: true });
-                    index.tops.push(index.height);
-                    index.height += ch;
-                }
-            }
-        }
-        _ => {
-            // Run just grew from 1 -> 2: replace the single line with a collapsible group.
-            let first_kind = asset_download_kind(&parse(&log[first_log_idx]));
-            let mut downloaded = 0usize;
-            let mut downloading = 0usize;
-            for k in [first_kind, Some(dl_kind)] {
-                match k {
-                    Some(AssetDownloadKind::Downloaded) => downloaded += 1,
-                    Some(AssetDownloadKind::Downloading) => downloading += 1,
-                    None => {}
-                }
-            }
-            let (expanded, auto_expanded_by_filter) =
-                st.group_expansion_state(key, filter_lower, downloaded, downloading);
-            let header_h = measure_header_height(
-                ui,
-                st,
-                &log[first_log_idx],
-                line,
-                downloaded,
-                downloading,
-                metrics,
-            );
-            index.height = index.tops[display_start];
-            index.display.truncate(display_start);
-            index.tops.truncate(display_start);
-            index.display.push(DisplayRow::DownloadGroup {
-                key,
-                shown_start,
-                shown_end,
-                downloaded,
-                downloading,
-                expanded,
-                auto_expanded_by_filter,
-            });
-            index.tops.push(index.height);
-            index.height += header_h;
-            if expanded {
-                for &child_log_idx in &index.shown[shown_start..shown_end] {
-                    let cl = &log[child_log_idx];
-                    let cp = parse(cl);
-                    let ch = measure_line_height(ui, st, cl, &cp, metrics.child_wrap_width, metrics);
-                    index.display.push(DisplayRow::Line { log_idx: child_log_idx, indent: true });
-                    index.tops.push(index.height);
-                    index.height += ch;
-                }
-            }
-        }
-    }
-}
-
-enum DrawnKind {
-    Line {
-        log_idx: usize,
-        pos: egui::Pos2,
-        galley: std::sync::Arc<egui::Galley>,
-        slot: egui::layers::ShapeIdx,
-    },
-    Group {
-        key: u64,
-        first_log_idx: usize,
-        last_log_idx: usize,
-        last_line_char_len: usize,
-        expanded: bool,
-        auto_expanded_by_filter: bool,
-        pos: egui::Pos2,
-        galley: std::sync::Arc<egui::Galley>,
-        slot: egui::layers::ShapeIdx,
-        rect: egui::Rect,
-    },
-}
-
-struct DrawnRow {
-    top: f32,
-    height: f32,
-    kind: DrawnKind,
 }
 
 /// The lines, drawn and selectable as one text; returns how many were drawn.
 pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usize {
     let row_height = line_h();
     let mut index = std::mem::take(&mut st.rows);
+    let mask = u8::from(st.show_output) | (u8::from(st.show_info) << 1) | (u8::from(st.show_warn) << 2) | (u8::from(st.show_error) << 3);
+    let same_filter = index.filter.as_ref().is_some_and(|(messages, contexts, m, text, collapse)| {
+        *messages == st.messages && *m == mask
+            && *contexts == st.contexts
+            && *text == st.filter
+            && *collapse == st.collapse_duplicates
+    });
+    if !same_filter || index.indexed > log.len() || index.row_height != row_height {
+        index.clear();
+        index.filter = Some((st.messages, st.contexts, mask, st.filter.clone(), st.collapse_duplicates));
+    }
+    index.row_height = row_height;
+    index.tops.pop();
+    if index.indexed < log.len() {
+        // Appends only inspect new messages. Clearing or draining the log
+        // invalidates the index, as do the filters and Output Font.
+        let filter = st.filter.to_lowercase();
+        let unfiltered = st.messages == MessageFilter::All && st.contexts == ContextFilter::All && filter.is_empty();
+        for (i, line) in log.iter().enumerate().skip(index.indexed) {
+            if unfiltered || wanted(st, &filter, &parse(line), line) {
+                if st.collapse_duplicates {
+                    if let Some(&prev_i) = index.shown.last() {
+                        if log[prev_i].level == line.level && log[prev_i].text == line.text {
+                            if let Some(c) = index.counts.last_mut() {
+                                *c += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                index.shown.push(i);
+                index.counts.push(1);
+                index.tops.push(index.height);
+                index.height += row_height * (line.text.matches('\n').count() + 1) as f32;
+            }
+        }
+        index.indexed = log.len();
+    }
+    index.tops.push(index.height);
+    let (shown, counts, tops) = (&index.shown, &index.counts, &index.tops);
     let text_of = |st: &OutputState, i: usize| line_job(st, &log[i], &parse(&log[i])).text;
     let id = egui::Id::new("output_text");
     let mut drawn = 0;
-    let mut scroll = egui::ScrollArea::new([!st.wrap_text, true])
+    let mut widest = index.width;
+    egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .stick_to_bottom(true);
-    if st.wrap_text {
-        scroll = scroll.horizontal_scroll_offset(0.0);
-    }
-    scroll.show_viewport(ui, |ui, viewport| {
-        let space = ui.fonts_mut(|f| f.glyph_width(&mono_font(), ' '));
-        let text_indent = 2.0 * space + 2.0 * ui.spacing().item_spacing.x;
-        let caret_size = (11.0 * mono_px() / 13.0).clamp(9.0, 18.0);
-        let header_text_offset = caret_size + (space * 0.5).max(3.0);
-        let child_text_offset = header_text_offset + space;
-        let avail_w = ui.available_width();
-        let mut wrap_width = st.wrap_text.then(|| (avail_w - text_indent - space).max(space * 2.0).floor());
-        // While the panel is being resized (a button held), keep the last
-        // wrap width: re-wrapping a long log at every intermediate width is a
-        // full layout pass per frame. It re-wraps once on release.
-        if wrap_width.is_some() && index.wrap_width.is_some() && ui.ctx().input(|i| i.pointer.any_down()) {
-            wrap_width = index.wrap_width;
-        }
-        let header_wrap_width = wrap_width.map(|w| (w - header_text_offset).max(space * 2.0).floor());
-        let child_wrap_width = wrap_width.map(|w| (w - child_text_offset).max(space * 2.0).floor());
-        let line_opts = (st.show_timestamp, st.show_context, st.show_source);
-        let pixels_per_point = ui.ctx().pixels_per_point();
+        .scroll_source(egui::scroll_area::ScrollSource { drag: if cfg!(target_os = "android") { egui::scroll_area::DragScroll::Never } else { egui::scroll_area::DragScroll::OnTouch }, ..Default::default() })
+        .stick_to_bottom(true)
+        .show_viewport(ui, |ui, viewport| {
+            let total = *tops.last().unwrap_or(&0.0);
+            let (content, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(widest), total), Sense::hover());
+            let view = ui.clip_rect();
+            // Under the lines (they only sense hover), above nothing: the
+            // scroll bar is added after and stays on top.
+            let resp = ui.interact(view, id, Sense::click_and_drag());
+            let first = tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
+            let last = tops.partition_point(|&t| t < viewport.max.y).min(shown.len());
+            let pal = crate::studio_ui::theme::current();
+            let px = mono_px();
+            let badge_font = FontId::monospace((px - 1.5).max(9.0));
+            let flags_mask = u8::from(st.show_timestamp)
+                | (u8::from(st.show_context) << 1)
+                | (u8::from(st.show_source) << 2);
+            let cache_key = (st.log_generation, px.to_bits(), flags_mask, pal.output_print.to_array());
+            if st.galley_cache.key != cache_key {
+                st.galley_cache.key = cache_key;
+                st.galley_cache.entries.clear();
+            }
+            let space = ui.fonts_mut(|f| f.glyph_width(&mono_font(), ' '));
+            let mut rows = Vec::new();
+            for k in first..last {
+                let i = shown[k];
+                let count = counts.get(k).copied().unwrap_or(1);
+                let l = &log[i];
+                let s = parse(l);
+                let (galley, links) = if let Some((g, ln)) = st.galley_cache.entries.get(&i) {
+                    (g.clone(), ln.clone())
+                } else {
+                    let (job, ln) = line_job_with_links(st, l, &s);
+                    let g = ui.fonts_mut(|f| f.layout_job(job));
+                    if st.galley_cache.entries.len() >= 512 {
+                        st.galley_cache.entries.clear();
+                    }
+                    st.galley_cache.entries.insert(i, (g.clone(), ln.clone()));
+                    (g, ln)
+                };
+                let top = content.min.y + tops[k];
+                let bar = egui::Rect::from_min_size(egui::pos2(content.min.x, top), Vec2::new(space, row_height));
+                let bar_color = match s.context {
+                    Context::Server => Some(pal.success),
+                    Context::Client => Some(pal.info),
+                    Context::None => None,
+                };
+                if let Some(c) = bar_color {
+                    ui.painter().rect_filled(bar, 0.0, c);
+                }
+                let slot = ui.painter().add(egui::Shape::Noop);
+                let mut text_x = content.min.x + 2.0 * space + 2.0 * ui.spacing().item_spacing.x;
+                if count > 1 {
+                    let badge_text = format!("x{count}");
+                    let badge_font = badge_font.clone();
+                    let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, badge_font, pal.text_on_accent));
+                    let badge_size = Vec2::new(badge_galley.size().x + 8.0, (row_height - 2.0).max(11.0));
+                    let badge_rect = egui::Rect::from_min_size(
+                        egui::pos2(text_x, top + (row_height - badge_size.y) * 0.5),
+                        badge_size,
+                    );
+                    ui.painter().rect_filled(badge_rect, badge_size.y * 0.5, pal.accent);
+                    ui.painter().galley(
+                        egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
+                        badge_galley,
+                        pal.text_on_accent,
+                    );
+                    text_x = badge_rect.max.x + space;
+                }
+                let pos = egui::pos2(text_x, top);
+                ui.painter().galley(pos, galley.clone(), pal.output_print);
+                widest = widest.max(pos.x - content.min.x + galley.size().x + space);
+                rows.push((i, tops[k + 1] - tops[k], top, pos, galley, slot, space, links));
+                drawn += 1;
+            }
 
-        let same_filter = index.filter.as_ref().is_some_and(|(messages, contexts, text)| {
-            *messages == st.messages && *contexts == st.contexts && *text == st.filter
-        });
-        let filter_text_changed = index.filter.as_ref().is_none_or(|(_, _, text)| *text != st.filter);
-        if filter_text_changed {
-            st.filter_collapsed_groups.clear();
-        }
-        let same_wrap = index.wrap_width == wrap_width
-            && (wrap_width.is_none() || (index.line_opts == line_opts && index.pixels_per_point == pixels_per_point));
-        let mut rebuild_display = false;
-        if !same_filter || index.indexed > log.len() {
-            index.clear();
-            index.filter = Some((st.messages, st.contexts, st.filter.clone()));
-        } else if !same_wrap || index.row_height != row_height || index.expand_gen != st.expand_gen {
-            index.clear_display();
-            rebuild_display = true;
-        }
-        index.row_height = row_height;
-        index.wrap_width = wrap_width;
-        index.line_opts = line_opts;
-        index.pixels_per_point = pixels_per_point;
-        index.expand_gen = st.expand_gen;
-        if index.tops.len() > index.display.len() {
-            index.tops.pop();
-        }
-        let filter_lower = st.filter.to_lowercase();
-        if rebuild_display || index.indexed < log.len() {
-            // Appends only inspect new messages. Clearing or draining the log
-            // invalidates the index, as do the filters; Output Font, wrap width,
-            // group toggles, and (when wrapping) the line prefix/suffix options
-            // rebuild only the display rows.
-            let max_ascii_w = if wrap_width.is_some() {
-                let mono_w = ui.fonts_mut(|f| f.glyph_width(&mono_font(), 'W'));
-                let bold_w = ui.fonts_mut(|f| {
-                    f.glyph_width(&FontId::new(mono_px(), egui::FontFamily::Name("mono-bold".into())), 'W')
-                });
-                mono_w.max(bold_w).max(space)
+            // Pointer → (line, char) on the lines drawn this frame;
+            // above / below them clamps to the first / last.
+            let at = |p: egui::Pos2| -> Option<TextPos> {
+                let (first, last) = (rows.first()?, rows.last()?);
+                if p.y < first.2 {
+                    return Some((first.0, 0));
+                }
+                let row = rows.iter().rev().find(|r| p.y >= r.2).unwrap_or(last);
+                if p.y >= row.2 + row.1 && std::ptr::eq(row, last) {
+                    return Some((row.0, row.4.text().chars().count()));
+                }
+                let c = row.4.cursor_from_pos(p - row.3).index.0;
+                Some((row.0, c))
+            };
+            let (pressed, released, down, ptr, now, shift) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_released(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.time,
+                    i.modifiers.shift,
+                )
+            });
+            let link_at = |p: egui::Pos2| -> Option<(String, u32)> {
+                let row = rows.iter().find(|r| p.y >= r.2 && p.y < r.2 + r.1)?;
+                if p.x < row.3.x || p.x > row.3.x + row.4.size().x {
+                    return None;
+                }
+                let c = row.4.cursor_from_pos(p - row.3).index.0;
+                row.7
+                    .iter()
+                    .find(|lnk| c >= lnk.start_char && c < lnk.end_char)
+                    .map(|lnk| (lnk.script.clone(), lnk.line))
+            };
+            let hovered_link = if resp.hovered() {
+                ptr.and_then(|p| link_at(p))
             } else {
-                0.0
+                None
             };
-            let metrics = LayoutMetrics {
-                row_height,
-                wrap_width,
-                header_wrap_width,
-                child_wrap_width,
-                max_ascii_w,
-            };
-            if rebuild_display {
-                let existing_shown = index.shown.len();
-                for shown_idx in 0..existing_shown {
-                    push_display_for_shown(ui, st, log, &mut index, shown_idx, &filter_lower, &metrics);
+            if resp.hovered() {
+                if hovered_link.is_some() {
+                    ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                } else {
+                    ui.set_cursor_icon(egui::CursorIcon::Text);
                 }
             }
-            if index.indexed < log.len() {
-                let unfiltered = st.messages == MessageFilter::All
-                    && st.contexts == ContextFilter::All
-                    && filter_lower.is_empty();
-                for (i, line) in log.iter().enumerate().skip(index.indexed) {
-                    let parsed = parse(line);
-                    if unfiltered || wanted(st, &filter_lower, &parsed, line) {
-                        let shown_idx = index.shown.len();
-                        index.shown.push(i);
-                        push_display_for_shown(ui, st, log, &mut index, shown_idx, &filter_lower, &metrics);
-                    }
-                }
-                index.indexed = log.len();
-            }
-        }
-        index.tops.push(index.height);
-
-        let (shown, display, tops) = (&index.shown, &index.display, &index.tops);
-        let mut widest = index.width;
-        let total = *tops.last().unwrap_or(&0.0);
-        let content_w = if st.wrap_text { avail_w } else { avail_w.max(widest) };
-        let (content, _) = ui.allocate_exact_size(Vec2::new(content_w, total), Sense::hover());
-        let view = ui.clip_rect();
-        st.last_log_rect = Some(view);
-        // Under the lines (they only sense hover), above nothing: the
-        // scroll bar is added after and stays on top.
-        let touch_mode = cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
-        let drag_select = !touch_mode || st.touch_select;
-        let log_sense = if drag_select {
-            Sense::click_and_drag()
-        } else {
-            Sense::click()
-        };
-        let resp = ui.interact(view, id, log_sense);
-        let hover_pos = ui.input(|i| i.pointer.hover_pos());
-        let first = tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1).min(display.len());
-        let last = tops.partition_point(|&t| t < viewport.max.y).min(display.len());
-        let mut rows: Vec<DrawnRow> = Vec::new();
-        for k in first..last {
-            let top = content.min.y + tops[k];
-            let row_h = tops[k + 1] - tops[k];
-            match &display[k] {
-                DisplayRow::Line { log_idx, indent } => {
-                    let i = *log_idx;
-                    let l = &log[i];
-                    let s = parse(l);
-                    let mut job = line_job(st, l, &s);
-                    if let Some(w) = if *indent { child_wrap_width } else { wrap_width } {
-                        job.wrap.max_width = w;
-                    }
-                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    if *indent {
-                        let guide_x = content.min.x + text_indent + caret_size * 0.5;
-                        ui.painter().line_segment(
-                            [egui::pos2(guide_x, top), egui::pos2(guide_x, top + row_h)],
-                            egui::Stroke::new(1.0, theme::divider()),
-                        );
-                    } else {
-                        // One monospace space wide, then one more space.
-                        let bar = egui::Rect::from_min_size(egui::pos2(content.min.x, top), Vec2::new(space, row_height));
-                        let bar_color = match s.context {
-                            Context::Server => Some(SERVER_BAR),
-                            Context::Client => Some(CLIENT_BAR),
-                            Context::None => None,
-                        };
-                        if let Some(c) = bar_color {
-                            ui.painter().rect_filled(bar, 0.0, c);
-                        }
-                    }
-                    let slot = ui.painter().add(egui::Shape::Noop);
-                    // (as the earlier row layout spaced them: bar, gap, space, gap)
-                    let pos = egui::pos2(
-                        content.min.x + text_indent + if *indent { child_text_offset } else { 0.0 },
-                        top,
-                    );
-                    ui.painter().galley(pos, galley.clone(), PRINT);
-                    if !st.wrap_text {
-                        widest = widest.max(pos.x - content.min.x + galley.size().x + space);
-                    }
-                    rows.push(DrawnRow {
-                        top,
-                        height: row_h,
-                        kind: DrawnKind::Line { log_idx: i, pos, galley, slot },
-                    });
-                    drawn += 1;
-                }
-                DisplayRow::DownloadGroup {
-                    key,
-                    shown_start,
-                    shown_end,
-                    downloaded,
-                    downloading,
-                    expanded,
-                    auto_expanded_by_filter,
-                } => {
-                    let first_log_idx = shown[*shown_start];
-                    let last_log_idx = shown[*shown_end - 1];
-                    let row_rect = egui::Rect::from_min_size(
-                        egui::pos2(content.min.x, top),
-                        Vec2::new(content_w, row_h),
-                    );
-                    let row_hovered = resp.hovered() && hover_pos.is_some_and(|p| row_rect.contains(p));
-                    if row_hovered {
-                        ui.painter().rect_filled(row_rect, egui::CornerRadius::same(2), theme::hover_bg());
-                    }
-                    let slot = ui.painter().add(egui::Shape::Noop);
-                    let caret_cx = content.min.x + text_indent + caret_size * 0.5;
-                    let tri_rect = egui::Rect::from_center_size(
-                        egui::pos2(caret_cx, top + row_height * 0.5),
-                        Vec2::splat(caret_size),
-                    );
-                    let glyph = if *expanded { "caret-down-filled" } else { "caret-right-filled" };
-                    let caret_color = if row_hovered { kind_color(Kind::Info) } else { theme::text_dim() };
-                    rustudio_engine::ti::paint(ui.painter(), tri_rect, glyph, caret_color);
-                    let mut job = group_header_job(st, &log[first_log_idx], &log[last_log_idx], *downloaded, *downloading);
-                    if let Some(w) = header_wrap_width {
-                        job.wrap.max_width = w;
-                    }
-                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let pos = egui::pos2(content.min.x + text_indent + header_text_offset, top);
-                    ui.painter().galley(pos, galley.clone(), PRINT);
-                    if !st.wrap_text {
-                        widest = widest.max(pos.x - content.min.x + galley.size().x + space);
-                    }
-                    let last_line_char_len = text_of(st, last_log_idx).chars().count();
-                    rows.push(DrawnRow {
-                        top,
-                        height: row_h,
-                        kind: DrawnKind::Group {
-                            key: *key,
-                            first_log_idx,
-                            last_log_idx,
-                            last_line_char_len,
-                            expanded: *expanded,
-                            auto_expanded_by_filter: *auto_expanded_by_filter,
-                            pos,
-                            galley,
-                            slot,
-                            rect: row_rect,
-                        },
-                    });
-                    drawn += 1;
-                }
-            }
-        }
-        index.width = widest;
-
-        let group_at = |p: egui::Pos2| -> Option<(u64, bool)> {
-            rows.iter().find_map(|r| match &r.kind {
-                DrawnKind::Group { key, auto_expanded_by_filter, rect, .. } if rect.contains(p) => {
-                    Some((*key, *auto_expanded_by_filter))
-                }
-                _ => None,
-            })
-        };
-
-        // Pointer → (line, char) on the lines drawn this frame;
-        // above / below them clamps to the first / last.
-        let at = |p: egui::Pos2, anchor_hint: Option<TextPos>| -> Option<TextPos> {
-            let (first, last) = (rows.first()?, rows.last()?);
-            let row_start = |r: &DrawnRow| match &r.kind {
-                DrawnKind::Line { log_idx, .. } => (*log_idx, 0),
-                DrawnKind::Group { first_log_idx, .. } => (*first_log_idx, 0),
-            };
-            let row_end = |r: &DrawnRow| match &r.kind {
-                DrawnKind::Line { log_idx, galley, .. } => (*log_idx, galley.text().chars().count()),
-                DrawnKind::Group { last_log_idx, last_line_char_len, .. } => (*last_log_idx, *last_line_char_len),
-            };
-            if p.y < first.top {
-                return Some(row_start(first));
-            }
-            let row = rows.iter().rev().find(|r| p.y >= r.top).unwrap_or(last);
-            if p.y >= row.top + row.height && std::ptr::eq(row, last) {
-                return Some(row_end(last));
-            }
-            match &row.kind {
-                DrawnKind::Line { log_idx, pos, galley, .. } => {
-                    let c = galley.cursor_from_pos(p - *pos).index.0;
-                    Some((*log_idx, c))
-                }
-                DrawnKind::Group {
-                    first_log_idx,
-                    last_log_idx,
-                    last_line_char_len,
-                    expanded,
-                    ..
-                } => {
-                    if *expanded {
-                        Some((*first_log_idx, 0))
-                    } else if anchor_hint.is_some_and(|a| a.0 < *first_log_idx) {
-                        Some((*last_log_idx, *last_line_char_len))
-                    } else {
-                        Some((*first_log_idx, 0))
-                    }
-                }
-            }
-        };
-        let (pressed, down, ptr, now, shift, cmd) = ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.interact_pos(),
-                i.time,
-                i.modifiers.shift,
-                i.modifiers.command || i.modifiers.ctrl,
-            )
-        });
-        let text_on = |st: &OutputState, line: usize| {
-            rows.iter()
-                .find_map(|r| match &r.kind {
-                    DrawnKind::Line { log_idx, galley, .. } if *log_idx == line => Some(galley.text().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| log.get(line).map(|_| text_of(st, line)).unwrap_or_default())
-        };
-        let anchor_hint = st.sel.drag.map(|(_, a, _)| a);
-        let hit = ptr.and_then(|p| at(p, anchor_hint).map(|c| (p, c)));
-        let in_view = resp.hovered() || (touch_mode && resp.contains_pointer());
-        let tap_tol = if touch_mode { 16.0 } else { 6.0 };
-        if resp.hovered() {
-            if hover_pos.and_then(&group_at).is_some() {
-                ui.set_cursor_icon(egui::CursorIcon::PointingHand);
-            } else {
-                ui.set_cursor_icon(egui::CursorIcon::Text);
-                if cmd {
-                    if let Some((_, c)) = hit {
-                        if log.get(c.0).and_then(parse_script_location).is_some() {
-                            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                    }
-                }
-            }
-        }
-        let clicked_group = if resp.clicked() {
-            resp.interact_pointer_pos().or(ptr).and_then(&group_at)
-        } else {
-            None
-        };
-        if let Some((key, auto_expanded)) = clicked_group {
-            st.toggle_group(key, auto_expanded);
-            ui.ctx().request_repaint();
-        }
-        let pressed_on_group = pressed && in_view && ptr.and_then(&group_at).is_some();
-        if pressed_on_group {
-            ui.memory_mut(|m| m.request_focus(id));
-            st.sel.drag = None;
-        } else if let (true, Some((p, c))) = (pressed && in_view, hit) {
-            if cmd {
-                if let Some(loc) = log.get(c.0).and_then(parse_script_location) {
-                    st.pending_open_script = Some(loc);
-                }
-            }
-            ui.memory_mut(|m| m.request_focus(id));
-            let count = match st.sel.press {
-                Some((t, q, n)) if now - t < 0.45 && q.distance(p) < tap_tol => n % 3 + 1,
-                _ => 1,
-            };
-            st.sel.press = Some((now, p, count));
-            let text = text_on(st, c.0);
-            let (a, b) = match count {
-                1 if shift => (st.sel.anchor, c),
-                1 => (c, c),
-                2 => word_at(&text, c),
-                _ => line_at(&text, c),
-            };
-            st.sel.anchor = a;
-            st.sel.head = b;
-            if drag_select {
-                st.sel.drag = Some((count, a, b));
+            let text_on = |line: usize| rows.iter().find(|r| r.0 == line).map(|r| r.4.text().to_string());
+            let sel = &mut st.sel;
+            let hit = ptr.and_then(|p| at(p).map(|c| (p, c)));
+            if let (true, Some((p, c))) = (pressed && resp.hovered(), hit) {
+                ui.memory_mut(|m| m.request_focus(id));
+                let count = match sel.press {
+                    Some((t, q, n)) if now - t < 0.4 && q.distance(p) < 6.0 => n % 3 + 1,
+                    _ => 1,
+                };
+                sel.press = Some((now, p, count));
+                let text = text_on(c.0).unwrap_or_default();
+                let (a, b) = match count {
+                    1 if shift => (sel.anchor, c),
+                    1 => (c, c),
+                    2 => word_at(&text, c),
+                    _ => line_at(&text, c),
+                };
+                sel.anchor = a;
+                sel.head = b;
+                sel.drag = Some((count, a, b));
                 if count == 1 && shift {
-                    st.sel.drag = Some((1, a, a));
+                    sel.drag = Some((1, a, a));
                 }
-            } else {
-                st.sel.drag = None;
+            } else if let (true, Some((mode, a, b)), Some((p, c))) = (down, sel.drag, hit) {
+                // Dragging: grow by chars, words or lines from the press.
+                let (h0, h1) = match mode {
+                    1 => (c, c),
+                    2 => word_at(&text_on(c.0).unwrap_or_default(), c),
+                    _ => line_at(&text_on(c.0).unwrap_or_default(), c),
+                };
+                (sel.anchor, sel.head) = if mode == 1 {
+                    (a, c)
+                } else if h0 < a {
+                    (b, h0)
+                } else {
+                    (a, h1.max(b))
+                };
+                // Past the top / bottom edge: scroll along.
+                let dy = if p.y < view.top() {
+                    view.top() - p.y
+                } else if p.y > view.bottom() {
+                    view.bottom() - p.y
+                } else {
+                    0.0
+                };
+                if dy != 0.0 {
+                    ui.scroll_with_delta(Vec2::new(0.0, dy.clamp(-row_height * 2.0, row_height * 2.0)));
+                    ui.ctx().request_repaint();
+                }
             }
-        } else if let (true, Some((mode, a, b)), Some((p, c))) = (down, st.sel.drag, hit) {
-            // Dragging: grow by chars, words or lines from the press.
-            let (h0, h1) = match mode {
-                1 => (c, c),
-                2 => word_at(&text_on(st, c.0), c),
-                _ => line_at(&text_on(st, c.0), c),
-            };
-            (st.sel.anchor, st.sel.head) = if mode == 1 {
-                (a, c)
-            } else if h0 < a {
-                (b, h0)
-            } else {
-                (a, h1.max(b))
-            };
-            // Past the top / bottom edge: scroll along.
-            let dy = if p.y < view.top() {
-                view.top() - p.y
-            } else if p.y > view.bottom() {
-                view.bottom() - p.y
-            } else {
-                0.0
-            };
-            if dy != 0.0 {
-                ui.scroll_with_delta(Vec2::new(0.0, dy.clamp(-row_height * 2.0, row_height * 2.0)));
-                ui.ctx().request_repaint();
-            }
-        }
-        if !down {
-            st.sel.drag = None;
-        }
-        // Clicking anywhere else gives the keyboard back.
-        if ui.input(|i| i.pointer.any_pressed()) && !resp.hovered() && ui.memory(|m| m.has_focus(id)) {
-            ui.memory_mut(|m| m.surrender_focus(id));
-        }
-
-        // Paint the selection under each drawn line (and across collapsed groups).
-        let (lo, hi) = if st.sel.anchor <= st.sel.head {
-            (st.sel.anchor, st.sel.head)
-        } else {
-            (st.sel.head, st.sel.anchor)
-        };
-        if lo != hi {
-            let fill = ui.visuals().selection.bg_fill;
-            for drawn_row in &rows {
-                match &drawn_row.kind {
-                    DrawnKind::Line { log_idx: i, pos, galley, slot } => {
-                        if *i < lo.0 || *i > hi.0 {
-                            continue;
-                        }
-                        let n = galley.text().chars().count();
-                        let a = if *i == lo.0 { lo.1.min(n) } else { 0 };
-                        let b = if *i == hi.0 { hi.1.min(n) } else { n };
-                        // One rect per visual row of the message; a selection running
-                        // past an explicit line break covers its break too.
-                        let mut shapes = Vec::new();
-                        let mut start = 0;
-                        let last_row = galley.rows.len().saturating_sub(1);
-                        for (k, row) in galley.rows.iter().enumerate() {
-                            let len = row.char_count_excluding_newline().0;
-                            let (sa, sb) = (a.max(start), b.min(start + len));
-                            let runs_on = if row.ends_with_newline {
-                                b > start + len
-                            } else {
-                                k == last_row && *i < hi.0
-                            };
-                            if sa <= sb && (sa < sb || runs_on) {
-                                let x0 = pos.x + row.pos.x + row.x_offset(egui::text::CharIndex(sa - start));
-                                let x1 = pos.x + row.pos.x + row.x_offset(egui::text::CharIndex(sb - start))
-                                    + if runs_on { space } else { 0.0 };
-                                let r = egui::Rect::from_min_max(
-                                    egui::pos2(x0, pos.y + row.min_y()),
-                                    egui::pos2(x1, pos.y + row.max_y()),
-                                );
-                                shapes.push(egui::Shape::rect_filled(r, 0.0, fill));
-                            }
-                            start += row.char_count_including_newline().0;
-                        }
-                        ui.painter().set(*slot, egui::Shape::Vec(shapes));
-                    }
-                    DrawnKind::Group {
-                        first_log_idx,
-                        last_log_idx,
-                        expanded,
-                        pos,
-                        galley,
-                        slot,
-                        ..
-                    } => {
-                        if !*expanded
-                            && lo.0 <= *last_log_idx
-                            && (hi.0 > *first_log_idx || (hi.0 == *first_log_idx && hi.1 > 0))
-                        {
-                            let r = egui::Rect::from_min_size(*pos, galley.size());
-                            ui.painter().set(*slot, egui::Shape::rect_filled(r, 0.0, fill));
-                        }
+            if released && resp.hovered() && sel.anchor == sel.head {
+                if sel.press.is_some_and(|(_, _, n)| n == 1) {
+                    if let Some(target) = hovered_link {
+                        st.pending_jump = Some(target);
                     }
                 }
             }
-        }
-    });
+            if !down {
+                sel.drag = None;
+            }
+            // Clicking anywhere else gives the keyboard back.
+            if ui.input(|i| i.pointer.any_pressed()) && !resp.hovered() && ui.memory(|m| m.has_focus(id)) {
+                ui.memory_mut(|m| m.surrender_focus(id));
+            }
 
-    let shown = &index.shown;
+            // Paint the selection under each drawn line.
+            let (lo, hi) = if sel.anchor <= sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) };
+            if lo != hi {
+                let fill = ui.visuals().selection.bg_fill;
+                for (i, _, top, pos, galley, slot, space, _) in &rows {
+                    if *i < lo.0 || *i > hi.0 {
+                        continue;
+                    }
+                    let n = galley.text().chars().count();
+                    let a = if *i == lo.0 { lo.1.min(n) } else { 0 };
+                    let b = if *i == hi.0 { hi.1.min(n) } else { n };
+                    let x = |c: usize| pos.x + galley.pos_from_cursor(egui::text::CCursor::new(c)).min.x;
+                    // One rect per line of the message; a selection running on
+                    // past a line covers its line break too.
+                    let mut shapes = Vec::new();
+                    let mut start = 0;
+                    for (k, seg) in galley.text().split('\n').enumerate() {
+                        let len = seg.chars().count();
+                        let (sa, sb) = (a.max(start), b.min(start + len));
+                        let runs_on = b > start + len && (start + len < n || *i < hi.0);
+                        if sa <= sb && (sa < sb || runs_on) {
+                            let y = top + row_height * k as f32;
+                            let end = x(sb) + if runs_on { *space } else { 0.0 };
+                            let r = egui::Rect::from_min_max(egui::pos2(x(sa), y), egui::pos2(end, y + row_height));
+                            shapes.push(egui::Shape::rect_filled(r, 0.0, fill));
+                        }
+                        start += len + 1;
+                    }
+                    ui.painter().set(*slot, egui::Shape::Vec(shapes));
+                }
+            }
+        });
+
     // Keys while the Output has the keyboard: Ctrl+A, Ctrl+C, Esc.
     if ui.memory(|m| m.has_focus(id)) {
         let (all, copy, esc) = ui.input_mut(|i| {
@@ -1503,12 +1136,11 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     }
                     out.extend(t.chars().skip(a).take(b.saturating_sub(a)));
                 }
-                let copied = out.trim_start_matches('\n').to_string();
-                crate::android_bridge::clipboard_set(&copied);
-                ui.ctx().copy_text(copied);
+                ui.ctx().copy_text(out.trim_start_matches('\n').to_string());
             }
         }
     }
+    index.width = widest;
     st.rows = index;
     drawn
 }
@@ -1548,31 +1180,12 @@ mod tests {
         assert_eq!(text, "hello from a script - RefScript:1");
         st.show_timestamp = true;
         assert_eq!(line_job(&st, &p, &s).text, "20:50:23.591  hello from a script - RefScript:1");
-
-        // Studio System messages (save / publish): SensitiveText purple, bold, filtered under All / System.
-        let sysl = line(Level::System, "Published new changes in \"Baseplate\" to Roblox.");
-        let sys = parse(&sysl);
-        assert!(sys.kind == Kind::System && sys.context == Context::None && sys.source.is_none());
-        assert_eq!(kind_color(sys.kind), SYSTEM);
-        st.show_timestamp = false;
-        let sys_job = line_job(&st, &sysl, &sys);
-        assert_eq!(sys_job.text, "Published new changes in \"Baseplate\" to Roblox.");
-        assert_eq!(sys_job.sections.len(), 1);
-        assert_eq!(sys_job.sections[0].format.color, SYSTEM);
-        assert_eq!(sys_job.sections[0].format.font_id.family, egui::FontFamily::Name("mono-bold".into()));
-        assert!(wanted(&st, "", &sys, &sysl));
-        st.messages = MessageFilter::System;
-        assert!(wanted(&st, "", &sys, &sysl));
-        assert!(!wanted(&st, "", &i, &il));
-        st.messages = MessageFilter::Info;
-        assert!(!wanted(&st, "", &sys, &sysl));
     }
 
     /// Drives `log_view` headless with mouse / key events.
     struct View {
         ctx: egui::Context,
         t: f64,
-        width: f32,
         st: OutputState,
         log: Vec<LogLine>,
         copied: Option<String>,
@@ -1587,7 +1200,7 @@ mod tests {
             ];
             let ctx = egui::Context::default();
             rustudio_engine::ti::install(&ctx);
-            let mut v = View { ctx, t: 0.0, width: 800.0, st: OutputState::default(), log, copied: None };
+            let mut v = View { ctx, t: 0.0, st: OutputState::default(), log, copied: None };
             v.frame(vec![]);
             v.frame(vec![]);
             v
@@ -1596,7 +1209,7 @@ mod tests {
             let input = egui::RawInput {
                 time: Some(self.t),
                 events,
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(self.width, 300.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 300.0))),
                 ..Default::default()
             };
             let (st, log) = (&mut self.st, &self.log);
@@ -1759,401 +1372,63 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_defaults_on_and_updates_layout_and_selection() {
-        let mut v = View::new();
-        assert!(v.st.wrap_text);
-        v.log = vec![
-            line(Level::Info, "alpha beta gamma delta epsilon zeta eta theta iota kappa"),
-            line(Level::Info, "after wrap"),
+    fn format_all_visible_output_respects_filters_and_flags() {
+        let lines = vec![
+            line(Level::Info, "[Server] boot ok  —  ServerScriptService.Main:10"),
+            line(Level::Info, "[Server] boot ok  —  ServerScriptService.Main:10"),
+            line(Level::Warn, "[Client] low fps  —  Players.Local.Hud:42"),
+            line(Level::Error, "[Server] ServerScriptService.Main:55: nil index"),
+            line(Level::Info, "Engine ready"),
         ];
-        v.st.log_cleared();
-        v.width = 220.0;
-        v.frame(vec![]);
-        v.frame(vec![]);
 
-        let row_h = v.st.rows.row_height;
-        let first_h = v.st.rows.tops[1] - v.st.rows.tops[0];
-        let wrapped_rows = (first_h / row_h).round() as usize;
-        assert!(wrapped_rows >= 2, "expected long line to wrap at 220px, got height {first_h} (row_h {row_h})");
-        assert_eq!(v.st.rows.width, 0.0, "wrapping should not grow horizontal content width");
-
-        // Drag from row 0 across the wrapped visual rows into the second log line.
-        let p = v.at(0, 6);
-        let q = v.at(wrapped_rows, 5);
-        v.frame(vec![egui::Event::PointerMoved(p)]);
-        v.btn(p, true);
-        v.drag(p, q);
-        v.btn(q, false);
+        // Default flags: show_source=true, show_timestamp=false, show_context=false, collapse_duplicates=false
+        let mut st = OutputState::default();
         assert_eq!(
-            v.copy(),
-            "beta gamma delta epsilon zeta eta theta iota kappa\nafter",
+            format_all_visible_output(&st, &lines),
+            concat!(
+                "boot ok - Main:10\n",
+                "boot ok - Main:10\n",
+                "low fps - Hud:42\n",
+                "ServerScriptService.Main:55: nil index - Main:55\n",
+                "Engine ready",
+            )
         );
 
-        // Enabling timestamps while wrapped rebuilds heights to fit the longer prefix.
-        v.st.show_timestamp = true;
-        v.frame(vec![]);
-        assert!(v.st.rows.tops[1] >= first_h);
-
-        // Widening the panel reduces the wrapped height back to a single row per line.
-        v.width = 900.0;
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.tops[1] - v.st.rows.tops[0], row_h);
-
-        // Turning wrapping off keeps long lines on a single row and tracks horizontal width.
-        v.width = 220.0;
-        v.st.wrap_text = false;
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.tops[1] - v.st.rows.tops[0], row_h);
-        assert!(v.st.rows.width > 220.0);
-    }
-
-    #[test]
-    fn extracts_clickable_script_locations() {
-        let a = line(Level::Info, "[Server] hello  —  ServerScriptService.RefScript:12");
+        // Enable timestamp, context, collapse_duplicates; disable source
+        st.show_timestamp = true;
+        st.show_context = true;
+        st.show_source = false;
+        st.collapse_duplicates = true;
         assert_eq!(
-            parse_script_location(&a),
-            Some(("ServerScriptService.RefScript".into(), Some(12)))
+            format_all_visible_output(&st, &lines),
+            concat!(
+                "[x2] 20:50:23.591  Server - boot ok\n",
+                "20:50:23.591  Client - low fps\n",
+                "20:50:23.591  Server - ServerScriptService.Main:55: nil index\n",
+                "20:50:23.591  Engine ready",
+            )
         );
-        let b = line(Level::Error, "[Server] ServerScriptService.RefScript:3: boom");
+
+        // Context + message + text filtering
+        st.contexts = ContextFilter::Server;
+        st.show_error = false;
         assert_eq!(
-            parse_script_location(&b),
-            Some(("ServerScriptService.RefScript".into(), Some(3)))
+            format_all_visible_output(&st, &lines),
+            "[x2] 20:50:23.591  Server - boot ok"
         );
-        let c = line(Level::Info, "Opened place.rbxl (39 instances)");
-        assert_eq!(parse_script_location(&c), None);
-    }
 
-    fn line_at_ts(at: &str, level: Level, text: &str) -> LogLine {
-        LogLine { at: at.into(), level, text: text.into() }
-    }
-
-    fn click_row(v: &mut View, display_row: usize) {
-        let p = egui::pos2(40.0, line_h() * (display_row as f32 + 0.5));
-        v.frame(vec![egui::Event::PointerMoved(p)]);
-        v.btn(p, true);
-        v.btn(p, false);
-        v.frame(vec![]);
-    }
-
-    #[test]
-    fn single_downloaded_asset_stays_ungrouped() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "Opened place.rbxl (39 instances)"),
-            line(Level::Info, "Downloaded asset 12224170"),
-            line(Level::Info, "[Server] ready  —  ServerScriptService.Main:1"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-
-        assert_eq!(v.st.rows.shown, [0, 1, 2]);
+        st.contexts = ContextFilter::All;
+        st.show_error = true;
+        st.messages = MessageFilter::Warnings;
+        st.filter = "FPS".into();
         assert_eq!(
-            v.st.rows.display,
-            vec![
-                DisplayRow::Line { log_idx: 0, indent: false },
-                DisplayRow::Line { log_idx: 1, indent: false },
-                DisplayRow::Line { log_idx: 2, indent: false },
-            ]
+            format_all_visible_output(&st, &lines),
+            "20:50:23.591  Client - low fps"
         );
-        assert_eq!(v.st.rows.height, 3.0 * v.st.rows.row_height);
-    }
 
-    #[test]
-    fn consecutive_downloads_collapse_and_expand_on_click() {
-        let mut v = View::new();
-        v.log = vec![
-            line_at_ts("20:50:23.100", Level::Info, "Opened place.rbxl (39 instances)"),
-            line_at_ts("20:50:23.200", Level::Info, "Downloaded asset 12224170"),
-            line_at_ts("20:50:23.350", Level::Info, "Downloaded asset 9624577540"),
-            line_at_ts("20:50:23.500", Level::Info, "Downloaded asset 5849956542"),
-            line_at_ts("20:50:23.600", Level::Info, "[Server] ready  —  ServerScriptService.Main:1"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-
-        // Collapsed by default: normal line + 1 header row + normal line = 3 display rows.
-        assert_eq!(v.st.rows.display.len(), 3);
-        assert_eq!(
-            v.st.rows.display[1],
-            DisplayRow::DownloadGroup {
-                key: 1,
-                shown_start: 1,
-                shown_end: 4,
-                downloaded: 3,
-                downloading: 0,
-                expanded: false,
-                auto_expanded_by_filter: false,
-            }
-        );
-        assert_eq!(v.st.rows.height, 3.0 * v.st.rows.row_height);
-
-        // Verify header summary and timestamp formatting.
-        let hdr_plain = group_header_job(&v.st, &v.log[1], &v.log[3], 3, 0);
-        assert_eq!(hdr_plain.text, "Downloaded 3 assets");
-        assert_eq!(hdr_plain.sections[0].format.color, kind_color(Kind::Info));
-        v.st.show_timestamp = true;
-        let hdr_ts = group_header_job(&v.st, &v.log[1], &v.log[3], 3, 0);
-        assert_eq!(hdr_ts.text, "20:50:23.200 - 20:50:23.500  Downloaded 3 assets");
-        let hdr_same_ts = group_header_job(&v.st, &v.log[1], &v.log[1], 3, 0);
-        assert_eq!(hdr_same_ts.text, "20:50:23.200  Downloaded 3 assets");
-        v.st.show_timestamp = false;
-        v.frame(vec![]);
-
-        // Click the header row (row 1) -> expands to header + 3 indented child rows (6 total).
-        click_row(&mut v, 1);
-        assert_eq!(v.st.rows.display.len(), 6);
-        assert_eq!(
-            v.st.rows.display,
-            vec![
-                DisplayRow::Line { log_idx: 0, indent: false },
-                DisplayRow::DownloadGroup {
-                    key: 1,
-                    shown_start: 1,
-                    shown_end: 4,
-                    downloaded: 3,
-                    downloading: 0,
-                    expanded: true,
-                    auto_expanded_by_filter: false,
-                },
-                DisplayRow::Line { log_idx: 1, indent: true },
-                DisplayRow::Line { log_idx: 2, indent: true },
-                DisplayRow::Line { log_idx: 3, indent: true },
-                DisplayRow::Line { log_idx: 4, indent: false },
-            ]
-        );
-        assert_eq!(v.st.rows.height, 6.0 * v.st.rows.row_height);
-
-        // Triple-click the second child (display row 3 -> log_idx 2) and copy its text.
-        let child_p = egui::pos2(120.0, line_h() * 3.5);
-        v.t += 1.0;
-        v.frame(vec![egui::Event::PointerMoved(child_p)]);
-        for _ in 0..3 {
-            v.btn(child_p, true);
-            v.btn(child_p, false);
-        }
-        assert_eq!(v.copy(), "Downloaded asset 9624577540");
-
-        // Click the header row again -> collapses back to 3 rows.
-        click_row(&mut v, 1);
-        assert_eq!(v.st.rows.display.len(), 3);
-        assert_eq!(v.st.rows.height, 3.0 * v.st.rows.row_height);
-    }
-
-    #[test]
-    fn non_download_line_splits_into_two_independent_groups() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "Downloaded asset 101"),
-            line(Level::Info, "Downloaded asset 102"),
-            line(Level::Warn, "[Server] heads up  —  ServerScriptService.A:1"),
-            line(Level::Info, "Downloaded asset 201"),
-            line(Level::Info, "Downloaded asset 202"),
-            line(Level::Info, "Downloaded asset 203"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-
-        // Group 1 (2 items), Warn line, Group 2 (3 items) = 3 display rows.
-        assert_eq!(v.st.rows.display.len(), 3);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { key: 0, downloaded: 2, expanded: false, .. }
-        ));
-        assert_eq!(v.st.rows.display[1], DisplayRow::Line { log_idx: 2, indent: false });
-        assert!(matches!(
-            v.st.rows.display[2],
-            DisplayRow::DownloadGroup { key: 3, downloaded: 3, expanded: false, .. }
-        ));
-
-        // Expanding only the second group keeps the first group collapsed.
-        click_row(&mut v, 2);
-        assert_eq!(v.st.rows.display.len(), 6);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { key: 0, expanded: false, .. }
-        ));
-        assert!(matches!(
-            v.st.rows.display[2],
-            DisplayRow::DownloadGroup { key: 3, expanded: true, .. }
-        ));
-        assert_eq!(v.st.rows.display[3], DisplayRow::Line { log_idx: 3, indent: true });
-        assert_eq!(v.st.rows.display[4], DisplayRow::Line { log_idx: 4, indent: true });
-        assert_eq!(v.st.rows.display[5], DisplayRow::Line { log_idx: 5, indent: true });
-
-        // Filtering to Info removes the Warn line between them so all 5 become one consecutive group.
-        v.st.messages = MessageFilter::Info;
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.shown, [0, 1, 3, 4, 5]);
-        assert_eq!(v.st.rows.display.len(), 1);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { key: 0, downloaded: 5, expanded: false, .. }
-        ));
-    }
-
-    #[test]
-    fn search_filter_finds_asset_id_inside_collapsed_group() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "Downloaded asset 12224170"),
-            line(Level::Info, "Downloaded asset 9624577540"),
-            line(Level::Info, "Downloaded asset 9624579999"),
-            line(Level::Info, "Downloaded asset 5849956542"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-
-        // Starts collapsed into 1 header row.
-        assert_eq!(v.st.rows.display.len(), 1);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { downloaded: 4, expanded: false, .. }
-        ));
-
-        // Exact asset ID filter matches 1 line -> shown directly ungrouped.
-        v.st.filter = "9624577540".into();
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.shown, [1]);
-        assert_eq!(v.st.rows.display, vec![DisplayRow::Line { log_idx: 1, indent: false }]);
-
-        // Partial ID filter matching 2 consecutive assets auto-expands so IDs are visible.
-        v.st.filter = "962457".into();
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.shown, [1, 2]);
-        assert_eq!(v.st.rows.display.len(), 3);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { downloaded: 2, expanded: true, auto_expanded_by_filter: true, .. }
-        ));
-        assert_eq!(v.st.rows.display[1], DisplayRow::Line { log_idx: 1, indent: true });
-        assert_eq!(v.st.rows.display[2], DisplayRow::Line { log_idx: 2, indent: true });
-
-        // Clearing the filter restores the default collapsed group.
-        v.st.filter.clear();
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.display.len(), 1);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { downloaded: 4, expanded: false, .. }
-        ));
-    }
-
-    #[test]
-    fn appending_and_draining_preserves_group_expansion_state() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "Opened place.rbxl"),
-            line(Level::Info, "Downloaded asset 1"),
-            line(Level::Info, "Downloaded asset 2"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.display.len(), 2);
-
-        // Expand the trailing group (key = 1).
-        click_row(&mut v, 1);
-        assert_eq!(v.st.rows.display.len(), 4);
-
-        // Stream 2 more downloads into the same trailing run -> stays expanded with same key.
-        v.log.push(line(Level::Info, "Downloaded asset 3"));
-        v.log.push(line(Level::Info, "Downloaded asset 4"));
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.display.len(), 6);
-        assert!(matches!(
-            v.st.rows.display[1],
-            DisplayRow::DownloadGroup { key: 1, downloaded: 4, expanded: true, .. }
-        ));
-        assert_eq!(v.st.rows.display[5], DisplayRow::Line { log_idx: 4, indent: true });
-
-        // Drain the leading non-download line -> monotonic key stays 1, group stays expanded.
-        v.log.drain(..1);
-        v.st.log_drained(1);
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.display.len(), 5);
-        assert!(matches!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup { key: 1, downloaded: 4, expanded: true, .. }
-        ));
-    }
-
-    #[test]
-    fn downloading_lines_group_but_failures_and_script_prints_do_not() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "Downloading asset 11"),
-            line(Level::Info, "Downloading asset 12"),
-            line(Level::Info, "Downloading asset failed for asset id 0.  Is the asset id correct and is the asset type \"Model\"?"),
-            line(Level::Info, "Asset 13 could not be downloaded: 404"),
-            line(Level::Info, "[Server] Downloaded asset 14  —  ServerScriptService.A:1"),
-            line(Level::Info, "[Server] Downloaded asset 15  —  ServerScriptService.A:2"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-
-        // First two "Downloading asset" info lines collapse; the failure and script prints stay separate.
-        assert_eq!(v.st.rows.display.len(), 5);
-        assert_eq!(
-            v.st.rows.display[0],
-            DisplayRow::DownloadGroup {
-                key: 0,
-                shown_start: 0,
-                shown_end: 2,
-                downloaded: 0,
-                downloading: 2,
-                expanded: false,
-                auto_expanded_by_filter: false,
-            }
-        );
-        assert_eq!(group_summary(0, 2), "Downloading 2 assets");
-        assert_eq!(v.st.rows.display[1], DisplayRow::Line { log_idx: 2, indent: false });
-        assert_eq!(v.st.rows.display[2], DisplayRow::Line { log_idx: 3, indent: false });
-        assert_eq!(v.st.rows.display[3], DisplayRow::Line { log_idx: 4, indent: false });
-        assert_eq!(v.st.rows.display[4], DisplayRow::Line { log_idx: 5, indent: false });
-    }
-
-    #[test]
-    fn selecting_across_collapsed_group_copies_cleanly() {
-        let mut v = View::new();
-        v.log = vec![
-            line(Level::Info, "[Server] before  —  ServerScriptService.A:1"),
-            line(Level::Info, "Downloaded asset 10"),
-            line(Level::Info, "Downloaded asset 20"),
-            line(Level::Info, "[Server] after  —  ServerScriptService.B:2"),
-        ];
-        v.st.log_cleared();
-        v.frame(vec![]);
-        v.frame(vec![]);
-        assert_eq!(v.st.rows.display.len(), 3);
-
-        // Drag from row 0 ("before - A:1") across collapsed group (row 1) to row 2 ("after - B:2").
-        let p = v.at(0, 0);
-        let q = v.at(2, 5);
-        v.frame(vec![egui::Event::PointerMoved(p)]);
-        v.btn(p, true);
-        v.drag(p, q);
-        v.btn(q, false);
-        assert_eq!(
-            v.copy(),
-            "before - A:1\nDownloaded asset 10\nDownloaded asset 20\nafter",
-        );
-    }
-
-    #[test]
-    fn parses_multi_client_player_tags_as_client_context() {
-        let l = line(Level::Info, "[Player2] hi from p2  —  Players.Player2.PlayerScripts.Main:7");
-        let p = parse(&l);
-        assert!(p.context == Context::Client);
-        assert_eq!(p.message, "[Player2] hi from p2");
-        assert_eq!(p.source.as_deref(), Some("Main:7"));
-        assert_eq!(
-            parse_script_location(&l),
-            Some(("Players.Player2.PlayerScripts.Main".to_string(), Some(7)))
-        );
+        // Nothing matches
+        st.filter = "nonexistent".into();
+        assert_eq!(format_all_visible_output(&st, &lines), "");
+        assert!(!has_visible_output(&st, &lines));
     }
 }

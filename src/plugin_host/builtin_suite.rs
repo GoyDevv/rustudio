@@ -20,6 +20,8 @@ pub const VIEW_SELECTOR_ID: &str = "rustudio_ViewSelector";
 pub const MATERIAL_PICKER_ID: &str = "rustudio_MaterialPicker";
 pub const DRAGGERS_ID: &str = "rustudio_Draggers";
 pub const UI_EDITOR_ID: &str = "rustudio_UiEditor";
+pub const ANIMATION_EDITOR_ID: &str = "rustudio_AnimationEditor";
+pub const COMMAND_BAR_ID: &str = "rustudio_CommandBar";
 
 /// All 8 native Rust built-in tools registered by this module.
 pub const ALL_IDS: &[&str] = &[
@@ -31,6 +33,8 @@ pub const ALL_IDS: &[&str] = &[
     MATERIAL_PICKER_ID,
     DRAGGERS_ID,
     UI_EDITOR_ID,
+    ANIMATION_EDITOR_ID,
+    COMMAND_BAR_ID,
 ];
 
 /// Lightweight [`NativePlugin`] module representing a native Rust Studio tool
@@ -130,6 +134,26 @@ pub fn register(host: &mut NativePluginHost) {
         capability: Some("draggers"),
         widget: None,
         has_bottom_bar: false,
+    }));
+
+    host.register_factory(entry(NativePluginMeta {
+        id: ANIMATION_EDITOR_ID,
+        display_name: "RuANIMATOR (Animation Editor)",
+        description: "Native Rust keyframe animation editor with Smart Bones and rig posing",
+        builtin_tool: Some(BuiltinTool::AnimationEditor),
+        capability: Some("clip_editor"),
+        widget: None,
+        has_bottom_bar: false,
+    }));
+
+    host.register_factory(entry(NativePluginMeta {
+        id: COMMAND_BAR_ID,
+        display_name: "Command Bar",
+        description: "Interactive Luau command execution strip above the status bar (native Rust)",
+        builtin_tool: None,
+        capability: Some("command_bar"),
+        widget: None,
+        has_bottom_bar: true,
     }));
 
     host.register_factory(entry(NativePluginMeta {

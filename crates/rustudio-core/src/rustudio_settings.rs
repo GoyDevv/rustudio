@@ -21,9 +21,9 @@
 //! Play and never in the middle of a session.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::RwLock;
-use crate::time::Instant;
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -70,28 +70,11 @@ pub enum OptKind {
         log: bool,
     },
     Path,
-    /// Dynamic list of UI themes discovered from built-in and installed addons.
-    UiTheme,
-    /// Dynamic list of Script Editor syntax themes.
-    ScriptTheme,
-    /// Dynamic list of Icon Packs.
-    IconPack,
-    /// Dynamic list of Font Packs.
-    FontPack,
-    /// Dynamic list of Keymap Presets.
-    KeymapPreset,
+    /// Whole-number setting clamped to `min..=max` with an optional unit suffix (e.g. "s").
+    IntRange { min: u64, max: u64, suffix: &'static str },
+    /// One-shot action button row (not persisted to JSON).
+    Action { button: &'static str },
 }
-
-/// Default UI theme addon id (`rustudio.studio-dark`).
-pub const DEFAULT_UI_THEME: &str = "rustudio.studio-dark";
-/// Default script theme id (`studio-settings` = use Studio Settings colors).
-pub const DEFAULT_SCRIPT_THEME: &str = "studio-settings";
-/// Default icon pack id (`default` = bundled Tabler icons).
-pub const DEFAULT_ICON_PACK: &str = "default";
-/// Default font pack id (`default` = Builder Sans / Mono).
-pub const DEFAULT_FONT_PACK: &str = "default";
-/// Default keymap preset id (`default` = RusTudio built-in shortcuts).
-pub const DEFAULT_KEYMAP: &str = "default";
 
 pub struct Opt {
     pub key: &'static str,
@@ -293,17 +276,257 @@ impl BuiltinToolChoices {
 }
 
 pub const OPTS: &[Opt] = &[
-    Opt { key: "quality", cat: "Performance", label: "Graphics quality", desc: "Automatic adjusts the viewport quality level using recent frame times. Manual uses the settings below.", env: "RUSTUDIO_PERF_QUALITY", kind: OptKind::Choice(&[("manual", "Manual"), ("automatic", "Automatic")]) },
-    Opt { key: "resolution", cat: "Performance", label: "3D resolution", desc: "Scales the 3D scene while keeping editor text sharp. The biggest saving on a weak graphics chip: 50% draws a quarter of the pixels.", env: "RUSTUDIO_PERF_RESOLUTION", kind: OptKind::Choice(&[("100", "100%"), ("75", "75%"), ("50", "50%"), ("33", "33%"), ("25", "25%")]) },
-    Opt { key: "detail", cat: "Performance", label: "Shading detail", desc: "Medium drops sky reflections and extra lighting work; Low also drops material maps, the light grid, local lights and multisample anti-aliasing (as Studio's lower quality levels do), keeping sun, shadow and ambient. The biggest saving on a weak graphics chip.", env: "RUSTUDIO_PERF_DETAIL", kind: OptKind::Choice(&[("high", "High"), ("medium", "Medium"), ("low", "Low")]) },
-    Opt { key: "ssao", cat: "Performance", label: "Ambient occlusion", desc: "Darkens creases and corners. Off skips the screen-space pass, which costs several milliseconds a frame on a weak graphics chip.", env: "RUSTUDIO_PERF_SSAO", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt {
+        key: "graphics_api",
+        cat: "Performance",
+        label: "Graphics API",
+        desc: "Native graphics backend used on startup (restart required). Automatic uses Vulkan with automatic OpenGL ES 3 fallback; choose Vulkan or OpenGL ES 3 to force a specific native backend.",
+        env: "RUSTUDIO_GRAPHICS_API",
+        kind: OptKind::Choice(&[
+            ("auto", "Automatic (Native)"),
+            ("vulkan", "Vulkan (Restart required)"),
+            ("gl", "OpenGL ES 3 (Restart required)"),
+        ]),
+    },
+    Opt {
+        key: "quality",
+        cat: "Performance",
+        label: "Graphics quality",
+        desc: "Automatic adjusts the viewport quality level using recent frame times. Low, Medium, and High select quality presets; Custom uses the individual settings below.",
+        env: "RUSTUDIO_PERF_QUALITY",
+        kind: OptKind::Choice(&[
+            ("automatic", "Automatic"),
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("custom", "Custom"),
+        ]),
+    },
+    Opt {
+        key: "resolution",
+        cat: "Performance",
+        label: "3D resolution",
+        desc: "Scales the 3D viewport render resolution while keeping UI and editor text at native display resolution. Does not change the physical Android display resolution.",
+        env: "RUSTUDIO_PERF_RESOLUTION",
+        kind: OptKind::Choice(&[
+            ("100", "100% (Native)"),
+            ("90", "90%"),
+            ("80", "80%"),
+            ("75", "75%"),
+            ("67", "67%"),
+            ("50", "50%"),
+            ("33", "33%"),
+            ("25", "25%"),
+        ]),
+    },
+    Opt { key: "detail", cat: "Performance", label: "Shading detail", desc: "Medium drops sky reflections and extra lighting work; Low also drops material maps, the light grid, local lights and multisample anti-aliasing (as Studio's lower quality levels do), keeping sun, shadow and ambient.", env: "RUSTUDIO_PERF_DETAIL", kind: OptKind::Choice(&[("high", "High"), ("medium", "Medium"), ("low", "Low")]) },
+    Opt { key: "ssao", cat: "Performance", label: "Ambient occlusion", desc: "Darkens creases and corners. Off skips the screen-space pass.", env: "RUSTUDIO_PERF_SSAO", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt {
+        key: "view_distance",
+        cat: "Performance",
+        label: "View distance",
+        desc: "Maximum 3D draw distance in studs. Auto follows the active quality level; Unlimited disables distance culling.",
+        env: "RUSTUDIO_PERF_VIEW_DISTANCE",
+        kind: OptKind::Choice(&[
+            ("auto", "Auto"),
+            ("500", "500 studs"),
+            ("1000", "1,000 studs"),
+            ("2000", "2,000 studs"),
+            ("4000", "4,000 studs"),
+            ("unlimited", "Unlimited"),
+        ]),
+    },
+    Opt {
+        key: "aa",
+        cat: "Performance",
+        label: "Anti-aliasing",
+        desc: "Multisample anti-aliasing for the 3D viewport. Auto follows the shading detail setting; Off disables MSAA.",
+        env: "RUSTUDIO_PERF_AA",
+        kind: OptKind::Choice(&[
+            ("auto", "Auto"),
+            ("off", "Off"),
+            ("2x", "2x MSAA"),
+            ("4x", "4x MSAA"),
+        ]),
+    },
+    Opt {
+        key: "texture_quality",
+        cat: "Performance",
+        label: "Texture quality",
+        desc: "Controls texture mip detail and GPU texture memory usage for 3D materials and decals.",
+        env: "RUSTUDIO_PERF_TEXTURE_QUALITY",
+        kind: OptKind::Choice(&[
+            ("high", "High"),
+            ("medium", "Medium"),
+            ("low", "Low"),
+        ]),
+    },
+    Opt {
+        key: "perf_overlay",
+        cat: "Performance",
+        label: "Performance overlay",
+        desc: "Shows a compact FPS, frame-time, 3D resolution scale, GPU info, and memory HUD in the top-left of the viewport.",
+        env: "RUSTUDIO_PERF_OVERLAY",
+        kind: OptKind::Bool,
+    },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
-    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate when Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
+    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Uncapped (Max FPS) disables vsync wait (Immediate / Mailbox when supported, safe FIFO fallback) to push every possible frame. Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit. Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("novsync", "Uncapped (Max FPS)"), ("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
+    Opt {
+        key: "mobile_floating_windows",
+        cat: "Interface",
+        label: "Floating tool windows",
+        desc: "Opens Explorer, Properties, Toolbox, and other panels as draggable floating windows over the viewport instead of docked sidebars. On by default on Android.",
+        env: "RUSTUDIO_FLOATING_WINDOWS",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "editor_joystick",
+        cat: "Interface",
+        label: "On-screen movement joystick",
+        desc: "Shows a touch thumbstick in the viewport for camera and character movement. On by default on Android.",
+        env: "RUSTUDIO_EDITOR_JOYSTICK",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "show_view_selector",
+        cat: "Interface",
+        label: "Viewport orientation cube",
+        desc: "Shows the 3D orientation cube (View Selector) in the top-right corner of the viewport.",
+        env: "RUSTUDIO_VIEW_SELECTOR",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "ui_scale",
+        cat: "Interface",
+        label: "Editor UI size",
+        desc: "Scales menus, ribbon, and tool panels (50%–200%). Auto picks a size for your screen DPI.",
+        env: "RUSTUDIO_UI_SCALE",
+        kind: OptKind::Choice(&[
+            ("auto", "Auto"),
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("75", "75%"),
+            ("85", "85%"),
+            ("100", "100%"),
+            ("115", "115%"),
+            ("125", "125%"),
+            ("140", "140%"),
+            ("150", "150%"),
+            ("175", "175%"),
+            ("200", "200%"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse",
+        cat: "Interface",
+        label: "Virtual mouse pointer",
+        desc: "Shows a draggable on-screen touchpad with LMB/RMB/MMB buttons and a virtual mouse cursor.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_sensitivity",
+        cat: "Interface",
+        label: "Virtual mouse sensitivity",
+        desc: "Pointer movement speed multiplier for the on-screen virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_SENSITIVITY",
+        kind: OptKind::Choice(&[
+            ("0.5x", "0.5x"),
+            ("0.75x", "0.75x"),
+            ("1.0x", "1.0x"),
+            ("1.25x", "1.25x"),
+            ("1.5x", "1.5x"),
+            ("2.0x", "2.0x"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse_auto_hide",
+        cat: "Interface",
+        label: "Auto-hide virtual mouse",
+        desc: "Automatically hides the on-screen virtual touchpad while a physical mouse or the soft keyboard is active.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_tap_click",
+        cat: "Interface",
+        label: "Virtual mouse tap to click",
+        desc: "Single-finger tap on the virtual touchpad emits a left click.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_TAP_CLICK",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_double_tap_drag",
+        cat: "Interface",
+        label: "Virtual mouse double-tap drag",
+        desc: "Tap, then tap and hold on the virtual touchpad to drag with the left mouse button held.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_DOUBLE_TAP_DRAG",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_two_finger_rmb",
+        cat: "Interface",
+        label: "Virtual mouse two-finger right-click",
+        desc: "Quickly tap the virtual touchpad with two fingers to emit a right click.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_TWO_FINGER_RMB",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_natural_scroll",
+        cat: "Interface",
+        label: "Virtual mouse natural scrolling",
+        desc: "Reverses two-finger scroll direction on the virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_NATURAL_SCROLL",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_scroll_speed",
+        cat: "Interface",
+        label: "Virtual mouse scroll speed",
+        desc: "Two-finger scroll speed multiplier for the on-screen virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_SCROLL_SPEED",
+        kind: OptKind::Choice(&[
+            ("0.5x", "0.5x"),
+            ("0.75x", "0.75x"),
+            ("1.0x", "1.0x"),
+            ("1.5x", "1.5x"),
+            ("2.0x", "2.0x"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse_opacity",
+        cat: "Interface",
+        label: "Virtual mouse opacity",
+        desc: "Transparency of the on-screen virtual touchpad overlay (25%–100%, default 90%).",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_OPACITY",
+        kind: OptKind::IntRange { min: 25, max: 100, suffix: "%" },
+    },
+    Opt {
+        key: "virtual_mouse_reset_layout",
+        cat: "Interface",
+        label: "Virtual mouse layout",
+        desc: "Restores the on-screen virtual touchpad to its default position, size, and expanded state.",
+        env: "",
+        kind: OptKind::Action { button: "Reset Position & Size" },
+    },
+    Opt {
+        key: "display_cutout_mode",
+        cat: "Interface",
+        label: "Display cutout mode",
+        desc: "Controls how the app frames around Android punch-hole cameras and notches.",
+        env: "RUSTUDIO_DISPLAY_CUTOUT_MODE",
+        kind: OptKind::Choice(&[
+            ("safe_pad", "Extend & pad UI (Recommended)"),
+            ("avoid", "Avoid cutout (letterbox)"),
+            ("fullscreen_ignore", "Full bleed (ignore cutout)"),
+        ]),
+    },
     Opt {
         key: "camera_sensitivity",
         cat: "Camera",
@@ -471,46 +694,6 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Choice(TOOL_IMPLS),
     },
     Opt {
-        key: "addon_ui_theme",
-        cat: "Addons",
-        label: "UI theme",
-        desc: "Color theme for rustudio's editor UI (built-in or from an installed addon). Applies immediately.",
-        env: "RUSTUDIO_UI_THEME",
-        kind: OptKind::UiTheme,
-    },
-    Opt {
-        key: "addon_script_theme",
-        cat: "Addons",
-        label: "Script syntax theme",
-        desc: "Syntax highlighting and chrome theme for the Script Editor ('Studio Settings' uses Roblox Studio Settings colors). Applies immediately.",
-        env: "RUSTUDIO_SCRIPT_THEME",
-        kind: OptKind::ScriptTheme,
-    },
-    Opt {
-        key: "addon_icon_pack",
-        cat: "Addons",
-        label: "Icon pack",
-        desc: "Optional addon icon pack overriding Explorer class and UI icons (falls back to Tabler). Applies immediately.",
-        env: "RUSTUDIO_ICON_PACK",
-        kind: OptKind::IconPack,
-    },
-    Opt {
-        key: "addon_font_pack",
-        cat: "Addons",
-        label: "Font pack",
-        desc: "Optional addon font pack overriding UI and Script Editor fonts (falls back to Builder Sans / Mono). Applies immediately.",
-        env: "RUSTUDIO_FONT_PACK",
-        kind: OptKind::FontPack,
-    },
-    Opt {
-        key: "addon_keymap",
-        cat: "Addons",
-        label: "Keymap preset",
-        desc: "Declarative shortcut preset applied beneath your personal Customize Shortcuts overrides. Applies immediately.",
-        env: "RUSTUDIO_KEYMAP",
-        kind: OptKind::KeymapPreset,
-    },
-    Opt {
         key: "project_any_path",
         cat: "Projects",
         label: "Let project files reach outside their repository",
@@ -519,10 +702,26 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "autosave_enabled",
+        cat: "Auto-Save",
+        label: "Auto-Save enabled",
+        desc: "Automatically saves per-place crash-recovery snapshots for dirty Roblox Cloud and local places in the background.",
+        env: "RUSTUDIO_AUTOSAVE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "autosave_interval_secs",
+        cat: "Auto-Save",
+        label: "Auto-Save interval",
+        desc: "Seconds between background auto-save snapshots (3–300s, default 10s).",
+        env: "RUSTUDIO_AUTOSAVE_INTERVAL",
+        kind: OptKind::IntRange { min: 3, max: 300, suffix: "s" },
+    },
+    Opt {
         key: "debug_logging",
         cat: "Diagnostics",
         label: "Debug logging",
-        desc: "Records extra diagnostic lines for Help > Send Debug Report. Off by default; on Desktop nothing is sent until you click Send Report.",
+        desc: "Records extra diagnostic lines for troubleshooting. Off by default on desktop; on by default on Android.",
         env: "RUSTUDIO_DEBUG_LOGGING",
         kind: OptKind::Bool,
     },
@@ -566,24 +765,6 @@ fn file_for(persist: bool, deterministic: bool, explicit: Option<PathBuf>) -> Op
 
 /// Startup (main): loads the saved options for runs a person drives.
 pub fn init(persist: bool) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if !persist {
-            return;
-        }
-        let vals = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|st| st.get_item("rustudio_settings_v1").ok().flatten())
-            .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
-            .unwrap_or_default();
-        let mut s = STORE.write().unwrap();
-        sync_cached_ui_flags(&vals);
-        s.vals = Some(vals);
-        s.file = Some(PathBuf::from("rustudio_settings_v1"));
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     let file = file_for(
         persist,
         std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some(),
@@ -601,30 +782,12 @@ pub fn init(persist: bool) {
         })
         .unwrap_or_default();
     let mut s = STORE.write().unwrap();
-    sync_cached_ui_flags(&vals);
     s.vals = Some(vals);
     s.file = Some(f);
-    }
+    SETTINGS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
-    if let Some(b) = vals.get("mobile_ui").and_then(Value::as_bool) {
-        MOBILE_UI_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(b) = vals.get("desktop_fly_pad").and_then(Value::as_bool) {
-        DESKTOP_FLY_PAD_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(b) = vals.get("classic_thumbstick").and_then(Value::as_bool) {
-        CLASSIC_THUMBSTICK_OVERRIDE.store(if b { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(v) = vals.get("fly_gizmos") {
-        if let Ok(parsed) = serde_json::from_value::<FlyGizmosSettings>(v.clone()) {
-            if let Ok(mut guard) = fly_gizmos_lock().write() {
-                *guard = parsed.sanitized();
-            }
-        }
-    }
-}
+static SETTINGS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn saved(key: &str) -> Option<Value> {
     STORE.read().unwrap().vals.as_ref()?.get(key).cloned()
@@ -647,6 +810,7 @@ pub fn set(key: &str, v: Option<Value>) {
     };
     if changed {
         s.dirty = Some(Instant::now());
+        SETTINGS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -659,23 +823,12 @@ pub fn flush() {
         let Some(f) = s.file.clone() else { return };
         (f, serde_json::to_string_pretty(&Value::Object(s.vals.clone().unwrap_or_default())).unwrap_or_default())
     };
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = file;
-        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            let _ = st.set_item("rustudio_settings_v1", &text);
-        }
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = file.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
-    }
     }
 }
 
@@ -756,8 +909,6 @@ pub fn resolve_bool_on_default(env: Option<&str>, saved: Option<&Value>) -> bool
     }
 }
 
-/// Viewport camera look sensitivity multiplier (`RUSTUDIO_CAMERA_SENSITIVITY`,
-/// then saved, then `1.0`).
 pub fn camera_sensitivity() -> f32 {
     resolve_float(
         env("RUSTUDIO_CAMERA_SENSITIVITY").as_deref(),
@@ -768,8 +919,6 @@ pub fn camera_sensitivity() -> f32 {
     )
 }
 
-/// Playtest raw mouse look sensitivity multiplier (`RUSTUDIO_PLAY_MOUSE_SENSITIVITY`,
-/// then saved, then `1.0`).
 pub fn play_mouse_sensitivity() -> f32 {
     resolve_float(
         env("RUSTUDIO_PLAY_MOUSE_SENSITIVITY").as_deref(),
@@ -780,8 +929,6 @@ pub fn play_mouse_sensitivity() -> f32 {
     )
 }
 
-/// Invert vertical camera look in the editor viewport (`RUSTUDIO_CAMERA_INVERT_Y`,
-/// then saved, then `false`).
 pub fn camera_invert_y() -> bool {
     resolve_bool_off_default(
         env("RUSTUDIO_CAMERA_INVERT_Y").as_deref(),
@@ -789,8 +936,6 @@ pub fn camera_invert_y() -> bool {
     )
 }
 
-/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`;
-/// defaults to `true` on Android early releases for detailed diagnostics).
 pub fn debug_logging() -> bool {
     if cfg!(target_os = "android") {
         return resolve_bool_on_default(
@@ -804,30 +949,14 @@ pub fn debug_logging() -> bool {
     )
 }
 
-/// Early-release mobile (Android / iOS) auto-upload of scrubbed diagnostics &
-/// perf heartbeats (`RUSTUDIO_AUTO_TELEMETRY`, then saved, defaulting to `true`
-/// on Android and iOS).
-pub fn android_auto_telemetry() -> bool {
-    if !cfg!(any(target_os = "android", target_os = "ios")) {
-        return false;
+pub fn set_float(key: &str, v: f32, default: f32, min: f32, max: f32) {
+    if !v.is_finite() {
+        return;
     }
-    resolve_bool_on_default(
-        env("RUSTUDIO_AUTO_TELEMETRY").as_deref(),
-        saved("android_auto_telemetry").as_ref(),
-    )
-}
-
-/// Whether the user has completed or skipped the first-run Setup Screen.
-pub fn setup_done() -> bool {
-    if std::env::var_os("RUSTUDIO_SKIP_SETUP").is_some() {
-        return true;
-    }
-    resolve_bool_off_default(None, saved("setup_done").as_ref())
-}
-
-pub fn set_setup_done(done: bool) {
-    set_bool("setup_done", done);
-    flush();
+    let clamped = v.clamp(min, max);
+    let rounded = ((clamped as f64) * 10_000.0).round() / 10_000.0;
+    let keep = (rounded - default as f64).abs() > 1e-4;
+    set(key, keep.then(|| serde_json::json!(rounded)));
 }
 
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
@@ -885,12 +1014,11 @@ pub fn spin_guard_now() -> bool {
 }
 
 /// Live cloud data in a published place: `RUSTUDIO_LIVE_DATA` when set (only
-/// "1" means live, as before), then saved, then on for web / off for native.
+/// "1" means live, as before), then saved, then off.
 pub fn resolve_live_data(env: Option<&str>, saved: Option<&Value>) -> bool {
-    let default = cfg!(target_arch = "wasm32");
     match env {
         Some(v) => v == "1",
-        None => saved.and_then(Value::as_bool).unwrap_or(default),
+        None => saved.and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -926,6 +1054,7 @@ pub fn classic_death_sound_use() -> bool {
 pub fn update_check() -> bool {
     env("RUSTUDIO_UI_SHOTS").is_none()
         && resolve_off_switch(env("RUSTUDIO_NO_UPDATE_CHECK").is_some(), saved("update_check").as_ref(), true)
+        && studio_flag("Studio", "AutoUpdateEnabled", true)
 }
 
 pub fn local_assets() -> Option<PathBuf> {
@@ -1128,7 +1257,7 @@ pub fn latch_for_play() -> SolverKind {
 
 /// The env variable overriding an option, if one is set.
 pub fn overridden_by(o: &Opt) -> Option<&'static str> {
-    if env(o.env).is_some() {
+    if !o.env.is_empty() && env(o.env).is_some() {
         return Some(o.env);
     }
     if o.key == "update_check" && env("RUSTUDIO_UI_SHOTS").is_some() {
@@ -1139,7 +1268,7 @@ pub fn overridden_by(o: &Opt) -> Option<&'static str> {
 
 /// Options read once at startup (or when a place opens): changing one shows
 /// "Restart" beside its label until the app restarts.
-const RESTART_KEYS: &[&str] = &["present", "builtin_plugins"];
+const RESTART_KEYS: &[&str] = &["graphics_api", "present", "builtin_plugins"];
 
 static FIRST_SHOWN: std::sync::Mutex<Option<std::collections::HashMap<&'static str, String>>> =
     std::sync::Mutex::new(None);
@@ -1152,9 +1281,10 @@ pub fn restart_pending(o: &Opt) -> bool {
     let now = match shown(o) {
         Shown::Bool(b) => b.to_string(),
         Shown::Choice(n) => n.to_string(),
-        Shown::Float(f) => format_float(f),
         Shown::Path(p) => p,
-        Shown::Text(t) => t,
+        Shown::Int(n) => n.to_string(),
+        Shown::Float(f) => format_float(f),
+        Shown::Action => String::new(),
     };
     let mut first = FIRST_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let first = first.get_or_insert_with(Default::default).entry(o.key).or_insert_with(|| now.clone());
@@ -1167,14 +1297,27 @@ pub enum Shown {
     Choice(usize),
     Float(f32),
     Path(String),
-    Text(String),
+    Int(u64),
+    Action,
 }
 
 static WEAK_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Optional Studio Settings > Rendering > Editor Quality Level override:
+/// 255 = unset (use rustudio quality preset), 0 = Automatic, 1..=21 = Level 1..21.
+static EDIT_QUALITY_LEVEL: AtomicU8 = AtomicU8::new(255);
+
+pub fn set_edit_quality_level(level: Option<u8>) {
+    EDIT_QUALITY_LEVEL.store(level.map_or(255, |l| l.min(21)), Ordering::Relaxed);
+}
+
+pub fn edit_quality_level() -> Option<u8> {
+    let v = EDIT_QUALITY_LEVEL.load(Ordering::Relaxed);
+    (v <= 21).then_some(v)
+}
 
 /// Weak-GPU mode (rustudio-render gpu_caps.rs: software adapters, OpenGL,
-/// integrated GPUs, low-VRAM discrete GPUs, RUSTUDIO_LOWEND=1): Graphics quality
-/// defaults to Automatic, which then starts at its lowest level.
+/// old Intel graphics, RUSTUDIO_LOWEND=1): Graphics quality defaults to
+/// Automatic, which then starts at its lowest level.
 pub fn set_weak_gpu(on: bool) {
     WEAK_GPU.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1185,37 +1328,86 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
-    if cfg!(target_os = "ios") {
-        return match key {
-            "resolution" => Some("75"),
-            "ssao" => Some("off"),
-            "shadows" => Some("reduced"),
-            "grass" => Some("reduced"),
-            "present" => Some("fifo"),
-            _ => None,
-        };
+    choice_default_for(key, weak_gpu(), cfg!(target_os = "android"))
+}
+
+/// `choice_default` by its inputs: full quality control stays in the user's
+/// hands on every platform (including Android and low-end GPUs) — Graphics
+/// quality defaults to `"custom"` and 3D resolution defaults to `"100"`
+/// (100% Native) unless the user explicitly selects another preset or scale.
+fn choice_default_for(key: &str, _weak: bool, android: bool) -> Option<&'static str> {
+    match key {
+        "quality" => Some("custom"),
+        "present" => Some(if android { "novsync" } else { "mailbox" }),
+        "virtual_mouse_sensitivity" => Some("1.0x"),
+        "virtual_mouse_scroll_speed" => Some("1.0x"),
+        "display_cutout_mode" => Some("safe_pad"),
+        _ => None,
     }
-    if cfg!(target_os = "android") {
-        return match key {
-            "quality" => Some("automatic"),
-            "resolution" => Some("50"),
-            "ssao" => Some("off"),
-            "shadows" => Some("reduced"),
-            "grass" => Some("reduced"),
-            "present" => Some("fifo"),
-            _ => None,
-        };
+}
+
+/// Normalizes legacy saved/env choice values (e.g. `"manual"` -> `"custom"`
+/// for `"quality"` when loading older `rustudio-settings.json` files).
+pub fn normalize_choice_value<'a>(key: &str, value: &'a str) -> &'a str {
+    let trimmed = value.trim();
+    if key == "quality" && trimmed.eq_ignore_ascii_case("manual") {
+        "custom"
+    } else {
+        trimmed
     }
-    (key == "quality" && weak_gpu()).then_some("automatic")
+}
+
+fn resolve_choice_index(
+    key: &str,
+    items: &[(&str, &str)],
+    env_val: Option<&str>,
+    saved_val: Option<&str>,
+    default_val: Option<&str>,
+) -> usize {
+    let raw = env_val.or(saved_val).or(default_val);
+    if let Some(target) = raw.map(|v| normalize_choice_value(key, v)) {
+        if let Some(idx) = items.iter().position(|(id, _)| id.eq_ignore_ascii_case(target)) {
+            return idx;
+        }
+    }
+    if let Some(def) = default_val {
+        if let Some(idx) = items.iter().position(|(id, _)| *id == def) {
+            return idx;
+        }
+    }
+    0
 }
 
 pub fn performance_choice(key: &str) -> usize {
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, Vec<(&'static str, usize)>)> =
+            const { std::cell::RefCell::new((0, Vec::new())) };
+    }
     let o = opt(key);
     let OptKind::Choice(items) = o.kind else { return 0 };
-    let value = env(o.env)
-        .or_else(|| saved(key)?.as_str().map(str::to_owned))
-        .or_else(|| choice_default(key).map(str::to_owned));
-    items.iter().position(|(id, _)| Some(*id) == value.as_deref()).unwrap_or(0)
+    let generation = SETTINGS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cached = CACHE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 != generation {
+            b.0 = generation;
+            b.1.clear();
+            return None;
+        }
+        b.1.iter().find(|(k, _)| *k == o.key).map(|(_, v)| *v)
+    });
+    if let Some(idx) = cached {
+        return idx;
+    }
+    let env_val = env(o.env);
+    let saved_val = saved(key).and_then(|v| v.as_str().map(str::to_owned));
+    let idx = resolve_choice_index(key, items, env_val.as_deref(), saved_val.as_deref(), choice_default(key));
+    CACHE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 == generation {
+            b.1.push((o.key, idx));
+        }
+    });
+    idx
 }
 
 /// The selected choice's saved id for a Performance row ("50", "low", "off"),
@@ -1226,12 +1418,475 @@ pub fn performance_value(key: &str) -> &'static str {
     items.get(performance_choice(key)).map_or("", |(id, _)| *id)
 }
 
+/// Generic boolean option resolver: `env` (`""` / `"0"` / `"false"` / `"off"` = false,
+/// anything else = true), then `saved`, then `default`.
+pub fn resolve_bool_opt(env: Option<&str>, saved: Option<&Value>, default: bool) -> bool {
+    match env {
+        Some(v) => {
+            let v = v.trim();
+            !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        }
+        None => saved.and_then(Value::as_bool).unwrap_or(default),
+    }
+}
+
+/// Parses a 3D resolution scale id (`"100"` -> `1.0`, `"90"` -> `0.9`,
+/// `"80"` -> `0.8`, `"75"` -> `0.75`, `"67"` -> `0.67`, `"50"` -> `0.5`,
+/// `"33"` -> `0.33`, `"25"` -> `0.25`). Invalid values default to `1.0`.
+pub fn parse_resolution_scale(raw: &str) -> f32 {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    match trimmed.parse::<f32>() {
+        Ok(pct) if pct.is_finite() && pct > 0.0 => (pct / 100.0).clamp(0.25, 1.0),
+        _ => 1.0,
+    }
+}
+
+/// Current 3D viewport render-resolution scale (`0.25..=1.0`).
+/// Scales only the 3D render target; UI and text remain at native display resolution.
+pub fn render_resolution_scale() -> f32 {
+    parse_resolution_scale(performance_value("resolution"))
+}
+
+pub fn set_render_resolution_scale(scale_id: &str) {
+    set_choice("resolution", scale_id, "100");
+}
+
+pub fn quality_preset() -> &'static str {
+    performance_value("quality")
+}
+
+pub fn set_quality_preset(preset_id: &str) {
+    set_choice("quality", preset_id, "custom");
+}
+
+pub fn perf_overlay_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_PERF_OVERLAY").as_deref(),
+        saved("perf_overlay").as_ref(),
+        bool_default("perf_overlay"),
+    )
+}
+
+pub fn set_perf_overlay_enabled(on: bool) {
+    set_bool("perf_overlay", on);
+}
+
+pub fn mobile_floating_windows() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_FLOATING_WINDOWS").as_deref(),
+        saved("mobile_floating_windows").as_ref(),
+        bool_default("mobile_floating_windows"),
+    )
+}
+
+pub fn set_mobile_floating_windows(on: bool) {
+    set_bool("mobile_floating_windows", on);
+}
+
+pub fn joystick_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_EDITOR_JOYSTICK").as_deref(),
+        saved("editor_joystick").as_ref(),
+        bool_default("editor_joystick"),
+    )
+}
+
+pub fn set_joystick_enabled(on: bool) {
+    set_bool("editor_joystick", on);
+}
+
+static ICON_STYLE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+fn icon_style_to_u8(id: &str) -> u8 {
+    match id {
+        "classic" => 1,
+        "monochrome" => 2,
+        "pastel" => 3,
+        "vibrant" => 4,
+        _ => 0,
+    }
+}
+
+fn u8_to_icon_style(v: u8) -> &'static str {
+    match v {
+        1 => "classic",
+        2 => "monochrome",
+        3 => "pastel",
+        4 => "vibrant",
+        _ => "default",
+    }
+}
+
+pub fn icon_style() -> &'static str {
+    let cached = ICON_STYLE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 255 {
+        return u8_to_icon_style(cached);
+    }
+    let val = saved("icon_style")
+        .and_then(|v| v.as_str().map(icon_style_to_u8))
+        .unwrap_or(0);
+    ICON_STYLE_CACHE.store(val, std::sync::atomic::Ordering::Relaxed);
+    u8_to_icon_style(val)
+}
+
+pub fn set_icon_style(id: &str) {
+    let code = icon_style_to_u8(id);
+    ICON_STYLE_CACHE.store(code, std::sync::atomic::Ordering::Relaxed);
+    let canonical = u8_to_icon_style(code);
+    set(
+        "icon_style",
+        (canonical != "default").then(|| Value::String(canonical.to_owned())),
+    );
+    flush();
+}
+
+pub fn show_view_selector() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIEW_SELECTOR").as_deref(),
+        saved("show_view_selector").as_ref(),
+        bool_default("show_view_selector"),
+    )
+}
+
+pub fn set_show_view_selector(on: bool) {
+    set_bool("show_view_selector", on);
+}
+
+pub fn virtual_mouse_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE").as_deref(),
+        saved("virtual_mouse").as_ref(),
+        bool_default("virtual_mouse"),
+    )
+}
+
+pub fn set_virtual_mouse_enabled(on: bool) {
+    set_bool("virtual_mouse", on);
+}
+
+pub fn virtual_mouse_sensitivity_id() -> &'static str {
+    performance_value("virtual_mouse_sensitivity")
+}
+
+pub fn virtual_mouse_sensitivity() -> f32 {
+    let raw = virtual_mouse_sensitivity_id().trim().trim_end_matches(|c: char| c == 'x' || c == 'X');
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
+
+pub fn set_virtual_mouse_sensitivity(id: &str) {
+    set_choice("virtual_mouse_sensitivity", id, "1.0x");
+}
+
+pub fn virtual_mouse_auto_hide() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE").as_deref(),
+        saved("virtual_mouse_auto_hide").as_ref(),
+        bool_default("virtual_mouse_auto_hide"),
+    )
+}
+
+pub fn set_virtual_mouse_auto_hide(on: bool) {
+    set_bool("virtual_mouse_auto_hide", on);
+}
+
+pub fn virtual_mouse_tap_click() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_TAP_CLICK").as_deref(),
+        saved("virtual_mouse_tap_click").as_ref(),
+        bool_default("virtual_mouse_tap_click"),
+    )
+}
+
+pub fn set_virtual_mouse_tap_click(on: bool) {
+    set_bool("virtual_mouse_tap_click", on);
+}
+
+pub fn virtual_mouse_double_tap_drag() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_DOUBLE_TAP_DRAG").as_deref(),
+        saved("virtual_mouse_double_tap_drag").as_ref(),
+        bool_default("virtual_mouse_double_tap_drag"),
+    )
+}
+
+pub fn set_virtual_mouse_double_tap_drag(on: bool) {
+    set_bool("virtual_mouse_double_tap_drag", on);
+}
+
+pub fn virtual_mouse_two_finger_rmb() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_TWO_FINGER_RMB").as_deref(),
+        saved("virtual_mouse_two_finger_rmb").as_ref(),
+        bool_default("virtual_mouse_two_finger_rmb"),
+    )
+}
+
+pub fn set_virtual_mouse_two_finger_rmb(on: bool) {
+    set_bool("virtual_mouse_two_finger_rmb", on);
+}
+
+pub fn virtual_mouse_natural_scroll() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_NATURAL_SCROLL").as_deref(),
+        saved("virtual_mouse_natural_scroll").as_ref(),
+        bool_default("virtual_mouse_natural_scroll"),
+    )
+}
+
+pub fn set_virtual_mouse_natural_scroll(on: bool) {
+    set_bool("virtual_mouse_natural_scroll", on);
+}
+
+pub fn virtual_mouse_scroll_speed_id() -> &'static str {
+    performance_value("virtual_mouse_scroll_speed")
+}
+
+pub fn virtual_mouse_scroll_speed() -> f32 {
+    let raw = virtual_mouse_scroll_speed_id().trim().trim_end_matches(|c: char| c == 'x' || c == 'X');
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
+
+pub fn set_virtual_mouse_scroll_speed(id: &str) {
+    set_choice("virtual_mouse_scroll_speed", id, "1.0x");
+}
+
+pub const VIRTUAL_MOUSE_OPACITY_DEFAULT: u64 = 90;
+pub const VIRTUAL_MOUSE_OPACITY_MIN: u64 = 25;
+pub const VIRTUAL_MOUSE_OPACITY_MAX: u64 = 100;
+
+pub fn parse_virtual_mouse_opacity_pct(raw: &str) -> Option<u64> {
+    let t = raw.trim().trim_end_matches(|c: char| c == '%' || c.is_whitespace());
+    if let Ok(n) = t.parse::<u64>() {
+        return Some(n.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX));
+    }
+    let f: f64 = t.parse().ok()?;
+    if f.is_finite() && f >= 0.0 {
+        Some((f.round() as u64).clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX))
+    } else {
+        None
+    }
+}
+
+pub fn virtual_mouse_opacity_pct() -> u64 {
+    if let Some(raw) = env("RUSTUDIO_VIRTUAL_MOUSE_OPACITY") {
+        if let Some(n) = parse_virtual_mouse_opacity_pct(&raw) {
+            return n;
+        }
+    }
+    if let Some(val) = saved("virtual_mouse_opacity") {
+        if let Some(n) = val.as_u64() {
+            return n.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+        }
+        if let Some(f) = val.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            return (f.round() as u64).clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+        }
+        if let Some(s) = val.as_str() {
+            if let Some(n) = parse_virtual_mouse_opacity_pct(s) {
+                return n;
+            }
+        }
+    }
+    VIRTUAL_MOUSE_OPACITY_DEFAULT
+}
+
+pub fn virtual_mouse_opacity() -> f32 {
+    (virtual_mouse_opacity_pct() as f32 / 100.0).clamp(0.25, 1.0)
+}
+
+pub fn set_virtual_mouse_opacity_pct(pct: u64) {
+    let clamped = pct.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+    set(
+        "virtual_mouse_opacity",
+        (clamped != VIRTUAL_MOUSE_OPACITY_DEFAULT).then(|| Value::from(clamped)),
+    );
+}
+
+static VIRTUAL_MOUSE_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_virtual_mouse_reset() {
+    VIRTUAL_MOUSE_RESET.store(true, Ordering::Relaxed);
+}
+
+pub fn take_virtual_mouse_reset() -> bool {
+    VIRTUAL_MOUSE_RESET.swap(false, Ordering::Relaxed)
+}
+
+pub fn display_cutout_mode() -> &'static str {
+    match performance_value("display_cutout_mode") {
+        "avoid" => "avoid",
+        "fullscreen_ignore" => "fullscreen_ignore",
+        _ => "safe_pad",
+    }
+}
+
+pub fn set_display_cutout_mode(id: &str) {
+    set_choice("display_cutout_mode", id, "safe_pad");
+}
+
+pub fn view_distance_choice() -> &'static str {
+    performance_value("view_distance")
+}
+
+pub fn set_view_distance_choice(id: &str) {
+    set_choice("view_distance", id, "auto");
+}
+
+/// Configured native graphics API (`"auto"`, `"vulkan"`, or `"gl"`).
+pub fn graphics_api_choice() -> &'static str {
+    match performance_value("graphics_api") {
+        "vulkan" => "vulkan",
+        "gl" => "gl",
+        _ => "auto",
+    }
+}
+
+pub fn anti_aliasing_choice() -> &'static str {
+    performance_value("aa")
+}
+
+pub fn set_anti_aliasing_choice(id: &str) {
+    set_choice("aa", id, "auto");
+}
+
+pub fn texture_quality_choice() -> &'static str {
+    performance_value("texture_quality")
+}
+
+pub fn set_texture_quality_choice(id: &str) {
+    set_choice("texture_quality", id, "high");
+}
+
+const UI_SCALE_CHOICES: &[&str] = &["auto", "50", "60", "70", "75", "85", "100", "115", "125", "140", "150", "175", "200"];
+
+pub fn ui_scale() -> Option<f32> {
+    let raw = std::env::var("RUSTUDIO_UI_SCALE")
+        .ok()
+        .or_else(|| saved("ui_scale").and_then(|v| v.as_str().map(str::to_string)));
+    match raw.as_deref().map(str::trim) {
+        None | Some("") | Some("auto") | Some("Auto") => None,
+        Some(s) => s
+            .trim_end_matches('%')
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 50.0 && *v <= 200.0)
+            .map(|pct| (pct / 100.0).clamp(0.50, 2.00)),
+    }
+}
+
+pub fn set_ui_scale(scale: Option<f32>) {
+    match scale {
+        None => set_choice("ui_scale", "auto", "auto"),
+        Some(s) => {
+            let pct = (s.clamp(0.50, 2.00) * 100.0).round() as u32;
+            let val = pct.to_string();
+            set_choice("ui_scale", &val, "auto");
+        }
+    }
+}
+
+pub fn ui_scale_choice_index() -> usize {
+    let Some(s) = ui_scale() else { return 0; };
+    let pct = (s * 100.0).round() as u32;
+    let key = pct.to_string();
+    UI_SCALE_CHOICES.iter().position(|&c| c == key).unwrap_or(6)
+}
+
+#[cfg(target_os = "android")]
+pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 60;
+#[cfg(not(target_os = "android"))]
+pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 10;
+pub const AUTOSAVE_INTERVAL_MIN_SECS: u64 = 3;
+pub const AUTOSAVE_INTERVAL_MAX_SECS: u64 = 300;
+
+/// Whether background per-place auto-save is enabled (default `true`).
+pub fn autosave_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_AUTOSAVE").as_deref(),
+        saved("autosave_enabled").as_ref(),
+        bool_default("autosave_enabled"),
+    ) && studio_flag("Studio", "Auto-Recovery Enabled", true)
+}
+
+pub fn set_autosave_enabled(on: bool) {
+    set_bool("autosave_enabled", on);
+}
+
+pub fn parse_autosave_interval_secs(raw: &str) -> Option<u64> {
+    let t = raw.trim().trim_end_matches(|c: char| c == 's' || c == 'S' || c.is_whitespace());
+    if let Ok(n) = t.parse::<u64>() {
+        return Some(n.clamp(AUTOSAVE_INTERVAL_MIN_SECS, AUTOSAVE_INTERVAL_MAX_SECS));
+    }
+    let f: f64 = t.parse().ok()?;
+    if f.is_finite() && f >= 0.0 {
+        Some((f.round() as u64).clamp(AUTOSAVE_INTERVAL_MIN_SECS, AUTOSAVE_INTERVAL_MAX_SECS))
+    } else {
+        None
+    }
+}
+
+/// Auto-save interval in seconds (default `5`, clamped `3..=300`).
+pub fn autosave_interval_secs() -> u64 {
+    if let Some(raw) = env("RUSTUDIO_AUTOSAVE_INTERVAL") {
+        if let Some(n) = parse_autosave_interval_secs(&raw) {
+            return n;
+        }
+    }
+    if let Some(val) = saved("autosave_interval_secs") {
+        if let Some(n) = val.as_u64() {
+            return n.clamp(AUTOSAVE_INTERVAL_MIN_SECS, AUTOSAVE_INTERVAL_MAX_SECS);
+        }
+        if let Some(f) = val.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            return (f.round() as u64).clamp(AUTOSAVE_INTERVAL_MIN_SECS, AUTOSAVE_INTERVAL_MAX_SECS);
+        }
+        if let Some(s) = val.as_str() {
+            if let Some(n) = parse_autosave_interval_secs(s) {
+                return n;
+            }
+        }
+    }
+    AUTOSAVE_INTERVAL_DEFAULT_SECS
+}
+
+pub fn set_autosave_interval_secs(secs: u64) {
+    let clamped = secs.clamp(AUTOSAVE_INTERVAL_MIN_SECS, AUTOSAVE_INTERVAL_MAX_SECS);
+    set(
+        "autosave_interval_secs",
+        (clamped != AUTOSAVE_INTERVAL_DEFAULT_SECS).then(|| Value::from(clamped)),
+    );
+}
+
+pub fn set_int(key: &str, v: u64) {
+    if key == "autosave_interval_secs" {
+        set_autosave_interval_secs(v);
+    } else if key == "virtual_mouse_opacity" {
+        set_virtual_mouse_opacity_pct(v);
+    } else {
+        set(key, Some(Value::from(v)));
+    }
+}
+
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
-        key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
+        "perf_overlay" => Shown::Bool(perf_overlay_enabled()),
+        "mobile_floating_windows" => Shown::Bool(mobile_floating_windows()),
+        "editor_joystick" => Shown::Bool(joystick_enabled()),
+        "show_view_selector" => Shown::Bool(show_view_selector()),
+        "ui_scale" => Shown::Choice(ui_scale_choice_index()),
+        "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
+        "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
+        "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
+        "virtual_mouse_tap_click" => Shown::Bool(virtual_mouse_tap_click()),
+        "virtual_mouse_double_tap_drag" => Shown::Bool(virtual_mouse_double_tap_drag()),
+        "virtual_mouse_two_finger_rmb" => Shown::Bool(virtual_mouse_two_finger_rmb()),
+        "virtual_mouse_natural_scroll" => Shown::Bool(virtual_mouse_natural_scroll()),
+        "virtual_mouse_scroll_speed" => Shown::Choice(performance_choice("virtual_mouse_scroll_speed")),
+        "virtual_mouse_opacity" => Shown::Int(virtual_mouse_opacity_pct()),
+        "virtual_mouse_reset_layout" => Shown::Action,
+        "display_cutout_mode" => Shown::Choice(performance_choice("display_cutout_mode")),
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
+        key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
         "client_link" => Shown::Bool(client_link_now()),
@@ -1246,13 +1901,10 @@ pub fn shown(o: &Opt) -> Shown {
         "builtin_material_picker" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::MaterialPicker) == ToolImpl::Roblox)),
         "builtin_animation_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::AnimationEditor) == ToolImpl::Roblox)),
         "builtin_ui_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::UiEditor) == ToolImpl::Roblox)),
-        "addon_ui_theme" => Shown::Text(addon_ui_theme()),
-        "addon_script_theme" => Shown::Text(addon_script_theme()),
-        "addon_icon_pack" => Shown::Text(addon_icon_pack()),
-        "addon_font_pack" => Shown::Text(addon_font_pack()),
-        "addon_keymap" => Shown::Text(addon_keymap()),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
+        "autosave_enabled" => Shown::Bool(autosave_enabled()),
+        "autosave_interval_secs" => Shown::Int(autosave_interval_secs()),
         "debug_logging" => Shown::Bool(debug_logging()),
         "update_check" => Shown::Bool(update_check()),
         "local_assets" => Shown::Path(local_assets().map(|p| p.display().to_string()).unwrap_or_default()),
@@ -1269,35 +1921,37 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
     if BuiltinTool::ALL.iter().any(|t| t.key() == o.key) && !builtin_plugins() {
         return Some("Turn on Roblox's built-in plugins to choose.");
     }
+    if o.key == "autosave_interval_secs" && !autosave_enabled() {
+        return Some("Turn on Auto-Save enabled to change the interval.");
+    }
+    if o.key.starts_with("virtual_mouse_") && !virtual_mouse_enabled() {
+        return Some("Turn on Virtual mouse pointer to adjust this setting.");
+    }
     None
 }
 
 /// The default of an on/off option (Use live DataStores, project paths
-/// outside the repository, built-in plugins, invert camera Y, and debug logging
-/// start off; Roblox's CoreScripts start on).
+/// outside the repository, built-in plugins, and performance overlay start off;
+/// floating tool windows and on-screen joystick start on for Android only;
+/// Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
-    if key == "live_data" {
-        return cfg!(target_arch = "wasm32");
+    match key {
+        "live_data"
+        | "project_any_path"
+        | "builtin_plugins"
+        | "perf_overlay"
+        | "virtual_mouse"
+        | "virtual_mouse_natural_scroll"
+        | "camera_invert_y" => false,
+        "debug_logging" => cfg!(target_os = "android"),
+        "mobile_floating_windows" | "editor_joystick" => cfg!(target_os = "android"),
+        _ => true,
     }
-    !matches!(
-        key,
-        "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done"
-    )
 }
 
 /// The dialog writes a value: defaults are removed from the file.
 pub fn set_bool(key: &str, b: bool) {
     set(key, (b != bool_default(key)).then_some(Value::Bool(b)));
-}
-
-pub fn set_float(key: &str, v: f32, default: f32, min: f32, max: f32) {
-    if !v.is_finite() {
-        return;
-    }
-    let clamped = v.clamp(min, max);
-    let rounded = ((clamped as f64) * 10_000.0).round() / 10_000.0;
-    let keep = (rounded - default as f64).abs() > 1e-4;
-    set(key, keep.then(|| serde_json::json!(rounded)));
 }
 
 /// The Editor frame limit's presets (any other whole number can be typed in).
@@ -1329,7 +1983,11 @@ pub fn parse_fps(v: &str) -> Option<f32> {
 }
 
 pub fn set_choice(key: &str, v: &str, default: &str) {
-    let default = choice_default(key).unwrap_or(default);
+    let v = normalize_choice_value(key, v);
+    let default = choice_default(key).unwrap_or_else(|| normalize_choice_value(key, default));
+    if key == "quality" {
+        set_edit_quality_level(None);
+    }
     set(key, (v != default).then(|| Value::String(v.to_string())));
 }
 
@@ -1338,523 +1996,191 @@ pub fn set_path(key: &str, v: &str) {
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
 }
 
-/// Resolves a string addon selection (`env > saved > default`).
-pub fn resolve_addon_choice(env: Option<&str>, saved: Option<&Value>, default: &str) -> String {
-    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
-        return raw.to_string();
-    }
-    if let Some(s) = saved.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        return s.to_string();
-    }
-    default.to_string()
-}
-
-/// Active UI theme addon id (`RUSTUDIO_UI_THEME` > saved `addon_ui_theme` > `"rustudio.studio-dark"`).
-pub fn resolve_ui_theme(env: Option<&str>, saved: Option<&Value>) -> String {
-    resolve_addon_choice(env, saved, DEFAULT_UI_THEME)
-}
-
-/// Active UI theme addon id (`RUSTUDIO_UI_THEME`, then saved, then `"rustudio.studio-dark"`).
-pub fn addon_ui_theme() -> String {
-    resolve_ui_theme(env("RUSTUDIO_UI_THEME").as_deref(), saved("addon_ui_theme").as_ref())
-}
-
-/// Persists the chosen UI theme id (removing the key when reset to `"rustudio.studio-dark"`).
-pub fn set_addon_ui_theme(id: &str) {
-    let t = id.trim();
-    set(
-        "addon_ui_theme",
-        (!t.is_empty() && t != DEFAULT_UI_THEME).then(|| Value::String(t.to_string())),
-    );
-}
-
-/// Active script syntax theme id (`RUSTUDIO_SCRIPT_THEME` > saved `addon_script_theme` > `"studio-settings"`).
-pub fn addon_script_theme() -> String {
-    resolve_addon_choice(
-        env("RUSTUDIO_SCRIPT_THEME").as_deref(),
-        saved("addon_script_theme").as_ref(),
-        DEFAULT_SCRIPT_THEME,
-    )
-}
-
-/// Persists the chosen script syntax theme id (removing the key when reset to `"studio-settings"`).
-pub fn set_addon_script_theme(id: &str) {
-    let t = id.trim();
-    set(
-        "addon_script_theme",
-        (!t.is_empty() && t != DEFAULT_SCRIPT_THEME).then(|| Value::String(t.to_string())),
-    );
-}
-
-/// Active icon pack id (`RUSTUDIO_ICON_PACK` > saved `addon_icon_pack` > `"default"`).
-pub fn addon_icon_pack() -> String {
-    resolve_addon_choice(
-        env("RUSTUDIO_ICON_PACK").as_deref(),
-        saved("addon_icon_pack").as_ref(),
-        DEFAULT_ICON_PACK,
-    )
-}
-
-/// Persists the chosen icon pack id (removing the key when reset to `"default"`).
-pub fn set_addon_icon_pack(id: &str) {
-    let t = id.trim();
-    set(
-        "addon_icon_pack",
-        (!t.is_empty() && t != DEFAULT_ICON_PACK).then(|| Value::String(t.to_string())),
-    );
-}
-
-/// Active font pack id (`RUSTUDIO_FONT_PACK` > saved `addon_font_pack` > `"default"`).
-pub fn addon_font_pack() -> String {
-    resolve_addon_choice(
-        env("RUSTUDIO_FONT_PACK").as_deref(),
-        saved("addon_font_pack").as_ref(),
-        DEFAULT_FONT_PACK,
-    )
-}
-
-/// Persists the chosen font pack id (removing the key when reset to `"default"`).
-pub fn set_addon_font_pack(id: &str) {
-    let t = id.trim();
-    set(
-        "addon_font_pack",
-        (!t.is_empty() && t != DEFAULT_FONT_PACK).then(|| Value::String(t.to_string())),
-    );
-}
-
-/// Active keymap preset id (`RUSTUDIO_KEYMAP` > saved `addon_keymap` > `"default"`).
-pub fn addon_keymap() -> String {
-    resolve_addon_choice(
-        env("RUSTUDIO_KEYMAP").as_deref(),
-        saved("addon_keymap").as_ref(),
-        DEFAULT_KEYMAP,
-    )
-}
-
-/// Persists the chosen keymap preset id (removing the key when reset to `"default"`).
-pub fn set_addon_keymap(id: &str) {
-    let t = id.trim();
-    set(
-        "addon_keymap",
-        (!t.is_empty() && t != DEFAULT_KEYMAP).then(|| Value::String(t.to_string())),
-    );
-}
-
-/// Saved per-addon enable/disable overrides (`addon_id -> bool`).
-pub fn addons_enabled_overrides() -> std::collections::BTreeMap<String, bool> {
-    let mut out = std::collections::BTreeMap::new();
-    if let Some(Value::Object(map)) = saved("addons_enabled") {
-        for (k, v) in map {
-            if let Some(b) = v.as_bool() {
-                out.insert(k, b);
-            }
+/// Active UI theme ID (`"dark"`, `"light"`, `"christmas"`, or an imported XML theme ID).
+pub fn active_theme() -> String {
+    if let Some(v) = env("RUSTUDIO_THEME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
         }
     }
-    out
+    if let Some(v) = saved("active_theme").and_then(|v| v.as_str().map(str::trim).map(str::to_string)) {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    "dark".to_string()
 }
 
-/// Whether `addon_id` is enabled given its `default_enabled` flag.
-pub fn addon_enabled(addon_id: &str, default_enabled: bool) -> bool {
-    addons_enabled_overrides()
-        .get(addon_id)
-        .copied()
-        .unwrap_or(default_enabled)
-}
-
-/// Persists a per-addon enable/disable toggle (omitting entries equal to `default_enabled`).
-pub fn set_addon_enabled(addon_id: &str, enabled: bool, default_enabled: bool) {
-    let mut map = addons_enabled_overrides();
-    if enabled == default_enabled {
-        map.remove(addon_id);
+/// Persists the active UI theme ID (default `"dark"` removes the key from JSON).
+pub fn set_active_theme(id: &str) {
+    let t = id.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("dark") {
+        set("active_theme", None);
     } else {
-        map.insert(addon_id.to_string(), enabled);
+        set("active_theme", Some(Value::String(t.to_string())));
     }
-    if map.is_empty() {
-        set("addons_enabled", None);
+}
+
+/// Last app version whose post-update changelog the user has seen/dismissed.
+pub fn last_seen_version() -> Option<String> {
+    saved("last_seen_version")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+/// Persists the last app version seen by the user (suppresses re-showing the
+/// post-update changelog on subsequent launches of the same version).
+pub fn set_last_seen_version(version: &str) {
+    let v = version.trim();
+    if v.is_empty() {
+        set("last_seen_version", None);
     } else {
-        let obj: serde_json::Map<String, Value> =
-            map.into_iter().map(|(k, v)| (k, Value::Bool(v))).collect();
-        set("addons_enabled", Some(Value::Object(obj)));
+        set("last_seen_version", Some(Value::String(v.to_string())));
     }
-}
-
-static MOBILE_UI_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
-static MOBILE_UI_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=platform, 1=false, 2=true
-
-/// Minimum Android `smallestScreenWidthDp` (`sw600dp` tablet breakpoint) that
-/// defaults to Desktop Studio layout instead of Mobile Touch layout.
-pub const ANDROID_DESKTOP_MIN_SW_DP: f32 = 600.0;
-
-/// Returns `true` when an Android device's smallest screen width in dp should
-/// default to Desktop Studio layout.
-#[inline]
-pub fn android_prefers_desktop_ui(smallest_width_dp: f32) -> bool {
-    smallest_width_dp >= ANDROID_DESKTOP_MIN_SW_DP
-}
-
-/// Default UI layout for this host device before any user override:
-/// - iPhones and Android phones (< 600dp smallest width): Mobile Touch (`true`)
-/// - iPads, Android tablets (>= 600dp smallest width), and desktops: Desktop Studio (`false`)
-/// - Web browsers: follows `set_default_mobile_ui(...)` when set during boot.
-pub fn default_mobile_ui() -> bool {
-    match MOBILE_UI_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            #[cfg(target_os = "ios")]
-            {
-                !crate::ios_ffi::is_ipad()
-            }
-            #[cfg(target_os = "android")]
-            {
-                !android_prefers_desktop_ui(crate::android_ffi::smallest_screen_width_dp())
-            }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                false
-            }
-        }
-    }
-}
-
-/// Overrides the detected default Mobile vs Desktop layout for this session
-/// (used on web after inspecting browser touch/tablet heuristics) without
-/// overwriting any saved user preference.
-pub fn set_default_mobile_ui(enabled: bool) {
-    MOBILE_UI_DEFAULT.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Opt-in touch-first Mobile Studio UI (persisted in `settings.json`).
-pub fn mobile_ui() -> bool {
-    match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => default_mobile_ui(),
-    }
-}
-
-/// True when the user has an explicitly saved/selected Mobile vs Desktop UI mode.
-pub fn has_mobile_ui_override() -> bool {
-    MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 0
-}
-
-/// Sets and persists the Mobile vs Desktop Studio UI mode.
-pub fn set_mobile_ui(enabled: bool) {
-    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    set("mobile_ui", Some(Value::Bool(enabled)));
-    flush();
-}
-
-/// Sets the Mobile UI mode for the current session only (without overwriting
-/// the user's saved preference — used for automatic browser detection).
-pub fn set_mobile_ui_session(enabled: bool) {
-    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-static TOUCH_DEVICE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
-
-/// True when the host device is touch-primary / has no fine mouse pointer
-/// (Android/iOS native or mobile/tablet web browser), independent of whether
-/// the user chose Mobile UI or Desktop UI.
-pub fn touch_device() -> bool {
-    match TOUCH_DEVICE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => cfg!(any(target_os = "android", target_os = "ios")),
-    }
-}
-
-pub fn set_touch_device(enabled: bool) {
-    TOUCH_DEVICE_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-static DESKTOP_FLY_PAD_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=auto, 1=false, 2=true
-
-/// Shows the Edit-mode on-screen movement gizmos (fly joystick + altitude rocker)
-/// inside the Desktop UI 3D viewport. Defaults to on for touch-primary devices
-/// and off for mouse+keyboard desktops until toggled (persisted in `settings.json`).
-pub fn desktop_fly_pad() -> bool {
-    match DESKTOP_FLY_PAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            #[cfg(target_os = "ios")]
-            if crate::ios_ffi::has_hardware_keyboard() {
-                return false;
-            }
-            #[cfg(target_os = "android")]
-            if crate::android_ffi::has_hardware_keyboard() {
-                return false;
-            }
-            touch_device()
-        }
-    }
-}
-
-pub fn set_desktop_fly_pad(enabled: bool) {
-    DESKTOP_FLY_PAD_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    set("desktop_fly_pad", Some(Value::Bool(enabled)));
-    flush();
-}
-
-static CLASSIC_THUMBSTICK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset(false), 1=false, 2=true
-
-/// Uses the static Roblox Classic Thumbstick style instead of the floating
-/// DynamicThumbstick in both Edit mode (mobile / desktop fly pad) and Play
-/// mode (`UserGameSettings.TouchMovementMode = Enum.TouchMovementMode.Thumbstick`).
-pub fn classic_thumbstick() -> bool {
-    CLASSIC_THUMBSTICK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) == 2
-}
-
-pub fn set_classic_thumbstick(enabled: bool) {
-    CLASSIC_THUMBSTICK_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    set("classic_thumbstick", Some(Value::Bool(enabled)));
-    flush();
-}
-
-/// Independent normalized `[0.0, 1.0]` rectangle inside the viewport/screen for a
-/// Movement Gizmo activation zone (independent X, Y, Width, Height).
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FlyZoneRect {
-    /// Left edge as a fraction of viewport width (`0.0..=1.0`).
-    pub x: f32,
-    /// Top edge as a fraction of viewport height (`0.0..=1.0`).
-    pub y: f32,
-    /// Width as a fraction of viewport width (`0.02..=1.0`).
-    pub w: f32,
-    /// Height as a fraction of viewport height (`0.02..=1.0`).
-    pub h: f32,
-}
-
-impl FlyZoneRect {
-    /// Basic sanity guards only: prevents NaN/negative/0-size/off-screen rects
-    /// while allowing any independent width & height from 2% up to 100% anywhere
-    /// in the viewport.
-    pub fn sanitized(self) -> Self {
-        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
-        let w = finite(self.w, 0.28).clamp(0.02, 1.0);
-        let h = finite(self.h, 0.36).clamp(0.02, 1.0);
-        let x = finite(self.x, 0.0).clamp(0.0, (1.0 - w).max(0.0));
-        let y = finite(self.y, (1.0 - h).max(0.0)).clamp(0.0, (1.0 - h).max(0.0));
-        Self { x, y, w, h }
-    }
-
-    /// Mirrors this zone horizontally across the viewport (`Swap Sides`).
-    pub fn mirrored_x(self) -> Self {
-        let s = self.sanitized();
-        Self {
-            x: (1.0 - s.x - s.w).clamp(0.0, (1.0 - s.w).max(0.0)),
-            ..s
-        }
-    }
-}
-
-/// Unconstrained per-profile overrides for Movement Gizmos (Joystick + Altitude Pad),
-/// persisted in `settings.json` with full backwards compatibility (every field is
-/// `Option` so unset fields cleanly fall back to existing `MobileLayoutConfig`).
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct FlyGizmoOverrides {
-    /// Normalized Joystick center X (`0.0..=1.0` of viewport width).
-    #[serde(default)]
-    pub joy_pos_x: Option<f32>,
-    /// Normalized Joystick center Y (`0.0..=1.0` of viewport height).
-    #[serde(default)]
-    pub joy_pos_y: Option<f32>,
-    /// Unconstrained Joystick scale (`0.20..=8.0`).
-    #[serde(default)]
-    pub joy_scale: Option<f32>,
-    /// Joystick opacity (`0.0..=1.0`).
-    #[serde(default)]
-    pub joy_opacity: Option<f32>,
-    /// Independent Joystick activation zone (`x, y, w, h` in `0.0..=1.0`).
-    #[serde(default)]
-    pub joy_zone: Option<FlyZoneRect>,
-    /// Normalized Altitude Pad center X (`0.0..=1.0` of viewport width).
-    #[serde(default)]
-    pub alt_pos_x: Option<f32>,
-    /// Normalized Altitude Pad center Y (`0.0..=1.0` of viewport height).
-    #[serde(default)]
-    pub alt_pos_y: Option<f32>,
-    /// Unconstrained Altitude Pad scale (`0.20..=8.0`).
-    #[serde(default)]
-    pub alt_scale: Option<f32>,
-    /// Altitude Pad opacity (`0.0..=1.0`).
-    #[serde(default)]
-    pub alt_opacity: Option<f32>,
-    /// Independent Altitude Pad activation zone (`x, y, w, h` in `0.0..=1.0`).
-    #[serde(default)]
-    pub alt_zone: Option<FlyZoneRect>,
-}
-
-impl FlyGizmoOverrides {
-    pub fn sanitized(self) -> Self {
-        let norm01 = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0));
-        let scale = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.20, 8.0));
-        Self {
-            joy_pos_x: norm01(self.joy_pos_x),
-            joy_pos_y: norm01(self.joy_pos_y),
-            joy_scale: scale(self.joy_scale),
-            joy_opacity: norm01(self.joy_opacity),
-            joy_zone: self.joy_zone.map(FlyZoneRect::sanitized),
-            alt_pos_x: norm01(self.alt_pos_x),
-            alt_pos_y: norm01(self.alt_pos_y),
-            alt_scale: scale(self.alt_scale),
-            alt_opacity: norm01(self.alt_opacity),
-            alt_zone: self.alt_zone.map(FlyZoneRect::sanitized),
-        }
-    }
-
-    pub fn mirror_x(&mut self) {
-        if let Some(x) = &mut self.joy_pos_x {
-            *x = (1.0 - *x).clamp(0.0, 1.0);
-        }
-        if let Some(z) = &mut self.joy_zone {
-            *z = z.mirrored_x();
-        }
-        if let Some(x) = &mut self.alt_pos_x {
-            *x = (1.0 - *x).clamp(0.0, 1.0);
-        }
-        if let Some(z) = &mut self.alt_zone {
-            *z = z.mirrored_x();
-        }
-    }
-}
-
-/// Stored Movement Gizmos overrides across Desktop UI and Mobile UI orientations.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct FlyGizmosSettings {
-    #[serde(default)]
-    pub desktop: FlyGizmoOverrides,
-    #[serde(default)]
-    pub mobile_landscape: FlyGizmoOverrides,
-    #[serde(default)]
-    pub mobile_portrait: FlyGizmoOverrides,
-}
-
-impl FlyGizmosSettings {
-    pub fn sanitized(self) -> Self {
-        Self {
-            desktop: self.desktop.sanitized(),
-            mobile_landscape: self.mobile_landscape.sanitized(),
-            mobile_portrait: self.mobile_portrait.sanitized(),
-        }
-    }
-
-    pub fn profile(&self, mobile_on: bool, portrait: bool) -> &FlyGizmoOverrides {
-        if !mobile_on {
-            &self.desktop
-        } else if portrait {
-            &self.mobile_portrait
-        } else {
-            &self.mobile_landscape
-        }
-    }
-
-    pub fn profile_mut(&mut self, mobile_on: bool, portrait: bool) -> &mut FlyGizmoOverrides {
-        if !mobile_on {
-            &mut self.desktop
-        } else if portrait {
-            &mut self.mobile_portrait
-        } else {
-            &mut self.mobile_landscape
-        }
-    }
-}
-
-static FLY_GIZMOS: std::sync::OnceLock<std::sync::RwLock<FlyGizmosSettings>> =
-    std::sync::OnceLock::new();
-
-fn fly_gizmos_lock() -> &'static std::sync::RwLock<FlyGizmosSettings> {
-    FLY_GIZMOS.get_or_init(|| std::sync::RwLock::new(FlyGizmosSettings::default()))
-}
-
-pub fn fly_gizmos_settings() -> FlyGizmosSettings {
-    fly_gizmos_lock()
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default()
-}
-
-pub fn set_fly_gizmos_settings_unflushed(cfg: FlyGizmosSettings) {
-    let clean = cfg.sanitized();
-    if let Ok(mut g) = fly_gizmos_lock().write() {
-        *g = clean.clone();
-    }
-    set("fly_gizmos", serde_json::to_value(&clean).ok());
-}
-
-pub fn set_fly_gizmos_settings(cfg: FlyGizmosSettings) {
-    set_fly_gizmos_settings_unflushed(cfg);
-    flush();
-}
-
-static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// HTML5 Pointer Lock for camera orbit, Shift Lock, and First Person on web (on by default).
-pub fn pointer_lock() -> bool {
-    POINTER_LOCK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn set_pointer_lock(enabled: bool) {
-    POINTER_LOCK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Number of simulated clients in Play (`--clients N` or `RUSTUDIO_CLIENTS`).
-/// 0 = unset (defaults to 1).
-static CLI_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub fn set_clients(n: usize) {
-    CLI_CLIENTS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn clients() -> usize {
-    let n = CLI_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
-    if n > 0 {
-        return n;
-    }
-    if let Ok(v) = std::env::var("RUSTUDIO_CLIENTS") {
-        if let Ok(parsed) = v.trim().parse::<usize>() {
-            if parsed >= 1 {
-                return parsed;
-            }
-        }
-    }
-    1
-}
-
-/// Simulated round-trip network latency in milliseconds (`--rtt MS` or
-/// `RUSTUDIO_RTT_MS`). Unset = 0 ms (instant in-process delivery).
-static CLI_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
-
-pub fn set_rtt_ms(ms: f64) {
-    let clamped = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
-    CLI_RTT_MS.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-pub fn rtt_ms() -> f64 {
-    let bits = CLI_RTT_MS.load(Ordering::Relaxed);
-    if bits != u64::MAX {
-        return f64::from_bits(bits);
-    }
-    if let Ok(v) = std::env::var("RUSTUDIO_RTT_MS") {
-        if let Ok(ms) = v.trim().parse::<f64>() {
-            if ms.is_finite() && ms > 0.0 {
-                return ms;
-            }
-        }
-    }
-    0.0
-}
-
-/// One-way simulated replication & remote lag in seconds (`rtt_ms() / 2000.0`).
-pub fn one_way_lag_s() -> f64 {
-    rtt_ms() / 2000.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Full quality control stays in the user's hands on all platforms:
+    /// neither Android nor weak-GPU forces "automatic" quality or "75%" resolution.
+    #[test]
+    fn performance_defaults_follow_the_platform() {
+        for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(choice_default_for("quality", weak, android), Some("custom"));
+            assert_eq!(choice_default_for("resolution", weak, android), None);
+            assert_eq!(choice_default_for("detail", weak, android), None);
+            assert_eq!(choice_default_for("view_distance", weak, android), None);
+            assert_eq!(choice_default_for("aa", weak, android), None);
+            assert_eq!(choice_default_for("texture_quality", weak, android), None);
+            assert_eq!(
+                choice_default_for("present", weak, android),
+                Some(if android { "novsync" } else { "mailbox" })
+            );
+        }
+        // Every default is one of its row's choices.
+        for key in ["quality", "resolution", "view_distance", "aa", "texture_quality", "present"] {
+            let OptKind::Choice(items) = opt(key).kind else { panic!("{key} is a choice") };
+            for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
+                if let Some(d) = choice_default_for(key, weak, android) {
+                    assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolution_scales_parse_and_list_all_presets() {
+        let OptKind::Choice(items) = opt("resolution").kind else { panic!("resolution is a choice") };
+        let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec!["100", "90", "80", "75", "67", "50", "33", "25"]);
+        assert!((parse_resolution_scale("100") - 1.0).abs() < 1e-6);
+        assert!((parse_resolution_scale("90") - 0.9).abs() < 1e-6);
+        assert!((parse_resolution_scale("80") - 0.8).abs() < 1e-6);
+        assert!((parse_resolution_scale("75") - 0.75).abs() < 1e-6);
+        assert!((parse_resolution_scale("67") - 0.67).abs() < 1e-6);
+        assert!((parse_resolution_scale("50") - 0.5).abs() < 1e-6);
+        assert!((parse_resolution_scale("33") - 0.33).abs() < 1e-6);
+        assert!((parse_resolution_scale("25") - 0.25).abs() < 1e-6);
+        assert!((parse_resolution_scale("invalid") - 1.0).abs() < 1e-6);
+        assert!((parse_resolution_scale("0") - 1.0).abs() < 1e-6);
+        assert!((parse_resolution_scale("10") - 0.25).abs() < 1e-6);
+        assert!((parse_resolution_scale("200") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quality_presets_and_legacy_manual_migration() {
+        let OptKind::Choice(items) = opt("quality").kind else { panic!("quality is a choice") };
+        let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec!["automatic", "low", "medium", "high", "custom"]);
+
+        let custom_idx = items.iter().position(|(id, _)| *id == "custom").unwrap();
+        let high_idx = items.iter().position(|(id, _)| *id == "high").unwrap();
+        let auto_idx = items.iter().position(|(id, _)| *id == "automatic").unwrap();
+
+        // Default is "custom"
+        assert_eq!(resolve_choice_index("quality", items, None, None, Some("custom")), custom_idx);
+        // Legacy saved "manual" migrates seamlessly to "custom"
+        assert_eq!(resolve_choice_index("quality", items, None, Some("manual"), Some("custom")), custom_idx);
+        assert_eq!(resolve_choice_index("quality", items, Some("manual"), Some("low"), Some("custom")), custom_idx);
+        // Explicit presets resolve as expected
+        assert_eq!(resolve_choice_index("quality", items, None, Some("high"), Some("custom")), high_idx);
+        assert_eq!(resolve_choice_index("quality", items, Some("automatic"), Some("high"), Some("custom")), auto_idx);
+        // Unknown saved value falls back to default ("custom"), never forced to "automatic"
+        assert_eq!(resolve_choice_index("quality", items, None, Some("bogus"), Some("custom")), custom_idx);
+    }
+
+    #[test]
+    fn new_settings_helpers_and_persistence() {
+        // Bool defaults
+        assert!(!bool_default("perf_overlay"));
+        assert_eq!(bool_default("mobile_floating_windows"), cfg!(target_os = "android"));
+        assert_eq!(bool_default("editor_joystick"), cfg!(target_os = "android"));
+
+        // resolve_bool_opt precedence
+        assert!(!resolve_bool_opt(None, None, false));
+        assert!(resolve_bool_opt(None, Some(&json!(true)), false));
+        assert!(resolve_bool_opt(Some("1"), Some(&json!(false)), false));
+        assert!(!resolve_bool_opt(Some("0"), Some(&json!(true)), true));
+        assert!(!resolve_bool_opt(Some("off"), Some(&json!(true)), true));
+
+        // Round-trip setters and getters (and cleanup back to defaults)
+        set_perf_overlay_enabled(true);
+        assert!(perf_overlay_enabled());
+        assert_eq!(saved("perf_overlay"), Some(json!(true)));
+        set_perf_overlay_enabled(false);
+        assert!(!perf_overlay_enabled());
+        assert_eq!(saved("perf_overlay"), None);
+
+        set_render_resolution_scale("80");
+        assert!((render_resolution_scale() - 0.8).abs() < 1e-6);
+        assert_eq!(saved("resolution"), Some(json!("80")));
+        set_render_resolution_scale("100");
+        assert!((render_resolution_scale() - 1.0).abs() < 1e-6);
+        assert_eq!(saved("resolution"), None);
+
+        set_quality_preset("high");
+        assert_eq!(quality_preset(), "high");
+        assert_eq!(saved("quality"), Some(json!("high")));
+        // Legacy "manual" passed to set_quality_preset normalizes to default "custom"
+        set_quality_preset("manual");
+        assert_eq!(quality_preset(), "custom");
+        assert_eq!(saved("quality"), None);
+
+        set_view_distance_choice("2000");
+        assert_eq!(view_distance_choice(), "2000");
+        set_view_distance_choice("auto");
+        assert_eq!(view_distance_choice(), "auto");
+        assert_eq!(saved("view_distance"), None);
+
+        set_anti_aliasing_choice("4x");
+        assert_eq!(anti_aliasing_choice(), "4x");
+        set_anti_aliasing_choice("auto");
+        assert_eq!(anti_aliasing_choice(), "auto");
+        assert_eq!(saved("aa"), None);
+
+        set_texture_quality_choice("medium");
+        assert_eq!(texture_quality_choice(), "medium");
+        set_texture_quality_choice("high");
+        assert_eq!(texture_quality_choice(), "high");
+        assert_eq!(saved("texture_quality"), None);
+
+        // Shown matches OptKind for every option in OPTS
+        for o in OPTS {
+            match (o.kind, shown(o)) {
+                (OptKind::Bool, Shown::Bool(_))
+                | (OptKind::Choice(_), Shown::Choice(_))
+                | (OptKind::Float { .. }, Shown::Float(_))
+                | (OptKind::Path, Shown::Path(_))
+                | (OptKind::IntRange { .. }, Shown::Int(_))
+                | (OptKind::Action { .. }, Shown::Action) => {}
+                (kind, _) => panic!("shown({}) mismatched kind {:?}", o.key, kind),
+            }
+        }
+    }
 
     #[test]
     fn frame_limit_takes_presets_and_typed_numbers() {
@@ -1870,11 +2196,12 @@ mod tests {
     #[test]
     fn restart_shows_only_while_a_restart_option_differs_from_startup() {
         let o = opt("present");
-        let start = matches!(shown(o), Shown::Choice(1));
+        let start = performance_value("present");
+        let alt = if start == "fifo" { "novsync" } else { "fifo" };
         assert!(!restart_pending(o));
-        set_choice("present", if start { "mailbox" } else { "fifo" }, "mailbox");
+        set_choice("present", alt, start);
         assert!(restart_pending(o));
-        set_choice("present", if start { "fifo" } else { "mailbox" }, "mailbox");
+        set_choice("present", start, start);
         assert!(!restart_pending(o));
         assert!(!restart_pending(opt("core_scripts")));
     }
@@ -1975,7 +2302,6 @@ mod tests {
             "ViewSelector",
             "RigGenerator",
             "MaterialPicker",
-            "UIEditor",
         ] {
             assert!(!native.should_load_builtin_stem(stem), "{stem} should be skipped when native");
         }
@@ -2021,22 +2347,75 @@ mod tests {
         assert_eq!(saved("update_check"), Some(json!(false)));
         set_bool("update_check", true);
         assert_eq!(saved("update_check"), None);
-        assert!(!bool_default("debug_logging"));
-        set_bool("debug_logging", true);
-        assert_eq!(saved("debug_logging"), Some(json!(true)));
-        set_bool("debug_logging", false);
-        assert_eq!(saved("debug_logging"), None);
-        assert!(!bool_default("setup_done"));
-        set_bool("setup_done", true);
-        assert_eq!(saved("setup_done"), Some(json!(true)));
-        set_bool("setup_done", false);
-        assert_eq!(saved("setup_done"), None);
-        assert!(!bool_default("setup_done"));
-        set_bool("setup_done", true);
-        assert_eq!(saved("setup_done"), Some(json!(true)));
-        set_bool("setup_done", false);
-        assert_eq!(saved("setup_done"), None);
     }
+
+    #[test]
+    fn virtual_mouse_settings_defaults_gating_and_reset() {
+        set_virtual_mouse_enabled(false);
+        assert!(!virtual_mouse_enabled());
+        assert!(virtual_mouse_tap_click());
+        assert!(virtual_mouse_double_tap_drag());
+        assert!(virtual_mouse_two_finger_rmb());
+        assert!(!virtual_mouse_natural_scroll());
+        assert_eq!(virtual_mouse_scroll_speed_id(), "1.0x");
+        assert!((virtual_mouse_scroll_speed() - 1.0).abs() < 1e-6);
+        assert_eq!(virtual_mouse_opacity_pct(), 90);
+        assert!((virtual_mouse_opacity() - 0.9).abs() < 1e-6);
+
+        // Sub-options are gated when virtual_mouse is off.
+        assert!(inactive(opt("virtual_mouse")).is_none());
+        for key in [
+            "virtual_mouse_sensitivity",
+            "virtual_mouse_auto_hide",
+            "virtual_mouse_tap_click",
+            "virtual_mouse_double_tap_drag",
+            "virtual_mouse_two_finger_rmb",
+            "virtual_mouse_natural_scroll",
+            "virtual_mouse_scroll_speed",
+            "virtual_mouse_opacity",
+            "virtual_mouse_reset_layout",
+        ] {
+            assert!(inactive(opt(key)).is_some(), "{key} should be inactive when virtual_mouse is off");
+        }
+
+        set_virtual_mouse_enabled(true);
+        for key in [
+            "virtual_mouse_sensitivity",
+            "virtual_mouse_tap_click",
+            "virtual_mouse_double_tap_drag",
+            "virtual_mouse_two_finger_rmb",
+            "virtual_mouse_natural_scroll",
+            "virtual_mouse_scroll_speed",
+            "virtual_mouse_opacity",
+            "virtual_mouse_reset_layout",
+        ] {
+            assert!(inactive(opt(key)).is_none(), "{key} should be active when virtual_mouse is on");
+        }
+
+        // Opacity clamping & default cleanup
+        set_int("virtual_mouse_opacity", 10);
+        assert_eq!(virtual_mouse_opacity_pct(), 25);
+        set_int("virtual_mouse_opacity", 150);
+        assert_eq!(virtual_mouse_opacity_pct(), 100);
+        set_int("virtual_mouse_opacity", 90);
+        assert_eq!(saved("virtual_mouse_opacity"), None);
+
+        // Scroll speed round-trip
+        set_virtual_mouse_scroll_speed("1.5x");
+        assert!((virtual_mouse_scroll_speed() - 1.5).abs() < 1e-6);
+        set_virtual_mouse_scroll_speed("1.0x");
+        assert_eq!(saved("virtual_mouse_scroll_speed"), None);
+
+        // Reset signal is one-shot
+        assert!(!take_virtual_mouse_reset());
+        request_virtual_mouse_reset();
+        assert!(take_virtual_mouse_reset());
+        assert!(!take_virtual_mouse_reset());
+
+        // Restore default
+        set_virtual_mouse_enabled(false);
+    }
+
 
     #[test]
     fn harness_runs_never_load_the_saved_file() {
@@ -2051,211 +2430,30 @@ mod tests {
     }
 
     #[test]
-    fn camera_sensitivity_parses_resolves_and_saves() {
-        // Parsing multipliers, x-suffix, percentages, clamping, and junk.
-        assert_eq!(parse_float("0.25", 0.01, 10.0), Some(0.25));
-        assert_eq!(parse_float(" 0.15x ", 0.01, 10.0), Some(0.15));
-        assert_eq!(parse_float("25%", 0.01, 10.0), Some(0.25));
-        assert_eq!(parse_float("0.001", 0.01, 10.0), Some(0.01));
-        assert_eq!(parse_float("50", 0.01, 10.0), Some(10.0));
-        assert_eq!(parse_float("0", 0.01, 10.0), None);
-        assert_eq!(parse_float("-1", 0.01, 10.0), None);
-        assert_eq!(parse_float("nope", 0.01, 10.0), None);
-
-        // Resolution priority: env > saved > default.
-        assert_eq!(resolve_float(None, None, 1.0, 0.01, 10.0), 1.0);
-        assert_eq!(resolve_float(None, Some(&json!(0.2)), 1.0, 0.01, 10.0), 0.2);
-        assert_eq!(resolve_float(None, Some(&json!("0.3")), 1.0, 0.01, 10.0), 0.3);
-        assert_eq!(resolve_float(Some("0.15"), Some(&json!(0.2)), 1.0, 0.01, 10.0), 0.15);
-        assert_eq!(resolve_float(Some("bad"), Some(&json!(0.2)), 1.0, 0.01, 10.0), 1.0);
-        assert_eq!(resolve_float(None, Some(&json!(-5.0)), 1.0, 0.01, 10.0), 1.0);
-
-        // Invert camera Y defaults off, env > saved > default.
-        assert!(!bool_default("camera_invert_y"));
-        assert!(!resolve_bool_off_default(None, None));
-        assert!(resolve_bool_off_default(None, Some(&json!(true))));
-        assert!(resolve_bool_off_default(Some("1"), Some(&json!(false))));
-        assert!(!resolve_bool_off_default(Some("0"), Some(&json!(true))));
-        assert!(resolve_bool_off_default(Some("true"), None));
-
-        // Saving removes default and stores non-defaults cleanly.
-        set_float("camera_sensitivity", 0.2, 1.0, 0.01, 10.0);
-        assert_eq!(saved("camera_sensitivity"), Some(json!(0.2)));
-        assert!((camera_sensitivity() - 0.2).abs() < 1e-6);
-        set_float("camera_sensitivity", 1.0, 1.0, 0.01, 10.0);
-        assert_eq!(saved("camera_sensitivity"), None);
-        assert!((camera_sensitivity() - 1.0).abs() < 1e-6);
-
-        set_float("play_mouse_sensitivity", 0.35, 1.0, 0.01, 10.0);
-        assert_eq!(saved("play_mouse_sensitivity"), Some(json!(0.35)));
-        set_float("play_mouse_sensitivity", 1.0, 1.0, 0.01, 10.0);
-        assert_eq!(saved("play_mouse_sensitivity"), None);
+    fn last_seen_version_persists() {
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
+        set_last_seen_version("1.0.9-r5");
+        assert_eq!(last_seen_version().as_deref(), Some("1.0.9-r5"));
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
     }
 
     #[test]
-    fn addon_ui_theme_resolves_and_saves() {
-        assert_eq!(resolve_ui_theme(None, None), DEFAULT_UI_THEME);
-        assert_eq!(
-            resolve_ui_theme(None, Some(&json!("rustudio.studio-light"))),
-            "rustudio.studio-light"
-        );
-        assert_eq!(
-            resolve_ui_theme(Some("rustudio.high-contrast"), Some(&json!("rustudio.studio-light"))),
-            "rustudio.high-contrast"
-        );
-        assert_eq!(
-            resolve_ui_theme(Some("  "), Some(&json!("rustudio.studio-light"))),
-            "rustudio.studio-light"
-        );
-        set_addon_ui_theme("rustudio.studio-light");
-        assert_eq!(saved("addon_ui_theme"), Some(json!("rustudio.studio-light")));
-        set_addon_ui_theme(DEFAULT_UI_THEME);
-        assert_eq!(saved("addon_ui_theme"), None);
+    fn active_theme_persists_and_defaults_to_dark() {
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
 
-        // Script theme, icon pack, font pack, keymap and per-addon toggles.
-        assert_eq!(addon_script_theme(), DEFAULT_SCRIPT_THEME);
-        set_addon_script_theme("rustudio.studio-light");
-        assert_eq!(addon_script_theme(), "rustudio.studio-light");
-        set_addon_script_theme(DEFAULT_SCRIPT_THEME);
-        assert_eq!(saved("addon_script_theme"), None);
+        set_active_theme("light");
+        assert_eq!(active_theme(), "light");
+        assert_eq!(saved("active_theme"), Some(json!("light")));
 
-        set_addon_icon_pack("acme.icons");
-        assert_eq!(addon_icon_pack(), "acme.icons");
-        set_addon_icon_pack(DEFAULT_ICON_PACK);
-        assert_eq!(saved("addon_icon_pack"), None);
+        set_active_theme("christmas");
+        assert_eq!(active_theme(), "christmas");
 
-        set_addon_font_pack("acme.fonts");
-        assert_eq!(addon_font_pack(), "acme.fonts");
-        set_addon_font_pack(DEFAULT_FONT_PACK);
-        assert_eq!(saved("addon_font_pack"), None);
-
-        set_addon_keymap("rustudio.vscode-keymap");
-        assert_eq!(addon_keymap(), "rustudio.vscode-keymap");
-        set_addon_keymap(DEFAULT_KEYMAP);
-        assert_eq!(saved("addon_keymap"), None);
-
-        assert!(!addon_enabled("rustudio.luau-snippets", false));
-        set_addon_enabled("rustudio.luau-snippets", true, false);
-        assert!(addon_enabled("rustudio.luau-snippets", false));
-        set_addon_enabled("rustudio.luau-snippets", false, false);
-        assert!(!addon_enabled("rustudio.luau-snippets", false));
-        assert_eq!(saved("addons_enabled"), None);
-    }
-
-    #[test]
-    fn mobile_ui_state_persists_and_restores() {
-        let prev_mob = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
-        let prev_fly = DESKTOP_FLY_PAD_OVERRIDE.load(Ordering::Relaxed);
-        let prev_classic = CLASSIC_THUMBSTICK_OVERRIDE.load(Ordering::Relaxed);
-        set_mobile_ui(true);
-        assert!(mobile_ui());
-        assert_eq!(saved("mobile_ui"), Some(json!(true)));
-        set_mobile_ui(false);
-        assert!(!mobile_ui());
-        assert_eq!(saved("mobile_ui"), Some(json!(false)));
-
-        set_classic_thumbstick(true);
-        assert!(classic_thumbstick());
-        assert_eq!(saved("classic_thumbstick"), Some(json!(true)));
-        set_classic_thumbstick(false);
-        assert!(!classic_thumbstick());
-
-        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
-        CLASSIC_THUMBSTICK_OVERRIDE.store(0, Ordering::Relaxed);
-        let mut map = serde_json::Map::new();
-        map.insert("mobile_ui".into(), json!(true));
-        map.insert("desktop_fly_pad".into(), json!(false));
-        map.insert("classic_thumbstick".into(), json!(true));
-        sync_cached_ui_flags(&map);
-        assert!(mobile_ui());
-        assert!(!desktop_fly_pad());
-        assert!(classic_thumbstick());
-
-        // Restore process-global state for any concurrent tests.
-        MOBILE_UI_OVERRIDE.store(prev_mob, Ordering::Relaxed);
-        DESKTOP_FLY_PAD_OVERRIDE.store(prev_fly, Ordering::Relaxed);
-        CLASSIC_THUMBSTICK_OVERRIDE.store(prev_classic, Ordering::Relaxed);
-        set("mobile_ui", None);
-        set("desktop_fly_pad", None);
-        set("classic_thumbstick", None);
-    }
-
-    #[test]
-    fn android_tablet_width_threshold_defaults_to_desktop() {
-        assert!(!android_prefers_desktop_ui(0.0));
-        assert!(!android_prefers_desktop_ui(412.0));
-        assert!(!android_prefers_desktop_ui(599.0));
-        assert!(android_prefers_desktop_ui(600.0));
-        assert!(android_prefers_desktop_ui(768.0));
-        assert!(android_prefers_desktop_ui(840.0));
-
-        let prev_def = MOBILE_UI_DEFAULT.load(Ordering::Relaxed);
-        let prev_ov = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
-        MOBILE_UI_OVERRIDE.store(0, Ordering::Relaxed);
-        set_default_mobile_ui(true);
-        assert!(default_mobile_ui());
-        assert!(mobile_ui());
-        set_default_mobile_ui(false);
-        assert!(!default_mobile_ui());
-        assert!(!mobile_ui());
-        MOBILE_UI_DEFAULT.store(prev_def, Ordering::Relaxed);
-        MOBILE_UI_OVERRIDE.store(prev_ov, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn fly_gizmos_settings_preserve_independent_zones_and_unconstrained_bounds() {
-        let prev = fly_gizmos_settings();
-        let mut cfg = FlyGizmosSettings::default();
-        cfg.desktop = FlyGizmoOverrides {
-            joy_pos_x: Some(0.18),
-            joy_pos_y: Some(0.82),
-            joy_scale: Some(3.25),
-            joy_opacity: Some(0.12),
-            joy_zone: Some(FlyZoneRect {
-                x: 0.05,
-                y: 0.20,
-                w: 0.65,
-                h: 0.25,
-            }),
-            alt_pos_x: Some(0.92),
-            alt_pos_y: Some(0.45),
-            alt_scale: Some(2.60),
-            alt_opacity: Some(0.0),
-            alt_zone: Some(FlyZoneRect {
-                x: 0.72,
-                y: 0.10,
-                w: 0.28,
-                h: 0.85,
-            }),
-        };
-        set_fly_gizmos_settings(cfg.clone());
-        let got = fly_gizmos_settings();
-        assert_eq!(got, cfg);
-
-        // Mirroring flips both center X and zone X while keeping independent W & H.
-        let mut mirrored = got.desktop.clone();
-        mirrored.mirror_x();
-        assert!((mirrored.joy_pos_x.unwrap() - 0.82).abs() < 1e-5);
-        let jz = mirrored.joy_zone.unwrap();
-        assert!((jz.x - 0.30).abs() < 1e-5);
-        assert!((jz.w - 0.65).abs() < 1e-5);
-        assert!((jz.h - 0.25).abs() < 1e-5);
-
-        // Sanity guards protect against NaN / negative / >100% without imposing tight caps.
-        let wild = FlyZoneRect {
-            x: -5.0,
-            y: f32::NAN,
-            w: 4.0,
-            h: 0.001,
-        }
-        .sanitized();
-        assert_eq!(wild.x, 0.0);
-        assert_eq!(wild.w, 1.0);
-        assert_eq!(wild.h, 0.02);
-        assert!(wild.y.is_finite());
-
-        // Restore global state.
-        set_fly_gizmos_settings(prev);
-        set("fly_gizmos", None);
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
     }
 }

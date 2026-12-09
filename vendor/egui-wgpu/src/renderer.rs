@@ -254,8 +254,6 @@ pub struct Renderer {
     /// sampler.
     textures: HashMap<epaint::TextureId, Texture>,
     short_font_atlas: Option<Texture>,
-    #[cfg(target_arch = "wasm32")]
-    retired_textures: Vec<wgpu::Texture>,
     next_user_texture_id: u64,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
@@ -278,9 +276,6 @@ impl Renderer {
         options: RendererOptions,
     ) -> Self {
         profiling::function_scope!();
-        if device.adapter_info().backend == wgpu::Backend::Gl {
-            crate::prewarm::set_single_thread_gpu(true);
-        }
 
         let shader = wgpu::ShaderModuleDescriptor {
             label: Some("egui"),
@@ -419,8 +414,10 @@ impl Renderer {
                     entry_point: Some(if output_color_format.is_srgb() {
                         log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
                         "fs_main_linear_framebuffer"
+                    } else if !options.dithering && !options.predictable_texture_filtering {
+                        "fs_main_gamma_fast"
                     } else {
-                        "fs_main_gamma_framebuffer" // this is what we prefer
+                        "fs_main_gamma_framebuffer"
                     }),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_color_format,
@@ -471,8 +468,6 @@ impl Renderer {
             texture_bind_group_layout,
             textures: HashMap::default(),
             short_font_atlas: None,
-            #[cfg(target_arch = "wasm32")]
-            retired_textures: Vec::new(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
             options,
@@ -508,6 +503,8 @@ impl Renderer {
         // Whether or not we need to reset the render pass because a paint callback has just
         // run.
         let mut needs_reset = true;
+        let mut last_tex: Option<epaint::TextureId> = None;
+        let mut last_scissor: Option<(u32, u32, u32, u32)> = None;
 
         let mut index_buffer_slices = self.index_buffer.slices.iter();
         let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
@@ -528,6 +525,13 @@ impl Renderer {
                 );
                 render_pass.set_pipeline(&self.pipeline);
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_index_buffer(
+                    self.index_buffer.buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.buffer.slice(..));
+                last_tex = None;
+                last_scissor = None;
                 needs_reset = false;
             }
 
@@ -535,9 +539,7 @@ impl Renderer {
                 let rect = ScissorRect::new(clip_rect, pixels_per_point, size_in_pixels);
 
                 if rect.width == 0 || rect.height == 0 {
-                    // Skip rendering zero-sized clip areas.
                     if let Primitive::Mesh(_) = primitive {
-                        // If this is a mesh, we need to advance the index and vertex buffer iterators:
                         index_buffer_slices
                             .next()
                             .expect("You must call .update_buffers() before .render()");
@@ -548,7 +550,11 @@ impl Renderer {
                     continue;
                 }
 
-                render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                let sc = (rect.x, rect.y, rect.width, rect.height);
+                if last_scissor != Some(sc) {
+                    render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                    last_scissor = Some(sc);
+                }
             }
 
             match primitive {
@@ -561,20 +567,17 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
-                        render_pass.set_bind_group(1, bind_group, &[]);
-                        render_pass.set_index_buffer(
-                            self.index_buffer.buffer.slice(
-                                index_buffer_slice.start as u64..index_buffer_slice.end as u64,
-                            ),
-                            wgpu::IndexFormat::Uint32,
+                        if last_tex != Some(mesh.texture_id) {
+                            render_pass.set_bind_group(1, bind_group, &[]);
+                            last_tex = Some(mesh.texture_id);
+                        }
+                        let first_index = (index_buffer_slice.start / core::mem::size_of::<u32>()) as u32;
+                        let base_vertex = (vertex_buffer_slice.start / core::mem::size_of::<epaint::Vertex>()) as i32;
+                        render_pass.draw_indexed(
+                            first_index..first_index + mesh.indices.len() as u32,
+                            base_vertex,
+                            0..1,
                         );
-                        render_pass.set_vertex_buffer(
-                            0,
-                            self.vertex_buffer.buffer.slice(
-                                vertex_buffer_slice.start as u64..vertex_buffer_slice.end as u64,
-                            ),
-                        );
-                        render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
                     } else {
                         log::warn!("Missing texture: {:?}", mesh.texture_id);
                     }
@@ -634,9 +637,7 @@ impl Renderer {
     ) {
         profiling::function_scope!();
         // (rustudio: RUSTUDIO_ATLAS_TRACE reports slow texture updates)
-        #[cfg(not(target_arch = "wasm32"))]
         struct Slow(std::time::Instant, [usize; 2], bool, bool);
-        #[cfg(not(target_arch = "wasm32"))]
         impl Drop for Slow {
             fn drop(&mut self) {
                 let ms = self.0.elapsed().as_secs_f64() * 1000.0;
@@ -645,7 +646,6 @@ impl Renderer {
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let _slow = Slow(std::time::Instant::now(), image_delta.image.size(), image_delta.pos.is_none(), image_delta.grown.is_some());
 
         let width = image_delta.image.width() as u32;
@@ -716,46 +716,16 @@ impl Renderer {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage,
                 });
-                let texture = match prewarmed {
-                    Some(t) => t,
-                    None => {
-                        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                        let t = device.create_texture(&wgpu::TextureDescriptor {
-                            label,
-                            size,
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
-                            usage,
-                            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                        });
-                        if let Some(err) = pop_error_scope(oom) {
-                            // Free speculative prewarmed atlas textures and retry once.
-                            crate::prewarm::drop_except(&[]);
-                            let oom_retry = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                            let t_retry = device.create_texture(&wgpu::TextureDescriptor {
-                                label,
-                                size,
-                                mip_level_count: 1,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: wgpu::TextureFormat::Rgba8Unorm,
-                                usage,
-                                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                            });
-                            if let Some(err2) = pop_error_scope(oom_retry) {
-                                log::error!(
-                                    "egui_wgpu: out of GPU memory growing texture {label_str} ({width}x{height}): {err}; retry: {err2}"
-                                );
-                                return;
-                            }
-                            t_retry
-                        } else {
-                            t
-                        }
-                    }
-                };
+                let texture = prewarmed.unwrap_or_else(|| device.create_texture(&wgpu::TextureDescriptor {
+                    label,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage,
+                    view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+                }));
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
                 encoder.copy_texture_to_texture(
                     old.as_image_copy(),
@@ -811,34 +781,18 @@ impl Renderer {
                         options: Some(image_delta.options),
                     },
                 );
-                #[cfg(target_arch = "wasm32")]
-                {
-                    // On BrowserWebGpu, Texture::drop is a no-op and mobile
-                    // browsers have tight Jetsam caps: defer destroy by 1 frame
-                    // so the GPU copy submitted above finishes cleanly before
-                    // WebKit tears down the source texture.
-                    if let Some(old_tex) = old.and_then(|t| t.texture) {
-                        self.retired_textures.push(old_tex);
+                // (the shorter atlas is freed on another thread; this frame's
+                // earlier passes using it are submitted, and wgpu waits for them)
+                if id == epaint::TextureId::default() {
+                    // A font reset returns to the smaller atlas. Retain one
+                    // allocation so that full replacement can reuse it.
+                    let previous = std::mem::replace(&mut self.short_font_atlas, old);
+                    if previous.is_some() {
+                        crate::prewarm::drop_later(previous);
                     }
-                    if let Some(prev_tex) = self.short_font_atlas.take().and_then(|t| t.texture) {
-                        self.retired_textures.push(prev_tex);
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // (the shorter atlas is freed on another thread; this frame's
-                    // earlier passes using it are submitted, and wgpu waits for them)
-                    if id == epaint::TextureId::default() && !cfg!(target_os = "ios") {
-                        // A font reset returns to the smaller atlas. Retain one
-                        // allocation so that full replacement can reuse it.
-                        let previous = std::mem::replace(&mut self.short_font_atlas, old);
-                        if previous.is_some() {
-                            crate::prewarm::drop_gpu_later(previous);
-                        }
-                    } else {
-                        let shorter = old.as_ref().and_then(|t| t.texture.clone()).into_iter().collect();
-                        crate::prewarm::destroy_later(shorter, old);
-                    }
+                } else {
+                    let shorter = old.as_ref().and_then(|t| t.texture.clone()).into_iter().collect();
+                    crate::prewarm::destroy_later(shorter, old);
                 }
                 return;
             }
@@ -864,28 +818,21 @@ impl Renderer {
             let entry = self.short_font_atlas.take().expect("matching font atlas");
             queue_write_data_to_texture(entry.texture.as_ref().expect("font texture"), wgpu::Origin3d::ZERO);
             if let Some(old) = self.textures.insert(id, entry) {
-                #[cfg(target_arch = "wasm32")]
-                if let Some(old_tex) = old.texture {
-                    self.retired_textures.push(old_tex);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::prewarm::drop_gpu_later(old);
+                crate::prewarm::drop_later(old);
             }
             return;
         }
 
         let (texture, origin, bind_group) = if let Some(pos) = image_delta.pos {
             // update the existing texture
-            let Texture {
-                texture,
+            let Some(Texture {
+                texture: Some(texture),
                 bind_group,
-                options,
-            } = self
-                .textures
-                .remove(&id)
-                .expect("Tried to update a texture that has not been allocated yet.");
-            let texture = texture.expect("Tried to update user texture.");
-            let options = options.expect("Tried to update user texture.");
+                options: Some(options),
+            }) = self.textures.remove(&id)
+            else {
+                return;
+            };
             let origin = wgpu::Origin3d {
                 x: pos[0] as u32,
                 y: pos[1] as u32,
@@ -905,13 +852,9 @@ impl Renderer {
             )
         } else {
             // allocate a new texture
-            let (texture, upload_data, upload_w, upload_h) = {
+            let texture = {
                 profiling::scope!("create_texture");
-                let usage = wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC;
-                let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let t = device.create_texture(&wgpu::TextureDescriptor {
+                device.create_texture(&wgpu::TextureDescriptor {
                     label,
                     size,
                     mip_level_count: 1,
@@ -919,112 +862,10 @@ impl Renderer {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     // (COPY_SRC: rustudio keeps a grown font atlas's rows on the GPU)
-                    usage,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                });
-                if let Some(err) = pop_error_scope(oom) {
-                    // Instead of dropping a managed image completely (which would
-                    // blank out particles, beams, trails, and GUI images),
-                    // downsample in-place to <= 64x64 (~16 KiB) and retry.
-                    // Never downsample the font atlas (TextureId::default()) whose
-                    // glyph UVs rely on exact pixel coordinates.
-                    if id != epaint::TextureId::default() && (width > 64 || height > 64) {
-                        let (dw, dh, down) = downsample_rgba8_to_max(data_bytes, width, height, 64);
-                        let small_size = wgpu::Extent3d {
-                            width: dw,
-                            height: dh,
-                            depth_or_array_layers: 1,
-                        };
-                        let oom2 = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                        let t2 = device.create_texture(&wgpu::TextureDescriptor {
-                            label,
-                            size: small_size,
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
-                            usage,
-                            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                        });
-                        if let Some(err2) = pop_error_scope(oom2) {
-                            log::error!(
-                                "egui_wgpu: out of GPU memory allocating texture {label_str} ({width}x{height} -> {dw}x{dh}): {err2}"
-                            );
-                            return;
-                        }
-                        log::warn!(
-                            "egui_wgpu: GPU memory tight for {label_str} ({width}x{height}); uploaded downscaled {dw}x{dh}"
-                        );
-                        (t2, Some(down), dw, dh)
-                    } else {
-                        log::error!(
-                            "egui_wgpu: out of GPU memory allocating texture {label_str} ({width}x{height}): {err}"
-                        );
-                        return;
-                    }
-                } else {
-                    (t, None, width, height)
-                }
+                })
             };
-            if let Some(down) = upload_data {
-                let small_size = wgpu::Extent3d {
-                    width: upload_w,
-                    height: upload_h,
-                    depth_or_array_layers: 1,
-                };
-                let bind_group = {
-                    let sampler = self
-                        .samplers
-                        .entry(image_delta.options)
-                        .or_insert_with(|| create_sampler(image_delta.options, device));
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label,
-                        layout: &self.texture_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                        ],
-                    })
-                };
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &down,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * upload_w),
-                        rows_per_image: Some(upload_h),
-                    },
-                    small_size,
-                );
-                let replaced = self.textures.insert(
-                    id,
-                    Texture {
-                        texture: Some(texture),
-                        bind_group,
-                        options: Some(image_delta.options),
-                    },
-                );
-                #[cfg(target_arch = "wasm32")]
-                if let Some(old_tex) = replaced.and_then(|t| t.texture) {
-                    self.retired_textures.push(old_tex);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = replaced;
-                return;
-            }
             let origin = wgpu::Origin3d::ZERO;
             (texture, origin, None)
         };
@@ -1052,19 +893,7 @@ impl Renderer {
             })
         });
 
-        if origin.x + width <= texture.width() && origin.y + height <= texture.height() {
-            queue_write_data_to_texture(&texture, origin);
-        } else {
-            log::warn!(
-                "egui_wgpu: skipping out-of-bounds partial write to {id:?} ({}+{}x{}+{} > {}x{})",
-                origin.x,
-                width,
-                origin.y,
-                height,
-                texture.width(),
-                texture.height()
-            );
-        }
+        queue_write_data_to_texture(&texture, origin);
 
         // A full update must (re)create the texture at exactly the delta's size,
         // or glyph UVs (normalized by the CPU atlas size) will sample the wrong rows.
@@ -1075,7 +904,7 @@ impl Renderer {
             texture.height(),
         );
 
-        let replaced = self.textures.insert(
+        self.textures.insert(
             id,
             Texture {
                 texture: Some(texture),
@@ -1083,12 +912,6 @@ impl Renderer {
                 options: Some(image_delta.options),
             },
         );
-        #[cfg(target_arch = "wasm32")]
-        if let Some(old_tex) = replaced.and_then(|t| t.texture) {
-            self.retired_textures.push(old_tex);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = replaced;
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
@@ -1216,13 +1039,13 @@ impl Renderer {
     ) {
         profiling::function_scope!();
 
-        let Texture {
+        let Some(Texture {
             bind_group: user_texture_binding,
             ..
-        } = self
-            .textures
-            .get_mut(&id)
-            .expect("Tried to update a texture that has not been allocated yet.");
+        }) = self.textures.get_mut(&id)
+        else {
+            return;
+        };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
@@ -1260,10 +1083,6 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) -> Vec<wgpu::CommandBuffer> {
         profiling::function_scope!();
-        #[cfg(target_arch = "wasm32")]
-        for tex in self.retired_textures.drain(..) {
-            tex.destroy();
-        }
         let was_failing = self.upload_failed;
         self.upload_failed = false;
 
@@ -1312,30 +1131,10 @@ impl Renderer {
 
             let required_index_buffer_size = (core::mem::size_of::<u32>() * index_count) as u64;
             if self.index_buffer.capacity < required_index_buffer_size {
-                // Resize index buffer if needed; guard against OOM so a failed
-                // resize never replaces a valid buffer with an invalid one.
-                let doubled = (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
-                let exact = required_index_buffer_size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-                let resized = try_create_buffer(device, doubled, create_index_buffer)
-                    .or_else(|| (exact < doubled).then(|| try_create_buffer(device, exact, create_index_buffer)).flatten());
-                if let Some((cap, buf)) = resized {
-                    self.index_buffer.capacity = cap;
-                    let old = std::mem::replace(&mut self.index_buffer.buffer, buf);
-                    #[cfg(target_arch = "wasm32")]
-                    old.destroy();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    drop(old);
-                } else {
-                    if !was_failing {
-                        log::error!(
-                            "egui_wgpu: out of GPU memory growing index buffer to {exact} bytes"
-                        );
-                    }
-                    self.upload_failed = true;
-                    self.index_buffer.slices.clear();
-                    self.vertex_buffer.slices.clear();
-                    return Vec::new();
-                }
+                // Resize index buffer if needed.
+                self.index_buffer.capacity =
+                    (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
+                self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
             }
 
             let index_buffer_staging = queue.write_buffer_with(
@@ -1387,30 +1186,11 @@ impl Renderer {
             let required_vertex_buffer_size =
                 (core::mem::size_of::<Vertex>() * vertex_count) as u64;
             if self.vertex_buffer.capacity < required_vertex_buffer_size {
-                // Resize vertex buffer if needed; guard against OOM so a failed
-                // resize never replaces a valid buffer with an invalid one.
-                let doubled = (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
-                let exact = required_vertex_buffer_size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-                let resized = try_create_buffer(device, doubled, create_vertex_buffer)
-                    .or_else(|| (exact < doubled).then(|| try_create_buffer(device, exact, create_vertex_buffer)).flatten());
-                if let Some((cap, buf)) = resized {
-                    self.vertex_buffer.capacity = cap;
-                    let old = std::mem::replace(&mut self.vertex_buffer.buffer, buf);
-                    #[cfg(target_arch = "wasm32")]
-                    old.destroy();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    drop(old);
-                } else {
-                    if !was_failing {
-                        log::error!(
-                            "egui_wgpu: out of GPU memory growing vertex buffer to {exact} bytes"
-                        );
-                    }
-                    self.upload_failed = true;
-                    self.index_buffer.slices.clear();
-                    self.vertex_buffer.slices.clear();
-                    return Vec::new();
-                }
+                // Resize vertex buffer if needed.
+                self.vertex_buffer.capacity =
+                    (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
+                self.vertex_buffer.buffer =
+                    create_vertex_buffer(device, self.vertex_buffer.capacity);
             }
 
             let vertex_buffer_staging = queue.write_buffer_with(
@@ -1570,78 +1350,6 @@ impl ScissorRect {
     }
 }
 
-/// Synchronously poll a `wgpu::ErrorScopeGuard::pop()` future on native backends.
-///
-/// On `wasm32`, `WebGL2` (`wgpu-core`) resolves on the first poll, while
-/// `BrowserWebGpu`'s `GPUDevice.popErrorScope()` returns an async JS Promise
-/// that cannot resolve while the main thread blocks — so poll once and return
-/// `None` if pending instead of spinning forever.
-fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
-    let mut fut = std::pin::pin!(scope.pop());
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    #[cfg(target_arch = "wasm32")]
-    {
-        match std::future::Future::poll(fut.as_mut(), &mut cx) {
-            std::task::Poll::Ready(v) => v,
-            std::task::Poll::Pending => None,
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        loop {
-            if let std::task::Poll::Ready(v) = std::future::Future::poll(fut.as_mut(), &mut cx) {
-                return v;
-            }
-            std::thread::yield_now();
-        }
-    }
-}
-
-fn try_create_buffer(
-    device: &wgpu::Device,
-    size: u64,
-    make: fn(&wgpu::Device, u64) -> wgpu::Buffer,
-) -> Option<(u64, wgpu::Buffer)> {
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let buf = make(device, size);
-    pop_error_scope(oom).is_none().then_some((size, buf))
-}
-
-/// Box-filter downscale RGBA8 pixels by powers of two until both dimensions fit
-/// within `max_dim`, used as an OOM fallback so textures keep drawing.
-fn downsample_rgba8_to_max(data: &[u8], width: u32, height: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
-    let (mut cw, mut ch) = (width.max(1), height.max(1));
-    if data.len() != (cw as usize).saturating_mul(ch as usize).saturating_mul(4) {
-        return (cw, ch, data.to_vec());
-    }
-    let mut cur = data.to_vec();
-    while (cw > max_dim || ch > max_dim) && (cw > 1 || ch > 1) {
-        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut acc = [0u32; 4];
-                for dy in 0..2 {
-                    let sy = (y * 2 + dy).min(ch - 1);
-                    for dx in 0..2 {
-                        let sx = (x * 2 + dx).min(cw - 1);
-                        let o = ((sy * cw + sx) * 4) as usize;
-                        for c in 0..4 {
-                            acc[c] += cur[o + c] as u32;
-                        }
-                    }
-                }
-                let o = ((y * nw + x) * 4) as usize;
-                for c in 0..4 {
-                    next[o + c] = ((acc[c] + 2) / 4) as u8;
-                }
-            }
-        }
-        (cw, ch, cur) = (nw, nh, next);
-    }
-    (cw, ch, cur)
-}
-
 // Look at the feature flag for an explanation.
 #[cfg(not(all(
     target_arch = "wasm32",
@@ -1651,13 +1359,4 @@ fn downsample_rgba8_to_max(data: &[u8], width: u32, height: u32, max_dim: u32) -
 fn renderer_impl_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Renderer>();
-}
-
-#[test]
-fn downsample_rgba8_to_max_reduces_large_textures() {
-    let data = vec![180u8; 256 * 128 * 4];
-    let (w, h, out) = downsample_rgba8_to_max(&data, 256, 128, 64);
-    assert_eq!((w, h), (64, 32));
-    assert_eq!(out.len(), 64 * 32 * 4);
-    assert!(out.iter().all(|&b| b == 180));
 }

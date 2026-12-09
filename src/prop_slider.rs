@@ -20,8 +20,12 @@ use std::sync::OnceLock;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 pub const SPIN_W: f32 = 65.0;
+/// Legacy constants retained only for compatibility; live rendering uses `crate::studio_ui::theme::current()`.
+#[allow(dead_code)]
 pub const SPIN_BG: Color32 = Color32::from_rgb(40, 41, 49);
+#[allow(dead_code)]
 pub const HANDLE: Color32 = Color32::from_rgb(53, 55, 65);
+#[allow(dead_code)]
 pub const HANDLE_EDGE: Color32 = Color32::from_rgb(32, 34, 39);
 pub const HANDLE_W: f32 = 9.0;
 pub const HANDLE_H: f32 = 14.0;
@@ -43,7 +47,7 @@ impl SliderSpec {
 
     /// The value at track fraction `t` (0..1), on a tick.
     pub fn value_at(&self, t: f64) -> f64 {
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let t = t.clamp(0.0, 1.0);
         let pos = (t * self.ticks).round() / self.ticks;
         let f = if self.square { pos * pos } else { pos };
         let v = self.min + (self.max - self.min) * f;
@@ -53,9 +57,6 @@ impl SliderSpec {
 
     /// The track fraction of a value.
     pub fn fraction(&self, v: f64) -> f64 {
-        if !v.is_finite() {
-            return 0.0;
-        }
         let f = ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0);
         if self.square { f.sqrt() } else { f }
     }
@@ -69,22 +70,87 @@ impl SliderSpec {
 
 /// UIMinimum / UIMaximum / UINumTicks / SliderScaling by (class, member),
 /// read from Studio's ReflectionMetadata.xml at run time.
+/// Never permanently latches empty so Android picks up ReflectionMetadata.xml when loaded late.
 pub fn ranges() -> &'static HashMap<(String, String), SliderSpec> {
     static M: OnceLock<HashMap<(String, String), SliderSpec>> = OnceLock::new();
-    static EMPTY: std::sync::LazyLock<HashMap<(String, String), SliderSpec>> =
-        std::sync::LazyLock::new(HashMap::new);
+    static EMPTY: OnceLock<HashMap<(String, String), SliderSpec>> = OnceLock::new();
+    static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     if let Some(m) = M.get() {
         return m;
     }
-    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
-        return &EMPTY;
-    };
-    let mut out = HashMap::new();
-    parse(&text, &mut out);
-    if out.is_empty() {
-        return &EMPTY;
+    let mut guard = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = M.get() {
+        return m;
     }
-    M.get_or_init(|| out)
+    if guard.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+        return EMPTY.get_or_init(HashMap::new);
+    }
+    *guard = Some(std::time::Instant::now());
+    let mut out = HashMap::new();
+    if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("ReflectionMetadata.xml")) {
+            parse(&text, &mut out);
+        }
+    }
+    if !out.is_empty() {
+        let _ = M.set(out);
+        if let Some(m) = M.get() {
+            return m;
+        }
+    }
+    EMPTY.get_or_init(HashMap::new)
+}
+
+/// Built-in static fallback slider table for core Roblox Studio ranged properties
+/// so Android always gets sliders even without ReflectionMetadata.xml.
+pub fn builtin_slider_spec(class: &str, prop: &str) -> Option<SliderSpec> {
+    let lin = |min: f64, max: f64, ticks: f64| Some(SliderSpec { min, max, ticks, square: false });
+    let sq = |min: f64, max: f64, ticks: f64| Some(SliderSpec { min, max, ticks, square: true });
+    match (class, prop) {
+        ("ColorCorrectionEffect", "Brightness") => lin(-1.0, 1.0, DEFAULT_TICKS),
+        ("Light" | "PointLight" | "SpotLight" | "SurfaceLight", "Brightness") => lin(0.0, 40.0, 40.0),
+        ("Lighting", "Brightness") => lin(0.0, 10.0, 100.0),
+        (_, "Brightness") => lin(0.0, 10.0, DEFAULT_TICKS),
+        (_, "Transparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "Reflectance") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "ClockTime") => lin(0.0, 24.0, 240.0),
+        (_, "ExposureCompensation") => lin(-3.0, 3.0, 60.0),
+        (_, "ShadowSoftness") => lin(0.0, 1.0, 100.0),
+        (_, "EnvironmentDiffuseScale") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "EnvironmentSpecularScale") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "GeographicLatitude") => lin(-90.0, 90.0, 180.0),
+        (_, "Volume") => sq(0.0, 10.0, 1000.0),
+        (_, "PlaybackSpeed") => lin(0.0, 20.0, 200.0),
+        (_, "Density") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "Offset") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "Glare") => lin(0.0, 10.0, 100.0),
+        (_, "Haze") => lin(0.0, 10.0, 100.0),
+        (_, "FieldOfView") => lin(1.0, 120.0, 119.0),
+        (_, "LightInfluence") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "LightEmission") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "Rate") => lin(0.0, 500.0, 100.0),
+        (_, "TimeScale") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "FillTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "OutlineTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "BackgroundTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "TextTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "ImageTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "Thickness") => lin(0.0, 10.0, 100.0),
+        (_, "GroupTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "ScrollBarImageTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "WalkSpeed") => lin(0.0, 100.0, 100.0),
+        (_, "JumpPower") => lin(0.0, 200.0, 200.0),
+        (_, "JumpHeight") => lin(0.0, 50.0, 100.0),
+        (_, "MaxHealth") => lin(0.0, 1000.0, 100.0),
+        (_, "Health") => lin(0.0, 1000.0, 100.0),
+        (_, "HipHeight") => lin(-2.0, 10.0, 120.0),
+        (_, "WaterTransparency") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "WaterReflectance") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "WaterWaveSize") => lin(0.0, 1.0, DEFAULT_TICKS),
+        (_, "WaterWaveSpeed") => lin(0.0, 100.0, 100.0),
+        (_, "GrassLength") => lin(0.1, 1.0, 18.0),
+        _ => None,
+    }
 }
 
 fn parse(text: &str, out: &mut HashMap<(String, String), SliderSpec>) {
@@ -121,12 +187,28 @@ fn parse(text: &str, out: &mut HashMap<(String, String), SliderSpec>) {
 }
 
 /// The slider for `class.prop`, looking through its superclasses (Studio
-/// lists BasePart.Transparency under BasePart).
+/// lists BasePart.Transparency under BasePart), with built-in fallback ranges
+/// when ReflectionMetadata.xml is unavailable (such as on Android).
 pub fn spec_for(class: &str, prop: &str) -> Option<SliderSpec> {
     let map = ranges();
     let db = rustudio_core::doc::db();
-    let desc = db.classes.get(class)?;
-    db.superclasses_iter(desc).find_map(|c| map.get(&(c.name.to_string(), prop.to_string())).copied())
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(spec) = db
+            .superclasses_iter(desc)
+            .find_map(|c| map.get(&(c.name.to_string(), prop.to_string())).copied())
+        {
+            return Some(spec);
+        }
+        if let Some(spec) = db
+            .superclasses_iter(desc)
+            .find_map(|c| builtin_slider_spec(&c.name, prop))
+        {
+            return Some(spec);
+        }
+    } else if let Some(spec) = map.get(&(class.to_string(), prop.to_string())).copied() {
+        return Some(spec);
+    }
+    builtin_slider_spec(class, prop)
 }
 
 /// The slider's track: the handle's centre runs from `min_x` to `max_x`.
@@ -134,27 +216,27 @@ pub fn track(slider: Rect) -> (f32, f32) {
     (slider.min.x + HANDLE_W * 0.5, slider.max.x - HANDLE_W * 0.5)
 }
 
-/// Draws the slider (groove and handle at fraction `t`).
+/// Draws the slider (groove, active fill, and handle at fraction `t`).
 pub fn paint_slider(painter: &egui::Painter, slider: Rect, t: f64) {
+    let pal = crate::studio_ui::theme::current();
     let (a, b) = track(slider);
-    if b <= a || !t.is_finite() {
-        return;
-    }
-    let cx = a + (b - a) * t.clamp(0.0, 1.0) as f32;
+    let cx = a + (b - a) * t as f32;
     let cy = slider.center().y;
-    let groove = Rect::from_min_max(Pos2::new(a, cy), Pos2::new(slider.max.x, cy + 2.0));
-    painter.rect_filled(groove, 0.0, HANDLE);
-    let h = Rect::from_center_size(Pos2::new(cx, cy + 0.5), Vec2::new(HANDLE_W, HANDLE_H));
-    painter.rect_filled(h, 0.0, HANDLE);
-    painter.rect_stroke(h, 0.0, Stroke::new(1.0, HANDLE_EDGE), egui::StrokeKind::Inside);
+    let groove = Rect::from_min_max(Pos2::new(a, cy - 1.5), Pos2::new(b, cy + 1.5));
+    painter.rect_filled(groove, 1.5, pal.slider_track);
+    if cx > a + 0.5 {
+        let filled = Rect::from_min_max(Pos2::new(a, cy - 1.5), Pos2::new(cx, cy + 1.5));
+        painter.rect_filled(filled, 1.5, pal.slider_fill);
+    }
+    let h = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(HANDLE_W, HANDLE_H));
+    let handle_fill = if pal.is_light { pal.panel } else { pal.card_hover };
+    painter.rect_filled(h, 3.0, handle_fill);
+    painter.rect_stroke(h, 3.0, Stroke::new(1.0, pal.border_strong), egui::StrokeKind::Inside);
 }
 
 /// The fraction under the pointer's x on the slider.
 pub fn fraction_at(slider: Rect, x: f32) -> f64 {
     let (a, b) = track(slider);
-    if b <= a + 1e-3 {
-        return 0.0;
-    }
     (((x - a) / (b - a)) as f64).clamp(0.0, 1.0)
 }
 
@@ -189,5 +271,30 @@ mod tests {
         );
         assert_eq!(m[&("BasePart".to_string(), "Transparency".to_string())].ticks, 20.0);
         assert!(m[&("BasePart".to_string(), "Volume".to_string())].square);
+    }
+
+    #[test]
+    fn android_fallback_slider_specs() {
+        let trans = spec_for("Part", "Transparency").expect("BasePart.Transparency slider");
+        assert_eq!((trans.min, trans.max), (0.0, 1.0));
+
+        let clock = spec_for("Lighting", "ClockTime").expect("Lighting.ClockTime slider");
+        assert_eq!((clock.min, clock.max), (0.0, 24.0));
+
+        let vol = spec_for("Sound", "Volume").expect("Sound.Volume slider");
+        assert_eq!((vol.min, vol.max), (0.0, 10.0));
+        assert!(vol.square);
+
+        let fov = spec_for("Camera", "FieldOfView").expect("Camera.FieldOfView slider");
+        assert_eq!((fov.min, fov.max), (1.0, 120.0));
+
+        let walk = spec_for("Humanoid", "WalkSpeed").expect("Humanoid.WalkSpeed slider");
+        assert_eq!((walk.min, walk.max), (0.0, 100.0));
+
+        let grass = spec_for("Terrain", "GrassLength").expect("Terrain.GrassLength slider");
+        assert!((grass.min - 0.1).abs() < 1e-9 && (grass.max - 1.0).abs() < 1e-9);
+
+        let bg = spec_for("Frame", "BackgroundTransparency").expect("GuiObject.BackgroundTransparency slider");
+        assert_eq!((bg.min, bg.max), (0.0, 1.0));
     }
 }

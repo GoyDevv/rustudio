@@ -71,15 +71,13 @@ impl<Tab> DockArea<'_, Tab> {
 
         if ui.input(|i| i.pointer.primary_released()) {
             if let Some((surface, origin, pointer_origin)) = state.floating_drag
-                && let Some(pointer) = ui.ctx().pointer_interact_pos().or(state.last_hover_pos)
+                && let Some(pointer) = ui.ctx().pointer_interact_pos()
                 && self.dock_state.is_surface_valid(surface)
                 && let Some(window) = self.dock_state.get_window_state_mut(surface)
             {
                 window.set_position(origin + (pointer - pointer_origin));
             }
             state.reset_drag();
-        } else if state.floating_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
-            state.floating_drag = None;
         }
 
         let style = self.style.as_ref().unwrap();
@@ -278,6 +276,27 @@ impl<Tab> DockArea<'_, Tab> {
         if surf_index.is_main() {
             self.show_root_surface_inside(ui, tab_viewer, state);
         } else {
+            let modal_open = ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false)
+            });
+            if !modal_open {
+                if let Some(ws) = self.dock_state.get_window_state(surf_index) {
+                    let win_rect = ws.rect();
+                    if win_rect.is_finite() && win_rect.width() > 0.0 && win_rect.height() > 0.0 {
+                        let title_h = self.style.as_ref().map(|s| s.tab_bar.height).unwrap_or(28.0);
+                        let title_rect = Rect::from_min_size(
+                            win_rect.min,
+                            Vec2::new(win_rect.width(), title_h.min(win_rect.height())),
+                        );
+                        ui.ctx().data_mut(|d| {
+                            d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new(
+                                "egui_dock_separator_rects",
+                            ))
+                            .push(title_rect);
+                        });
+                    }
+                }
+            }
             self.show_window_surface(ui, surf_index, tab_viewer, state, fade_style);
         }
     }
@@ -303,12 +322,37 @@ impl<Tab> DockArea<'_, Tab> {
         }
 
         // Then, draw the bodies of each leaves.
+        let modal_open = ui.ctx().data(|d| {
+            d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false)
+        });
+        let tab_bar_h = fade_style
+            .map(|(s, _)| s.tab_bar.height)
+            .or_else(|| self.style.as_ref().map(|s| s.tab_bar.height))
+            .unwrap_or(28.0);
         for node_index in self.dock_state[surf_index].breadth_first_index_iter() {
             let path = NodePath {
                 surface: surf_index,
                 node: node_index,
             };
             if self.dock_state[path].is_leaf() {
+                if (cfg!(target_os = "android") || !surf_index.is_main()) && !modal_open {
+                    if let Ok(leaf) = self.dock_state.leaf(path) {
+                        let no_bar = tab_viewer.no_tab_bar(&leaf.tabs);
+                        let tab_bar_hidden = self.hidable_tab_bars && leaf.tab_bar_hidden;
+                        if !no_bar && !tab_bar_hidden && leaf.rect.is_finite() && leaf.rect.width() > 0.0 && leaf.rect.height() > 0.0 {
+                            let bar_rect = Rect::from_min_size(
+                                leaf.rect.min,
+                                Vec2::new(leaf.rect.width(), tab_bar_h.min(leaf.rect.height())),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new(
+                                    "egui_dock_separator_rects",
+                                ))
+                                .push(bar_rect);
+                            });
+                        }
+                    }
+                }
                 self.show_leaf(ui, state, path, tab_viewer, fade_style);
             }
         }
@@ -429,6 +473,25 @@ impl<Tab> DockArea<'_, Tab> {
                 debug_assert!(!rect.any_nan() && rect.is_finite());
                 let rect = expand_to_pixel(rect, pixels_per_point);
 
+                // Zero-lag pre-layout update for an actively dragged separator.
+                let (primary_down, pointer_pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+                if primary_down {
+                    if let (Some(p), Some((surf, node, start_coord, start_frac))) = (
+                        pointer_pos,
+                        ui.ctx().data(|d| d.get_temp::<(usize, usize, f32, f32)>(egui::Id::new("egui_dock_active_sep"))),
+                    ) {
+                        if surf == path.surface.0 && node == path.node.0 {
+                            let range = rect.max.dim_point - rect.min.dim_point;
+                            if range > 0.0 {
+                                let min = (style.separator.extra / range).min(1.0);
+                                let max = 1.0 - min;
+                                let (min, max) = (min.min(max), max.max(min));
+                                split.fraction = (start_frac + (p.dim_point - start_coord) / range).clamp(min, max);
+                            }
+                        }
+                    }
+                }
+
                 let dim_size = rect.dim_size();
                 let midpoint = if dim_size > 0.0 {
                     rect.min.dim_point + dim_size * split.fraction
@@ -474,9 +537,9 @@ impl<Tab> DockArea<'_, Tab> {
 
         duplicate! {
             [
-                orientation   dim_point  dim_size  other_dim_point  other_dim_size;
-                [Horizontal]  [x]        [width]   [y]              [height];
-                [Vertical]    [y]        [height]  [x]              [width];
+                orientation   dim_point  dim_size;
+                [Horizontal]  [x]        [width];
+                [Vertical]    [y]        [height];
             ]
             if let Node::orientation(split) = &mut self.dock_state[path.surface][path.node] {
                 let rect = split.rect;
@@ -489,34 +552,24 @@ impl<Tab> DockArea<'_, Tab> {
                 let mut expand = Vec2::ZERO;
                 expand.dim_point += style.separator.extra_interact_width / 2.0;
                 let interact_rect = separator.expand2(expand);
+                let modal_open = ui.ctx().data(|d| {
+                    d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false)
+                });
+                if !modal_open {
+                    ui.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new("egui_dock_separator_rects"))
+                            .push(interact_rect);
+                    });
+                }
 
-                let response = ui.allocate_rect(interact_rect, Sense::click_and_drag())
-                    .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]});
-
-                // On touch-widened separators, add a centered 32×52dp drag-only grab notch
-                // (orthogonal to the divider orientation) so the full-height hit strip stays
-                // thin and clear of adjacent panel edge controls (e.g. Explorer chevrons)
-                // while still offering a generous thumb grab handle in the center.
-                let notch_response = if style.separator.extra_interact_width > 0.0 {
-                    const NOTCH_HALF_W: f32 = 16.0;
-                    const NOTCH_HALF_LEN: f32 = 26.0;
-                    let center = separator.center();
-                    let half_len = NOTCH_HALF_LEN.min(separator.other_dim_size() * 0.5);
-                    let mut notch_rect = Rect::from_center_size(center, Vec2::ZERO);
-                    notch_rect.min.dim_point = center.dim_point - NOTCH_HALF_W;
-                    notch_rect.max.dim_point = center.dim_point + NOTCH_HALF_W;
-                    notch_rect.min.other_dim_point = center.other_dim_point - half_len;
-                    notch_rect.max.other_dim_point = center.other_dim_point + half_len;
-                    if notch_rect.is_positive() {
-                        Some(
-                            ui.allocate_rect(notch_rect, Sense::drag())
-                                .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]}),
-                        )
-                    } else {
-                        None
-                    }
+                let (response, pill_drag_delta, pill_dragged) = if cfg!(target_os = "android") && !modal_open {
+                    let edge_resp = ui.allocate_rect(interact_rect, Sense::drag())
+                        .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]});
+                    (edge_resp, Vec2::ZERO, false)
                 } else {
-                    None
+                    let r = ui.allocate_rect(interact_rect, Sense::click_and_drag())
+                        .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]});
+                    (r, Vec2::ZERO, false)
                 };
 
                 let should_respond_to_arrow_keys = ui.input(|i| i.modifiers.command || i.modifiers.shift);
@@ -560,57 +613,63 @@ impl<Tab> DockArea<'_, Tab> {
                     f32::round,
                 );
 
-                let notch_dragged = notch_response.as_ref().is_some_and(|r| r.dragged());
-                let notch_hovered = notch_response.as_ref().is_some_and(|r| r.hovered());
-                let dragged = response.dragged() || notch_dragged;
-                let hovered = response.hovered() || notch_hovered;
-
-                let color = if dragged {
+                let is_dragged = response.dragged() || pill_dragged;
+                let (primary_down, cur_ptr) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+                let mut applied_pre_layout = false;
+                if !primary_down {
+                    ui.ctx().data_mut(|d| {
+                        d.remove_temp::<(usize, usize, f32, f32)>(egui::Id::new("egui_dock_active_sep"));
+                    });
+                } else if is_dragged {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true);
+                        let key = egui::Id::new("egui_dock_active_sep");
+                        match d.get_temp::<(usize, usize, f32, f32)>(key) {
+                            Some((s, n, _, _)) if s == path.surface.0 && n == path.node.0 => {
+                                applied_pre_layout = true;
+                            }
+                            _ => {
+                                if let Some(p) = cur_ptr {
+                                    d.insert_temp(key, (path.surface.0, path.node.0, p.dim_point, split.fraction));
+                                }
+                            }
+                        }
+                    });
+                }
+                let color = if is_dragged {
                     style.separator.color_dragged
-                } else if hovered || response.has_focus() {
+                } else if response.hovered() || response.has_focus() {
                     style.separator.color_hovered
                 } else {
                     style.separator.color_idle
                 };
 
                 ui.painter().rect_filled(separator, CornerRadius::ZERO, color);
-
-                if style.separator.extra_interact_width > 0.0 && separator.other_dim_size() >= 18.0 {
-                    let center = separator.center();
-                    let pill_half_w: f32 = if dragged || hovered { 3.0 } else { 2.5 };
-                    let pill_half_len: f32 = (if dragged || hovered { 16.0_f32 } else { 14.0_f32 })
-                        .min((separator.other_dim_size() - 6.0) * 0.5);
-                    if pill_half_len > 2.0 {
-                        let mut pill = Rect::from_center_size(center, Vec2::ZERO);
-                        pill.min.dim_point = center.dim_point - pill_half_w;
-                        pill.max.dim_point = center.dim_point + pill_half_w;
-                        pill.min.other_dim_point = center.other_dim_point - pill_half_len;
-                        pill.max.other_dim_point = center.other_dim_point + pill_half_len;
-                        let pill_color = if dragged {
-                            style.separator.color_dragged
-                        } else if hovered {
-                            style.separator.color_hovered
-                        } else {
-                            ui.visuals().text_color().gamma_multiply(0.32)
-                        };
-                        ui.painter().rect_filled(pill, CornerRadius::same(3), pill_color);
-                    }
+                if cfg!(target_os = "android") {
+                    let pill_size = if separator.height() >= separator.width() {
+                        Vec2::new(4.0, 36.0_f32.min(separator.height() * 0.4))
+                    } else {
+                        Vec2::new(36.0_f32.min(separator.width() * 0.4), 4.0)
+                    };
+                    let pill = Rect::from_center_size(separator.center(), pill_size);
+                    let pill_col = if is_dragged {
+                        style.separator.color_dragged
+                    } else {
+                        egui::Color32::from_rgb(95, 99, 112)
+                    };
+                    ui.painter().rect_filled(pill, CornerRadius::same(2), pill_col);
                 }
 
                 // Update 'fraction' interaction after drawing separator,
                 // otherwise it may overlap on other separator / bodies when
                 // shrunk fast.
                 let range = rect.max.dim_point - rect.min.dim_point;
-                if range > 0.0 {
+                if range > 0.0 && (!applied_pre_layout || arrow_key_offset.is_some()) {
                     let min = (style.separator.extra / range).min(1.0);
                     let max = 1.0 - min;
                     let (min, max) = (min.min(max), max.max(min));
-                    let drag_delta = if notch_dragged {
-                        notch_response.as_ref().unwrap().drag_delta()
-                    } else {
-                        response.drag_delta()
-                    };
-                    let delta = arrow_key_offset.unwrap_or(drag_delta).dim_point;
+                    let raw_delta = if pill_dragged { pill_drag_delta } else { response.drag_delta() };
+                    let delta = arrow_key_offset.unwrap_or(raw_delta).dim_point;
                     split.fraction = (split.fraction + delta / range).clamp(min, max);
                 }
 

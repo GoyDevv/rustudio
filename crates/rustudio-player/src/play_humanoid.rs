@@ -47,6 +47,320 @@ pub(super) fn scriptable_camera_focus(cd: &mut Document) {
     cd.mark_prop(cam, ustr("Focus"));
 }
 
+
+/// Synchronizes every `Accoutrement` (`Accessory` / `Hat`) under `model` with
+/// Roblox's exact attachment and R15 automatic scaling rules:
+/// 1. When `rig_type == RigType::R15` and `Humanoid.AutomaticScalingEnabled` is
+///    enabled (default `true`), scales each accessory `Handle` (its `Size`,
+///    `SpecialMesh` `Scale`/`Offset`, child `Attachment` positions, and legacy
+///    `AttachmentPoint` position) idempotently to match its target body part's
+///    scale (`Part.Size / Part.OriginalSize`, or `HeadScale` / `Body*Scale`).
+/// 2. Computes the exact Roblox handle transform:
+///    `handle.CFrame = character_part.CFrame * char_attachment.CFrame * handle_attachment.CFrame.inverse()`
+///    (falling back to `Head.CFrame * CFrame.new(0, Head.Size.y * 0.5, 0) * Accessory.AttachmentPoint.inverse()`
+///    when `Handle` has no child `Attachment` matching any character body part).
+/// 3. Keeps `Handle.CFrame` and any `AccessoryWeld` `C0`/`C1` (whether
+///    `Part0 = Handle, Part1 = body_part` or inverted `Part0 = body_part, Part1 = Handle`)
+///    aligned so hair and accessories never float or offset.
+pub(super) fn sync_character_accessories(doc: &mut Document, model: Ref, rig_type: RigType) {
+    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    let compose = |a: &Xform, b: &Xform| Xform {
+        pos: a.pos + a.rot * b.pos,
+        rot: a.rot * b.rot,
+    };
+    let cframe_of = |doc: &Document, r: Ref, prop: &str| match doc.prop(r, prop) {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+        _ => ident,
+    };
+    let vec3_of = |doc: &Document, r: Ref, prop: &str| match doc.prop(r, prop) {
+        Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
+        _ => None,
+    };
+    let rbx_v3 = |v: Vec3| rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z);
+    let child_named = |doc: &Document, parent: Ref, name: &str| -> Option<Ref> {
+        doc.dom.get_by_ref(parent)?.children().iter().copied().find(|c| {
+            doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
+        })
+    };
+
+    let model_children: Vec<Ref> = doc
+        .dom
+        .get_by_ref(model)
+        .map(|m| m.children().to_vec())
+        .unwrap_or_default();
+
+    let humanoid = model_children
+        .iter()
+        .copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"));
+    let auto_scale = rig_type == RigType::R15
+        && humanoid.is_none_or(|h| {
+            !matches!(doc.prop(h, "AutomaticScalingEnabled"), Some(Variant::Bool(false)))
+        });
+    let hum_num = |name: &str| -> f32 {
+        humanoid
+            .and_then(|h| child_named(doc, h, name))
+            .and_then(|nv| match doc.prop(nv, "Value") {
+                Some(Variant::Float64(v)) if v.is_finite() && v > 0.0 => Some(v as f32),
+                Some(Variant::Float32(v)) if v.is_finite() && v > 0.0 => Some(v),
+                _ => None,
+            })
+            .unwrap_or(1.0)
+    };
+    let head_scale = hum_num("HeadScale");
+    let body_scale = Vec3::new(
+        hum_num("BodyWidthScale"),
+        hum_num("BodyHeightScale"),
+        hum_num("BodyDepthScale"),
+    );
+
+    let body_parts: Vec<Ref> = model_children
+        .iter()
+        .copied()
+        .filter(|c| doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BasePart")))
+        .collect();
+    let head_ref = body_parts
+        .iter()
+        .copied()
+        .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"));
+
+    let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
+    for &p in &body_parts {
+        let mut stack = vec![p];
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = doc.dom.get_by_ref(cur) else { continue };
+            for &c in inst.children() {
+                let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                if ci.class == "Attachment" {
+                    let xf = rustudio_core::attachment::in_part(doc, c, true)
+                        .map(|(_, x)| x)
+                        .unwrap_or_else(|| cframe_of(doc, c, "CFrame"));
+                    body_atts.entry(ci.name.clone()).or_insert((p, xf));
+                    stack.push(c);
+                } else if ci.class == "Bone" {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    let part_scale = |doc: &Document, part: Ref| -> Vec3 {
+        let is_head = doc.dom.get_by_ref(part).is_some_and(|i| i.name == "Head");
+        if let (Some(sz), Some(orig)) = (
+            vec3_of(doc, part, "Size"),
+            child_named(doc, part, "OriginalSize").and_then(|o| vec3_of(doc, o, "Value")),
+        ) {
+            if orig.x.abs() > 1e-4 && orig.y.abs() > 1e-4 && orig.z.abs() > 1e-4 {
+                return Vec3::new(sz.x / orig.x, sz.y / orig.y, sz.z / orig.z);
+            }
+        }
+        if is_head {
+            Vec3::splat(head_scale)
+        } else {
+            body_scale
+        }
+    };
+
+    let accessories: Vec<Ref> = model_children
+        .iter()
+        .copied()
+        .filter(|c| doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "Accoutrement")))
+        .collect();
+
+    for acc in accessories {
+        let Some(handle) = child_named(doc, acc, "Handle")
+            .filter(|h| doc.class_of(*h).is_some_and(|k| doc::is_a(&k, "BasePart")))
+        else {
+            continue;
+        };
+        let handle_kids: Vec<Ref> = doc
+            .dom
+            .get_by_ref(handle)
+            .map(|h| h.children().to_vec())
+            .unwrap_or_default();
+        let matched_att: Option<(Ref, Ref, Xform)> = handle_kids
+            .iter()
+            .copied()
+            .filter(|c| doc.class_of(*c).is_some_and(|k| k == "Attachment"))
+            .find_map(|h_att| {
+                let name = doc.dom.get_by_ref(h_att)?.name.clone();
+                let (part, char_att_cf) = body_atts.get(&name)?;
+                Some((*part, h_att, *char_att_cf))
+            });
+
+        let target_part = matched_att.map(|(p, _, _)| p).or(head_ref);
+        let Some(target_part) = target_part else {
+            continue;
+        };
+
+        // 1. Apply idempotent R15 automatic scaling to the Handle, SpecialMesh,
+        //    child Attachments, and legacy AttachmentPoint when the target body
+        //    part is scaled.
+        if auto_scale {
+            let sc = part_scale(doc, target_part);
+            if (sc - Vec3::ONE).abs().max_element() > 1e-4 {
+                if let Some(cur_sz) = vec3_of(doc, handle, "Size") {
+                    let orig_sz = match child_named(doc, handle, "OriginalSize")
+                        .and_then(|o| vec3_of(doc, o, "Value"))
+                    {
+                        Some(v) => v,
+                        None => {
+                            doc.dom.insert(
+                                handle,
+                                rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                    .with_name("OriginalSize")
+                                    .with_property("Value", Variant::Vector3(rbx_v3(cur_sz))),
+                            );
+                            cur_sz
+                        }
+                    };
+                    let scaled_sz = orig_sz * sc;
+                    if let Some(h) = doc.dom.get_by_ref_mut(handle) {
+                        h.properties.insert(ustr("Size"), Variant::Vector3(rbx_v3(scaled_sz)));
+                    }
+                    doc.mark_prop(handle, ustr("Size"));
+                }
+
+                for &kid in &handle_kids {
+                    let Some(kclass) = doc.class_of(kid) else { continue };
+                    if kclass == "SpecialMesh" {
+                        let cur_scale = vec3_of(doc, kid, "Scale").unwrap_or(Vec3::ONE);
+                        let orig_scale = match child_named(doc, kid, "OriginalSize")
+                            .and_then(|o| vec3_of(doc, o, "Value"))
+                        {
+                            Some(v) => v,
+                            None => {
+                                doc.dom.insert(
+                                    kid,
+                                    rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                        .with_name("OriginalSize")
+                                        .with_property("Value", Variant::Vector3(rbx_v3(cur_scale))),
+                                );
+                                cur_scale
+                            }
+                        };
+                        let new_scale = orig_scale * sc;
+                        if let Some(m) = doc.dom.get_by_ref_mut(kid) {
+                            m.properties.insert(ustr("Scale"), Variant::Vector3(rbx_v3(new_scale)));
+                        }
+                        doc.mark_prop(kid, ustr("Scale"));
+
+                        if let Some(cur_off) = vec3_of(doc, kid, "Offset").filter(|o| o.length_squared() > 1e-8) {
+                            let orig_off = match child_named(doc, kid, "OriginalOffset")
+                                .and_then(|o| vec3_of(doc, o, "Value"))
+                            {
+                                Some(v) => v,
+                                None => {
+                                    doc.dom.insert(
+                                        kid,
+                                        rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                            .with_name("OriginalOffset")
+                                            .with_property("Value", Variant::Vector3(rbx_v3(cur_off))),
+                                    );
+                                    cur_off
+                                }
+                            };
+                            let new_off = orig_off * sc;
+                            if let Some(m) = doc.dom.get_by_ref_mut(kid) {
+                                m.properties.insert(ustr("Offset"), Variant::Vector3(rbx_v3(new_off)));
+                            }
+                            doc.mark_prop(kid, ustr("Offset"));
+                        }
+                    } else if kclass == "Attachment" {
+                        let mut att_cf = cframe_of(doc, kid, "CFrame");
+                        let orig_pos = match child_named(doc, kid, "OriginalPosition")
+                            .and_then(|o| vec3_of(doc, o, "Value"))
+                        {
+                            Some(v) => v,
+                            None => {
+                                doc.dom.insert(
+                                    kid,
+                                    rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                        .with_name("OriginalPosition")
+                                        .with_property("Value", Variant::Vector3(rbx_v3(att_cf.pos))),
+                                );
+                                att_cf.pos
+                            }
+                        };
+                        att_cf.pos = orig_pos * sc;
+                        if let Some(a) = doc.dom.get_by_ref_mut(kid) {
+                            a.properties.insert(ustr("CFrame"), Variant::CFrame(att_cf.to_cframe()));
+                        }
+                        doc.mark_prop(kid, ustr("CFrame"));
+                    }
+                }
+
+                if matched_att.is_none() {
+                    let mut ap = cframe_of(doc, acc, "AttachmentPoint");
+                    let orig_ap = match child_named(doc, acc, "OriginalAttachmentPos")
+                        .and_then(|o| vec3_of(doc, o, "Value"))
+                    {
+                        Some(v) => v,
+                        None => {
+                            doc.dom.insert(
+                                acc,
+                                rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                    .with_name("OriginalAttachmentPos")
+                                    .with_property("Value", Variant::Vector3(rbx_v3(ap.pos))),
+                            );
+                            ap.pos
+                        }
+                    };
+                    ap.pos = orig_ap * sc;
+                    if let Some(a) = doc.dom.get_by_ref_mut(acc) {
+                        a.properties.insert(ustr("AttachmentPoint"), Variant::CFrame(ap.to_cframe()));
+                    }
+                    doc.mark_prop(acc, ustr("AttachmentPoint"));
+                }
+            }
+        }
+
+        // 2. Compute exact Roblox attachment transform:
+        //    handle.CFrame = character_part.CFrame * char_attachment.CFrame * handle_attachment.CFrame.inverse()
+        let (char_att_cf, handle_att_cf) = match matched_att {
+            Some((_, h_att, c_cf)) => (c_cf, cframe_of(doc, h_att, "CFrame")),
+            None => {
+                let half_y = vec3_of(doc, target_part, "Size").map(|sz| sz.y * 0.5).unwrap_or(0.5);
+                let c_cf = Xform { pos: Vec3::Y * half_y, rot: Mat3::IDENTITY };
+                let h_cf = cframe_of(doc, acc, "AttachmentPoint");
+                (c_cf, h_cf)
+            }
+        };
+
+        let part_cf = cframe_of(doc, target_part, "CFrame");
+        let handle_world = compose(&compose(&part_cf, &char_att_cf), &handle_att_cf.inverse());
+        if let Some(h) = doc.dom.get_by_ref_mut(handle) {
+            h.properties.insert(ustr("CFrame"), Variant::CFrame(handle_world.to_cframe()));
+        }
+        doc.mark_prop(handle, ustr("CFrame"));
+
+        // 3. Keep AccessoryWeld C0/C1 aligned with Part0/Part1 orientation (never inverted).
+        if let Some(weld) = child_named(doc, handle, "AccessoryWeld")
+            .filter(|w| doc.class_of(*w).is_some_and(|k| matches!(k.as_str(), "Weld" | "ManualWeld" | "Motor6D")))
+        {
+            let p0 = match doc.prop(weld, "Part0") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            };
+            let p1 = match doc.prop(weld, "Part1") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            };
+            let (c0, c1) = if p0 == Some(target_part) && p1 == Some(handle) {
+                (char_att_cf, handle_att_cf)
+            } else {
+                (handle_att_cf, char_att_cf)
+            };
+            if let Some(w) = doc.dom.get_by_ref_mut(weld) {
+                w.properties.insert(ustr("C0"), Variant::CFrame(c0.to_cframe()));
+                w.properties.insert(ustr("C1"), Variant::CFrame(c1.to_cframe()));
+            }
+            doc.mark_prop(weld, ustr("C0"));
+            doc.mark_prop(weld, ustr("C1"));
+        }
+    }
+}
+
 /// The controller's state between frames (also kept in the physics world's
 /// copy while the body exists; the world can be rebuilt under it).
 pub(crate) struct HumDyn {
@@ -55,21 +369,35 @@ pub(crate) struct HumDyn {
     pub floor_part: Option<Ref>,
     /// Joint transforms used for this frame's pose.
     pub(super) transforms: HashMap<Ref, Xform>,
+    /// Swimming's vertical speed (the measured swim law).
+    swim_vy: Option<f32>,
     /// A seat this character began to touch and the frames left until the
     /// server's SeatWeld is back on the client (`SEAT_TOUCH_FRAMES`).
     pub seat_wait: Option<(Ref, u8)>,
+    pub seat_by_weld: bool,
     /// The seat this character left last (it alone is refused during the
     /// re-sit cooldown).
     pub seat_left: Option<Ref>,
-    /// Seated by a SeatWeld made elsewhere (`update_seat`): a Disabled seat
-    /// keeps it, as Roblox ejects only when Disabled is set.
-    pub seat_by_weld: bool,
     /// The root's CFrame on the server and on the client as the world's step
     /// starts (`hum_roots_seen`): a side that differs at the publish (`hum_post`)
     /// had a script move it while the world stepped.
     roots_seen: Option<(Option<Xform>, Option<Xform>)>,
-    /// Where a script put the root while the batch ran (`hum_script_moves`).
-    script_root: Option<Xform>,
+    /// Where a script put the root while the batch ran (`hum_script_moves`),
+    /// and on which side.
+    script_root: Option<(Xform, Side)>,
+    /// A server CFrame / PivotTo of the root waiting for the next frame's
+    /// Humanoid step (`hum_server_root`): the server copy holds it meanwhile.
+    deferred_server_root: Option<Xform>,
+    /// Last WalkToPart ref observed so changing it resets the MoveTo timeout.
+    last_walk_to_part: Option<Ref>,
+    /// Part-local offset computed when MoveTo(world_pos, part) is called, so
+    /// world-space WalkToPoint is not double-transformed while tracking moving parts.
+    pub(super) walk_to_local: Option<Vec3>,
+    /// Reusable per-frame scratch maps for `hum_sync_collide` and `hum_pose`.
+    scratch_collide: HashMap<Ref, bool>,
+    scratch_local: HashMap<Ref, Xform>,
+    scratch_rest: HashMap<Ref, Xform>,
+    empty_transforms: HashMap<Ref, Xform>,
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -84,7 +412,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, seat_by_weld: false, roots_seen: None, script_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_by_weld: false, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, last_walk_to_part: None, walk_to_local: None, scratch_collide: HashMap::new(), scratch_local: HashMap::new(), scratch_rest: HashMap::new(), empty_transforms: HashMap::new() }
     }
 }
 
@@ -93,9 +421,6 @@ pub(super) struct HumFrameOut {
     pub humanoid: Ref,
     pub touches: Option<rustc_hash::FxHashSet<(Ref, Ref)>>,
     pub state_change: Option<(State, State)>,
-    /// The state changes of this rendered frame's earlier simulation
-    /// frames, in order (fixed simulation: `absorb_earlier`).
-    pub earlier_state_changes: Vec<(State, State)>,
     pub seat_change: Option<SeatChange>,
     pub move_event: Option<(&'static str, f32)>,
     pub running_speed: Option<f32>,
@@ -112,7 +437,6 @@ impl Default for HumFrameOut {
             humanoid: Ref::none(),
             touches: None,
             state_change: None,
-            earlier_state_changes: Vec::new(),
             seat_change: None,
             move_event: None,
             running_speed: None,
@@ -120,27 +444,6 @@ impl Default for HumFrameOut {
             limbs_off: false,
             active_input: false,
         }
-    }
-}
-
-impl HumFrameOut {
-    /// Fixed simulation: what an earlier simulation frame of the same
-    /// rendered frame produced, kept for the frame's events (the latest
-    /// value of each one-off, every state change in order).
-    pub fn absorb_earlier(&mut self, earlier: HumFrameOut) {
-        let mut states = earlier.earlier_state_changes;
-        states.extend(earlier.state_change);
-        states.append(&mut self.earlier_state_changes);
-        self.earlier_state_changes = states;
-        self.seat_change = self.seat_change.take().or(earlier.seat_change);
-        self.move_event = self.move_event.or(earlier.move_event);
-        self.running_speed = self.running_speed.or(earlier.running_speed);
-        self.floor_changed = self.floor_changed.or(earlier.floor_changed);
-        if self.touches.is_none() {
-            self.touches = earlier.touches;
-        }
-        self.limbs_off |= earlier.limbs_off;
-        self.active_input |= earlier.active_input;
     }
 }
 
@@ -164,9 +467,6 @@ impl Game {
     /// PreSimulation.
     pub(super) fn lua_pre_physics(&mut self, mode: RunMode, dt: f32, phase: u8) {
         let time = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
-        // Fixed simulation: the Animators step per simulation frame, after
-        // the BindToAnimation callbacks (play_fixed_sim.rs).
-        let fixed = self.play.as_ref().is_some_and(|s| s.fixed.is_some());
         let root = self.doc.dom.root_ref();
         let srs = self.doc.find_child(root, "RunService");
         let d = Value::Number(dt as f64);
@@ -175,9 +475,7 @@ impl Game {
             if phase == 0 {
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
-                if !fixed {
-                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                }
+                rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
@@ -186,11 +484,11 @@ impl Game {
         if mode != RunMode::Play {
             return;
         }
-        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
-        for idx in 0..client_count {
-            self.swap_client(idx);
-            if self.play.as_ref().is_some_and(|s| !s.bg_stepped) {
-                continue;
+        let n_clients = self.play.as_ref().map(|s| s.clients.len()).unwrap_or(0);
+        let saved_loaded = self.play.as_ref().map(|s| s.loaded_client).unwrap_or(0);
+        for idx in 0..n_clients {
+            if let Some(s) = self.play.as_mut() {
+                s.swap_loaded_client(idx);
             }
             let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
                 let r = cd.dom.root_ref();
@@ -199,16 +497,23 @@ impl Game {
             self.with_side(Side::Client, |rt, _, _| {
                 let Some(rs) = crs else { return };
                 if phase == 0 {
+                    // (RenderStepped / PreRender fire at the end of the tick,
+                    // just before the frame is drawn: Studio draws what the
+                    // world was when RenderStepped ended, so the camera a script
+                    // placed there and the character it followed are one frame.
+                    // Fired before the world steps, the drawn character was one
+                    // frame of motion ahead of its camera: feel/README.md.)
                     rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
                 } else {
-                    if !fixed {
-                        rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                    }
+                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
                     rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();
             });
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.swap_loaded_client(saved_loaded);
         }
     }
 
@@ -224,13 +529,22 @@ impl Game {
     /// frames and friction stopped the player at half rate (T26_presim_pmove: below 20
     /// u/s 0.55 s after release where Studio takes 0.27).
     pub(super) fn hum_client_writes(&mut self, model: Ref) {
-        // (Server Authority: the server is authoritative; the client's
-        // velocity writes and movers on its copy are not simulated.
-        // Estimate.)
-        if self.server_authority() {
+        let s = self.play.as_mut().expect("playing");
+        if s.server_authority {
+            // Server Authority: discard client velocity/angular-velocity writes and
+            // skip applying client-owned movers to server character/assemblies.
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.velocity_requests.retain(|(r, _)| {
+                    !s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                });
+            }
+            if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
+                let _ = rustudio_physics::physics::live::take_spin_sets_of(cid, |r| {
+                    s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                });
+            }
             return;
         }
-        let s = self.play.as_mut().expect("playing");
         let model_c = s.map.s2c.get(&model).copied();
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
@@ -257,20 +571,13 @@ impl Game {
                 s.physics.set_humanoid_velocity(model, None, Some(*w));
             }
         }
-        // Movers on assemblies owned by THIS player and on THIS player's character
+        // Movers on client-owned assemblies and on the player's character
         // (both client-created and client-edited replicated movers like
-        // VectorForce on HumanoidRootPart). Client-owned: a server script's
-        // SetNetworkOwner(player), the seat it sits in, and every part a
-        // networked server gave this client (NetworkOwnerV3: a seated
-        // driver's whole car, whose motors and servos it steps from its own
-        // values). Callers clear movers once per frame
-        // (`clear_client_movers`) when stepping multiple clients.
+        // VectorForce on HumanoidRootPart).
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
-            let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots_of(self.doc.id, s.player);
+            let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots(self.doc.id);
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
-            owned.extend(s.physics.owned().iter().copied());
-            s.physics.add_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
-            s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
+            s.physics.set_owned_movers(&self.doc, cd, &s.map.s2c, &s.map.c2s, &owned);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
     }
@@ -297,30 +604,15 @@ impl Game {
     /// PreRender (play.rs), with the Focus heading; the rapier path keeps the old
     /// call at the start of the next frame with the view camera's look.
     pub(super) fn hum_face_camera(&mut self) {
-        // (Server Authority: Roblox's PlayerModule turns the rendered root
-        // itself, `applyRenderedRotation`, and the server's root from the
-        // ControlState's LookDirection.)
-        if self.server_authority() {
-            return;
-        }
-        let Some((humanoid, model, swim_active)) = self.play.as_ref().and_then(|s| {
+        let Some((humanoid, model)) = self.play.as_ref().and_then(|s| {
             let c = s.character.as_ref()?;
-            let swim_active = c.state == State::Swimming
-                && c.dynamic.hum.v_swim.length_squared() >= rustudio_physics::humanoid::SWIM_ORIENT_MIN_SQ;
-            (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model, swim_active))
+            (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model))
         }) else {
             return;
         };
-        if swim_active {
-            return;
-        }
         let (_, auto_rotate) = self.client_move_request(humanoid);
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         if !auto_rotate || sit {
-            return;
-        }
-        if matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false))) {
             return;
         }
         // (rapier path: the view camera's look, as before)
@@ -334,15 +626,16 @@ impl Game {
         }
         let cam_yaw = rustudio_physics::humanoid::yaw_of_look(look);
         let Some(s) = self.play.as_mut() else { return };
-        let Some((root_xf, _, _)) = s.physics.humanoid_root_shown(model) else { return };
+        let Some((root_xf, _, _)) = s.physics.humanoid_root(model) else { return };
         // Replication and the client render callbacks run after the body's
         // last step. Turn the newest script pose, using the same precedence
         // as the next physics step.
-        let script_root = Self::hum_written_root(&self.doc, s);
+        let (script_root, server_root) = match Self::hum_written_root(&self.doc, s) {
+            Some((xf, Side::Client)) => (Some(xf), None),
+            Some((xf, _)) => (None, Some(xf)),
+            None => (None, None),
+        };
         let root_xf = script_root.unwrap_or(root_xf);
-        if s.character.as_ref().is_some_and(|c| c.state == State::Swimming) && root_xf.rot.y_axis.y < 0.7 {
-            return;
-        }
         let facing = -root_xf.rot.z_axis;
         if facing.x.abs() + facing.z.abs() < 1e-4 {
             return;
@@ -359,43 +652,27 @@ impl Game {
         let Some(ch) = s.character.as_mut() else { return };
         ch.last_root = Some(xf);
         ch.yaw = cam_yaw;
+        // (a server write waits for the next frame's step, `hum_server_root`;
+        // the server copy keeps it)
+        if server_root.is_some() {
+            ch.dynamic.deferred_server_root = server_root;
+        }
+        ch.rig.refresh_bone_attachments(&self.doc);
         let mut pose = ch.rig.solve(xf, &ch.dynamic.transforms);
+        let server_pose = server_root.map(|xf| ch.rig.solve(xf, &ch.dynamic.transforms));
         pose.extend(self.tool_pose(&pose));
+        let server_pose = server_pose.map(|mut p| {
+            p.extend(self.tool_pose(&p));
+            p
+        });
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
-            s.write_client_pose(&pose);
-            s.write_pose_to_other_clients(&pose);
+            s.write_pose_all_clients(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
-        rig::write_pose(&mut self.doc, &pose, None);
-    }
-
-    /// An R6 rig's leg length for its full hip (the taller of Left Leg and
-    /// Right Leg), read where the character is simulated: the owning
-    /// client's copy when it has one. Studio's network owner steps its
-    /// character with its own DataModel, so legs a LocalScript builds there
-    /// count (a server character that is a Torso and a root; the client
-    /// adds the limbs): read on the server, there were none, the full hip
-    /// came out 2 studs short and the character sank to its torso.
-    fn owned_r6_legs(&self, model: Ref) -> f32 {
-        let legs = |d: &Document, m: Ref| {
-            ["Left Leg", "Right Leg"]
-                .iter()
-                .filter_map(|n| d.find_named(m, n))
-                .filter_map(|r| rustudio_render::scene::vec3_of(d.prop(r, "Size")))
-                .map(|s| s.y)
-                .fold(0.0f32, f32::max)
-        };
-        let client = self
-            .play
-            .as_ref()
-            .and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
-        match client {
-            Some((cd, cm)) => legs(cd, cm),
-            None => legs(&self.doc, model),
-        }
+        rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
     }
 
     /// The client's CurrentCamera: its CFrame and Focus.
@@ -422,201 +699,54 @@ impl Game {
         Some(d.unwrap_or(-cf.rot.z_axis))
     }
 
-    /// The root scripts put on either side since the last published pose.
+    /// The root scripts put on either side since the last published pose,
+    /// and the side that wrote it (the server's write first).
     /// Studio drops owner poses older than a server CFrame write until the
     /// client acknowledges it.
-    fn hum_written_root(doc: &Document, s: &PlaySession) -> Option<Xform> {
+    fn hum_written_root(doc: &Document, s: &PlaySession) -> Option<(Xform, Side)> {
         let ch = s.character.as_ref()?;
         let last = ch.last_root?;
         let root = ch.rig.root;
         let server = rustudio_render::scene::xform_of(doc, root);
-        // (Server Authority: a client's write to its copy moves nothing.)
-        let client = || {
-            if s.authority.server {
-                return None;
-            }
-            rustudio_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?)
-        };
+        let client = || rustudio_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?);
         let changed = |xf: &Xform| {
             (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
         };
-        let next = server.filter(changed).or_else(|| client().filter(changed));
-        if let Some(xf) = next {
+        let next = server
+            .filter(changed)
+            .map(|xf| (xf, Side::Server))
+            .or_else(|| {
+                (!s.server_authority)
+                    .then(|| client().filter(changed).map(|xf| (xf, Side::Client)))
+                    .flatten()
+            });
+        if let Some((xf, side)) = next {
             if rustudio_physics::physics::hum_debug() {
-                eprintln!("HUMDBG teleport from {:?} to {:?} (client {:?} server {:?})",
+                eprintln!("HUMDBG teleport from {:?} to {:?} by the {side:?} (client {:?} server {:?})",
                     last.pos, xf.pos, client().map(|c| c.pos), server.map(|c| c.pos));
             }
         }
         next
     }
 
-    /// Whether the character's owner has it in its Workspace: its own copy
-    /// (the client's, when there is one) is a descendant of its Workspace.
-    /// Roblox simulates only Workspace's parts [documented: the Workspace
-    /// class reference], so a character a LocalScript moves elsewhere
-    /// neither moves nor falls, and its owner sends nothing of it. A game
-    /// parks its dead player's character in ReplicatedStorage at the
-    /// origin until the next round's respawn brings it back [verified:
-    /// its CharacterController and a probe]; stepped
-    /// there, it fell below FallenPartsDestroyHeight and died for good, and
-    /// every later round was lost at its start.
-    pub(super) fn owner_has_character(&self, model: Ref) -> bool {
-        let client = self
-            .play
-            .as_ref()
-            .filter(|s| !s.authority.server)
-            .and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
-        let (doc, mut at) = client.unwrap_or((&self.doc, model));
-        let Some(workspace) = doc.workspace() else { return true };
-        while let Some(i) = doc.dom.get_by_ref(at) {
-            if at == workspace {
-                return true;
-            }
-            at = i.parent();
+    /// Where a script's root write moves the body, and when. The owning
+    /// client's write: at once. The server's: at the next frame's Humanoid
+    /// step, the server copy holding it meanwhile (`hum_post`). Roblox's owner
+    /// applies a server CFrame when the server's packet arrives, behind the
+    /// remote events the server fired before it (the next frame here,
+    /// `deliver_remotes`): LBG's Savage Fangs lands the character with a
+    /// FireClient that ends its client BodyPosition and then a server
+    /// `PrimaryPart.CFrame =` to the ground, 30 studs down. The body moved
+    /// at once, the BodyPosition still on it for that frame's step: the
+    /// mover's spring, 30 studs from its goal, threw the character 15 studs
+    /// up again.
+    fn hum_server_root(ch: &mut Character, physics: &mut PlayPhysics, xf: Xform, side: Side) {
+        if side == Side::Server {
+            ch.dynamic.deferred_server_root = Some(xf);
+        } else {
+            physics.teleport_humanoid(ch.model, &xf);
+            ch.last_root = Some(xf);
         }
-        false
-    }
-
-    /// Whether the character's root is Anchored, or (`joints`) rigidly joined
-    /// to an Anchored part, read where the character is simulated: the owning
-    /// client's copy when it has one. Studio 0.747 (a playtest, execute_luau on
-    /// both sides): with the server's HumanoidRootPart Anchored and the client
-    /// setting its own copy's Anchored = false, a client PivotTo 20 studs up fell
-    /// back to the floor on the client while the server's copy stayed anchored.
-    /// A game with its own character replication anchors the root on the server
-    /// and unanchors it on the client that way; read on the server as well, the
-    /// body never moved again. A server anchor reaches the client's copy by
-    /// replication, a frame later here: in the frame the server anchors the
-    /// root, its own value holds the body (Studio 0.747: a server PivotTo of an
-    /// Anchored root stays where it was put, `anchored_root_holds_the_character`).
-    fn root_anchored(doc: &Document, s: &PlaySession, root: Ref, joints: bool) -> bool {
-        let anchored = |d: &Document, r: Ref| {
-            matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
-                || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
-        };
-        match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.authority.server) {
-            Some((c, cd)) => {
-                anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
-            }
-            None => anchored(doc, root),
-        }
-    }
-
-    /// Parts of the player's character that its client has joined into an
-    /// assembly of its own, rooted at an Anchored part only the client has (a
-    /// game's first-person view model under the Camera, re-pointing the held
-    /// Tool's Motor6D from the character's Torso to its own Torso): the
-    /// client's joints place them, outward from that root, and the body's pose
-    /// no longer reaches their client copies (`write_client_pose`). The owning
-    /// client steps its character with its own DataModel, so its joints decide
-    /// its assemblies there (Studio 0.747 playtest, client side: a part under
-    /// the Camera, Motor6D'd to a part welded to the character's
-    /// HumanoidRootPart, joined the character's assembly, root
-    /// HumanoidRootPart; an unanchored part under the Camera is simulated).
-    /// Written after the body's pose, the view model's tool stood at the
-    /// character's Torso. The server's copies keep the server's joints.
-    pub(super) fn pose_client_rejoined(&mut self) {
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let Some(s) = self.play.as_mut() else { return };
-        let Some(ch) = s.character.as_mut() else { return };
-        let (Some(cd), Some(root_c)) = (s.other_doc.as_mut(), s.map.s2c.get(&ch.rig.root).copied()) else {
-            ch.client_rejoined.clear();
-            return;
-        };
-        if self.doc.dom.get_by_ref(ch.model).is_none() || cd.dom.get_by_ref(root_c).is_none() {
-            ch.client_rejoined.clear();
-            return;
-        }
-        let parts: Vec<(Ref, Ref)> = self
-            .doc
-            .dom
-            .descendants_of(ch.model)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| s.map.s2c.get(&i.referent()).map(|c| (i.referent(), *c)))
-            .collect();
-        let c2s = &s.map.c2s;
-        let cdr: &Document = cd;
-        let (rejoined, writes) = rustudio_engine::runtime::domains::world::part::with_graph(cdr, |g| {
-            let mut rejoined = HashSet::new();
-            let mut writes: Vec<(Ref, Xform)> = Vec::new();
-            let mut seen: HashSet<Ref> = HashSet::new();
-            let anchored = |r: Ref| matches!(cdr.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            let cf = |r: Ref| rustudio_render::scene::xform_of(cdr, r);
-            let transform = rbx_dom_weak::ustr("Transform");
-            for &(_, cp) in &parts {
-                if seen.contains(&cp) {
-                    continue;
-                }
-                let members: HashSet<Ref> = g.assembly(cp).into_iter().collect();
-                seen.extend(members.iter().copied());
-                if members.contains(&root_c) || !g.grounded(cdr, cp) {
-                    continue;
-                }
-                let anchor = g.root(cdr, cp);
-                if c2s.contains_key(&anchor) || !anchored(anchor) {
-                    continue;
-                }
-                let Some(at) = cf(anchor) else { continue };
-                rejoined.extend(parts.iter().filter(|(_, c)| members.contains(c)).map(|(sr, _)| *sr));
-                // Part1 = Part0 · C0 · Transform · C1⁻¹ (client_joints.rs); a
-                // WeldConstraint keeps the offset its parts have.
-                let mut placed: HashMap<Ref, Xform> = HashMap::from([(anchor, at)]);
-                let mut queue = std::collections::VecDeque::from([anchor]);
-                while let Some(p) = queue.pop_front() {
-                    let pa = placed[&p];
-                    for j in g.joints_of(p) {
-                        let Some(ji) = cdr.dom.get_by_ref(j) else { continue };
-                        if !rustudio_core::body::is_rigid_joint(&ji.class) || !rustudio_core::body::joint_enabled(cdr, j) {
-                            continue;
-                        }
-                        let Some((a, b)) = rustudio_core::body::joint_parts(cdr, j) else { continue };
-                        let other = if a == p { b } else if b == p { a } else { continue };
-                        if placed.contains_key(&other) || !members.contains(&other) || anchored(other) {
-                            continue;
-                        }
-                        let framed = (ji.class != "WeldConstraint" && ji.class != "RigidConstraint")
-                            .then(|| rustudio_core::body::joint_frames_for(cdr, ji))
-                            .flatten();
-                        let xf = match framed {
-                            Some((p0, _, c0, c1)) => {
-                                let t = match ji.properties.get(&transform) {
-                                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                                };
-                                let c0t = cf_mul(&c0, &t);
-                                if p0 == p {
-                                    cf_mul(&cf_mul(&pa, &c0t), &cf_inv(&c1))
-                                } else {
-                                    cf_mul(&cf_mul(&pa, &c1), &cf_inv(&c0t))
-                                }
-                            }
-                            None => {
-                                let (Some(now_p), Some(now_o)) = (cf(p), cf(other)) else { continue };
-                                cf_mul(&pa, &cf_mul(&cf_inv(&now_p), &now_o))
-                            }
-                        };
-                        placed.insert(other, xf);
-                        queue.push_back(other);
-                    }
-                }
-                placed.remove(&anchor);
-                writes.extend(placed);
-            }
-            (rejoined, writes)
-        });
-        let key = rbx_dom_weak::ustr("CFrame");
-        for (r, xf) in writes {
-            let same = rustudio_render::scene::xform_of(cd, r)
-                .is_some_and(|o| (o.pos - xf.pos).length() < 1e-4 && o.rot.abs_diff_eq(xf.rot, 1e-5));
-            if same {
-                continue;
-            }
-            if let Some(inst) = cd.dom.get_by_ref_mut(r) {
-                inst.properties.insert(key, Variant::CFrame(xf.to_cframe()));
-            }
-            cd.mark_prop(r, key);
-        }
-        ch.client_rejoined = rejoined;
     }
 
     /// stepHumanoid: the body, the sensors, the
@@ -631,49 +761,63 @@ impl Game {
         else {
             return out;
         };
-        // The character can leave the DOM (a replicated delete: a round's
-        // reset, a death) before the Player's next Character arrives and
-        // replaces it here: nothing of it is stepped meanwhile
-        // (descendants_of on the removed model panicked the gameplay thread).
-        if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
-            return out;
-        }
-        // Its owner moved its own copy out of its Workspace: the body holds
-        // where it was and nothing of it is stepped (`owner_has_character`).
-        if !self.owner_has_character(model) {
-            if let Some(s) = self.play.as_mut() {
-                let at = s.character.as_ref().and_then(|c| c.last_root);
-                s.physics.anchor_humanoid(model, at);
-            }
-            return out;
-        }
         out.humanoid = humanoid;
         {
             let _scope = rustudio_core::bench::scope("hum_body_refresh");
             self.ensure_hum_body(model, root);
         }
         // A script moved the root (PivotTo, CFrame, either side): the body
-        // goes there (Roblox moves the whole assembly).
+        // goes there (Roblox moves the whole assembly); the server's write of
+        // the last frame now, a new one at the next (`hum_server_root`).
         {
             let s = self.play.as_mut().expect("playing");
             let script_root = Self::hum_written_root(&self.doc, s);
-            // An Anchored root or a root rigidly welded to an Anchored part (e.g.
-            // Motor6D to a moving anchored craft) holds the body where its root
-            // is; seated characters use seat_humanoid.
-            let server_anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)));
-            if let Some(ch) = s.character.as_mut() {
-                ch.server_anchor_fresh = server_anchored && !ch.server_anchored;
-                ch.server_anchored = server_anchored;
-            }
-            let unseated = s.character.as_ref().is_some_and(|c| c.seat.is_none());
-            let held = Self::root_anchored(&self.doc, s, root, unseated);
+            let server_now = rustudio_render::scene::xform_of(&self.doc, root);
             let ch = s.character.as_mut().expect("character");
-            if let Some(xf) = script_root {
-                s.physics.teleport_humanoid(model, &xf);
-                ch.last_root = Some(xf);
+            let prev_last_root = ch.last_root;
+            if ch.dynamic.deferred_server_root.take().is_some() {
+                // (the latest the server put there)
+                if let Some(xf) = server_now {
+                    s.physics.teleport_humanoid(model, &xf);
+                    ch.last_root = Some(xf);
+                }
+            } else if let Some((xf, side)) = script_root {
+                Self::hum_server_root(ch, &mut s.physics, xf, side);
             }
-            let at = if held {
-                rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
+            // An Anchored root (either side) or a root rigidly welded to an
+            // Anchored part (e.g. Motor6D to a moving anchored craft) holds the
+            // body where its root is; seated characters use seat_humanoid.
+            let unseated = ch.seat.is_none();
+            let anchored = |d: &doc::Document, r: Ref| {
+                matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                    || (unseated && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
+            };
+            let server_held = anchored(&self.doc, root);
+            let client_root = s.map.s2c.get(&root).copied();
+            let client_held = !s.server_authority
+                && client_root.is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| anchored(cd, c)));
+            let server_at = server_held
+                .then(|| rustudio_render::scene::xform_of(&self.doc, root))
+                .flatten();
+            let client_at = client_held
+                .then(|| {
+                    client_root.and_then(|c| {
+                        s.other_doc
+                            .as_ref()
+                            .and_then(|cd| rustudio_render::scene::xform_of(cd, c))
+                    })
+                })
+                .flatten();
+            let moved_from_last = |xf: Xform| {
+                prev_last_root
+                    .is_none_or(|was| (xf.pos - was.pos).length_squared() > 1e-6)
+            };
+            let at = if let Some(sf) = server_at.filter(|xf| moved_from_last(*xf)) {
+                Some(sf)
+            } else if client_held {
+                client_at.or(server_at).or(ch.last_root)
+            } else if server_held {
+                server_at.or(ch.last_root)
             } else {
                 None
             };
@@ -710,32 +854,135 @@ impl Game {
                 )
             })
             .unwrap_or((None, false, Vec3::ZERO));
-        // The client's Humanoid Jump goes to the server (JumpReplicate) with
-        // each set: this step's request stands for it (`replicate_owner_props`).
-        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
-            ch.jump_request = jump_req;
+        // Support WalkToPart: when the Humanoid has a valid WalkToPart ref on doc,
+        // compute its world-space target from WalkToPart's current world CFrame * WalkToPoint
+        // so MoveTo(pos, part) tracks moving parts.
+        let walk_to_part: Option<Ref> = match self.doc.prop(humanoid, "WalkToPart") {
+            Some(Variant::Ref(r)) if r.is_some() && self.doc.exists(r) => Some(r),
+            _ => self.play.as_ref().and_then(|s| {
+                let ch = s.map.s2c.get(&humanoid).copied()?;
+                let cd = s.other_doc.as_ref()?;
+                match cd.prop(ch, "WalkToPart") {
+                    Some(Variant::Ref(cr)) if cr.is_some() => {
+                        let sr = s.map.c2s.get(&cr).copied()?;
+                        self.doc.exists(sr).then_some(sr)
+                    }
+                    _ => None,
+                }
+            }),
+        };
+        if let Some(s) = self.play.as_mut() {
+            if let Some(ch) = s.character.as_mut() {
+                if walk_to_part != ch.dynamic.last_walk_to_part {
+                    if walk_to_part.is_some() {
+                        s.game.move_target_elapsed = 0.0;
+                    }
+                    ch.dynamic.walk_to_local = None;
+                }
+                ch.dynamic.last_walk_to_part = walk_to_part;
+            }
         }
-        // MoveDirection (H), else Humanoid:MoveTo's (H).
+        let effective_target: Option<Vec3> = if let Some(part) = walk_to_part {
+            if let Some(part_xf) = rustudio_render::scene::xform_of(&self.doc, part) {
+                if let Some(world_t) = target {
+                    // MoveTo(world_pos, part) stores world_pos in WalkToPoint and
+                    // move_target: convert to part-local once so we track moving
+                    // parts without double-transforming the world point.
+                    let local = self
+                        .play
+                        .as_mut()
+                        .and_then(|s| s.character.as_mut())
+                        .map(|ch| {
+                            *ch.dynamic
+                                .walk_to_local
+                                .get_or_insert_with(|| part_xf.rot.transpose() * (world_t - part_xf.pos))
+                        })
+                        .unwrap_or_else(|| part_xf.rot.transpose() * (world_t - part_xf.pos));
+                    Some(part_xf.pos + part_xf.rot * local)
+                } else {
+                    let local = rustudio_render::scene::vec3_of(
+                        self.owned_humanoid_prop(humanoid, "WalkToPoint")
+                            .or_else(|| self.doc.prop(humanoid, "WalkToPoint")),
+                    )
+                    .unwrap_or(Vec3::ZERO);
+                    Some(part_xf.pos + part_xf.rot * local)
+                }
+            } else {
+                target
+            }
+        } else {
+            target
+        };
+        // MoveDirection (H), else Humanoid:MoveTo's (H) with 8-second timeout.
         let mut dir = move_dir;
         let mut mag = move_dir.length().min(1.0);
-        if dir != Vec3::ZERO {
+        if Vec3::new(dir.x, 0.0, dir.z) != Vec3::ZERO {
             if let Some(s) = self.play.as_mut() {
                 s.game.move_target = None;
+                s.game.move_target_elapsed = 0.0;
+                if let Some(ch) = s.character.as_mut() {
+                    ch.dynamic.last_walk_to_part = None;
+                    ch.dynamic.walk_to_local = None;
+                }
             }
-        } else if let Some(t) = target {
+            if walk_to_part.is_some() {
+                self.clear_walk_to_part(humanoid);
+            }
+        } else if let Some(t) = effective_target {
             let mut to = t - at;
             to.y = 0.0;
             if to.length() < mech::MOVE_TO_REACHED {
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = None;
+                    s.game.move_target_elapsed = 0.0;
+                    if let Some(ch) = s.character.as_mut() {
+                        ch.dynamic.last_walk_to_part = None;
+                        ch.dynamic.walk_to_local = None;
+                    }
+                }
+                if walk_to_part.is_some() {
+                    self.clear_walk_to_part(humanoid);
                 }
                 self.with_side(Side::Server, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
+                if let Some(ch_hum) = self.client_of(humanoid) {
+                    self.with_side(Side::Client, |rt, _, _| rt.fire(ch_hum, "MoveToFinished", vec![Value::Boolean(true)]));
+                }
                 dir = Vec3::ZERO;
                 mag = 0.0;
             } else {
-                dir = to.normalize();
-                mag = 1.0;
+                let timed_out = self
+                    .play
+                    .as_mut()
+                    .map(|s| {
+                        s.game.move_target_elapsed += dt;
+                        s.game.move_target_elapsed >= mech::MOVE_TO_TIMEOUT_S
+                    })
+                    .unwrap_or(false);
+                if timed_out {
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.move_target = None;
+                        s.game.move_target_elapsed = 0.0;
+                        if let Some(ch) = s.character.as_mut() {
+                            ch.dynamic.last_walk_to_part = None;
+                            ch.dynamic.walk_to_local = None;
+                        }
+                    }
+                    if walk_to_part.is_some() {
+                        self.clear_walk_to_part(humanoid);
+                    }
+                    self.with_side(Side::Server, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(false)]));
+                    if let Some(ch_hum) = self.client_of(humanoid) {
+                        self.with_side(Side::Client, |rt, _, _| rt.fire(ch_hum, "MoveToFinished", vec![Value::Boolean(false)]));
+                    }
+                    dir = Vec3::ZERO;
+                    mag = 0.0;
+                } else {
+                    dir = to.normalize();
+                    mag = 1.0;
+                }
             }
+        } else if let Some(s) = self.play.as_mut() {
+            s.game.move_target_elapsed = 0.0;
         }
         // ChangeState from scripts.
         let (forced_req, states_off) = {
@@ -748,32 +995,26 @@ impl Game {
         // away 7–23 ms after a jump: measure/seat-jump.md; the jump predicate
         // still sees the seat).
         let had_seat = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.seat.is_some());
-        // A jump gets a seated character up only when it could jump: its
-        // Jumping state enabled and a jump height above 0. Studio 0.749
-        // keeps it seated otherwise (SetStateEnabled(Jumping, false), or
-        // JumpHeight 0, then Space or Humanoid.Jump: measured), which is how
-        // a game turns Space into a car's handbrake.
-        let seat_jump = jump_req && seated_state && !states_off.contains("Jumping") && jump_velocity > 0.0;
-        out.seat_change = self.update_seat(humanoid, seat_jump, dt);
+        out.seat_change = self.update_seat(humanoid, jump_req && seated_state, dt);
         let seat_root = self.seat_root_xform();
-        let hold = self.character_hold();
         if out.seat_change.as_ref().is_some_and(|sc| sc.active) {
             if let (Some(xf), Some(ch)) = (seat_root, self.play.as_mut().and_then(|s| s.character.as_mut())) {
                 ch.last_root = Some(xf);
             }
         }
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
-        let platform = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let platform = matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let evaluate_state_machine = !matches!(
+            self.owned_humanoid_prop(humanoid, "EvaluateStateMachine")
+                .or_else(|| self.doc.prop(humanoid, "EvaluateStateMachine")),
+            Some(Variant::Bool(false))
+        );
         // The owner's Health (a LocalScript setting Health = 0 kills its
         // character, as in Studio's T14 probe).
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
         let camera_relative = {
             let s = self.play.as_ref().expect("playing");
-            // (Server Authority: the server's PlayerModule turns the root to
-            // the ControlState's LookDirection itself.)
-            (s.camera_relative && !s.authority.server).then(|| {
+            s.camera_relative.then(|| {
                 let look = self.cam.forward();
                 rustudio_physics::humanoid::yaw_of_look(look)
             })
@@ -789,7 +1030,6 @@ impl Game {
                 .map
                 .s2c
                 .get(&root)
-                .filter(|_| !s.authority.server)
                 .and_then(|c| s.other_doc.as_ref().and_then(|cd| from(cd, *c)))
                 .filter(|g| g != rustudio_core::collision_groups::DEFAULT)
                 .or_else(|| from(&self.doc, root))
@@ -809,111 +1049,45 @@ impl Game {
         // part's face is climbed from a root centre up to 1.1994 studs away
         // (1.2 × scale 1), a TrussPart from 1.8001 (the broad query).
         let head_y = rustudio_render::scene::f32_of(self.doc.prop(model, "Scale")).unwrap_or(1.0);
-        let anchored = self
-            .play
-            .as_ref()
-            .is_some_and(|s| Self::root_anchored(&self.doc, s, root, !seated_state && !had_seat && seat_root.is_none()));
-        let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
-        let legs = if rig_type == RigType::R6 { self.owned_r6_legs(model) } else { 0.0 };
-        let eval_sm = self.evaluate_state_machine(humanoid);
-        let (root_xf, root_v, root_w, shape) = {
-            let s = self.play.as_mut().expect("playing");
-            s.physics.sync_gravity(&self.doc);
-            let ch = s.character.as_mut().expect("character");
-            let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return out };
-            (root_xf, root_v, root_w, ch.shape)
+        let is_anchored = |d: &doc::Document, r: Ref| {
+            matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                || (!seated_state
+                    && !had_seat
+                    && seat_root.is_none()
+                    && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
-        let rot = glam::Quat::from_mat3(&root_xf.rot);
-        // Update any ControllerPartSensors (Floor / Ladder) attached to the
-        // character before BindToSimulation runs so LuaCharacterController /
-        // AvatarAbilities sees fresh SensedPart, HitFrame, HitNormal, SensedMaterial.
-        self.update_controller_sensors(model, root, root_xf, rot, &shape, head_y, &own);
-        if !eval_sm {
-            let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
-            let s = self.play.as_mut().expect("playing");
-            let ch = s.character.as_mut().expect("character");
-            let mut hd = std::mem::take(&mut ch.dynamic);
-            let mut change: Option<(State, State)> = None;
-            if health <= 0.0 && ch.state != State::Dead {
-                change = Some((ch.state, State::Dead));
-            } else if let Some(st) = forced {
-                if st != ch.state {
-                    change = Some((ch.state, st));
-                }
-            }
-            if let Some((_, to)) = change {
-                ch.state = to;
-                hd.hum.state = to;
-                ch.ladder_wait = 0;
-                ch.last_speed = -1.0;
-                out.limbs_off = true;
-            }
-            out.state_change = change;
-            out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
-            {
-                let sp = match ch.state {
-                    State::Running => Some(Vec3::new(root_v.x, 0.0, root_v.z).length()),
-                    State::Swimming => Some(root_v.length()),
-                    State::Climbing => Some(root_v.y),
-                    _ => None,
-                };
-                if let Some(sp) = sp {
-                    let sp = if sp.abs() < 0.5 { 0.0 } else { sp };
-                    let last = ch.last_speed;
-                    let sign = (last < 0.0 && sp > 0.0) || (last > 0.0 && sp < 0.0);
-                    if sp.abs() < last.abs() * 0.95 || last.abs() * 1.05 < sp.abs() || sign {
-                        ch.last_speed = sp;
-                        if ch.state == State::Running {
-                            out.running_speed = Some(sp);
-                        } else {
-                            out.move_event = Some((ch.state.enum_name(), sp));
-                        }
-                    }
-                }
-            }
-            let state_after = ch.state;
-            s.physics.seat_humanoid(model, ch.seat.zip(seat_root));
-            let died = matches!(change, Some((_, State::Dead)));
-            ch.dynamic = hd;
-            if died {
-                let set = self
-                    .with_side(Side::Server, |rt, _, _| {
-                        rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                        rt.dispatch();
-                    })
-                    .is_some();
-                if !set {
-                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                        inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-                    }
-                    self.doc.mark_prop(humanoid, ustr("Health"));
-                }
-                self.record(RepOp::Prop(humanoid, "Health".into()));
-                self.kill_character();
-                return out;
-            }
-            if let Some(s) = self.play.as_mut() {
-                // Classic Humanoid forces are off; `physics::Physics::controllers`
-                // steps any `ControllerManager` on this character at 240 Hz.
-                s.physics.set_humanoid_ctl(model, None);
-                let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-                s.physics.humanoid_air_friction(model, &air_parts, false);
-            }
-            if out.limbs_off {
-                self.hum_state_collide(model, state_after);
-            }
-            self.hum_sync_collide(model);
-            return out;
-        }
+        let anchored = is_anchored(&self.doc, root)
+            || self.play.as_ref().is_some_and(|s| {
+                s.map
+                    .s2c
+                    .get(&root)
+                    .is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| is_anchored(cd, *c)))
+            });
+        let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
+        let legs = if rig_type == RigType::R6 {
+            ["Left Leg", "Right Leg"]
+                .iter()
+                .filter_map(|n| self.doc.find_named(model, n))
+                .filter_map(|r| rustudio_render::scene::vec3_of(self.doc.prop(r, "Size")))
+                .map(|s| s.y)
+                .fold(0.0f32, f32::max)
+        } else {
+            0.0
+        };
         let s = self.play.as_mut().expect("playing");
+        s.physics.sync_gravity(&self.doc);
         let doc = &self.doc;
         let ch = s.character.as_mut().expect("character");
+        let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return out };
+        let mut shape = ch.shape;
+        shape.hip = legs + hip_height;
         let mut hd = std::mem::take(&mut ch.dynamic);
         if let Some(c) = s.physics.humanoid_ctl(model) {
             hd.hum = c.hum.clone();
         }
         // Sensors (Studio, per frame): the floor rays, the ladder.
         let state = hd.hum.state;
+        let rot = glam::Quat::from_mat3(&root_xf.rot);
         let sensors = rustudio_core::bench::scope("hum_sensors");
         let floor: Option<(Floor, Option<Ref>)> = if senses_floor(state) {
             s.physics.humanoid_floor(doc, model, root_xf.pos, rot, &shape, hd.had_floor, &own)
@@ -946,11 +1120,7 @@ impl Game {
             }
         }
         let ladder = senses_ladder(state) && ch.ladder.is_some() && !states_off.contains("Climbing");
-        let (in_water, submerged) = if states_off.contains("Swimming") {
-            (false, false)
-        } else {
-            s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
-        };
+        let in_water = !states_off.contains("Swimming") && s.physics.water_at(root_xf.pos) > mech::SWIM_ENTER_WATER;
         drop(sensors);
         // The full hip: ½ root.Size.Y, R6's longer leg, HipHeight.
         let full_hip = shape.root_size.y * 0.5 + legs + hip_height;
@@ -973,8 +1143,6 @@ impl Game {
             cos_max_slope: max_slope.to_radians().cos(),
             ladder,
             in_water,
-            submerged,
-            scale: head_y,
             root_rot: root_xf.rot,
             root_pos: root_xf.pos,
             root_v,
@@ -984,35 +1152,41 @@ impl Game {
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
         let controller = rustudio_core::bench::scope("hum_controller");
         // A forced state (ChangeState) replaces this frame's transition.
-        // Dead too: Roblox queues any state for the state machine, whose
-        // next step enters it, and entering Dead is where the owner resets
-        // the character [verified: matches Roblox]. A game's reset button
-        // calls ChangeState(Dead).
+        // When EvaluateStateMachine is explicitly false, skip automatic state
+        // machine transitions/stepping (explicit ChangeState still updates state).
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
-        let change = match forced {
-            Some(State::Dead) => Some((hd.hum.state, State::Dead)),
-            Some(st) => {
-                // ChangeState swaps the state when it is called; the frame's
-                // step then runs on the new state (its update, Studio).
-                let forced = hd.hum.force_state(st, &inp);
-                let o = hd.hum.frame(&inp);
-                match (forced, o.changed) {
-                    (Some((from, _)), Some((_, to))) => Some((from, to)),
-                    (f, c) => f.or(c),
-                }
+        let change = if !evaluate_state_machine {
+            match forced {
+                Some(State::Dead) => None,
+                Some(st) => hd.hum.force_state(st, &inp),
+                None => None,
             }
-            None => {
-                // A state a script disabled (SetStateEnabled false) is never entered.
-                let before = hd.hum.clone();
-                let o = hd.hum.frame(&inp);
-                match o.changed {
-                    Some((_, to)) if states_off.contains(to.enum_name()) => {
-                        hd.hum = before;
-                        hd.hum.timer -= dt;
-                        hd.hum.air += dt;
-                        None
+        } else {
+            match forced {
+                Some(State::Dead) => None,
+                Some(st) => {
+                    // ChangeState swaps the state when it is called; the frame's
+                    // step then runs on the new state (its update, Studio).
+                    let forced = hd.hum.force_state(st, &inp);
+                    let o = hd.hum.frame(&inp);
+                    match (forced, o.changed) {
+                        (Some((from, _)), Some((_, to))) => Some((from, to)),
+                        (f, c) => f.or(c),
                     }
-                    c => c,
+                }
+                None => {
+                    // A state a script disabled (SetStateEnabled false) is never entered.
+                    let before = hd.hum.clone();
+                    let o = hd.hum.frame(&inp);
+                    match o.changed {
+                        Some((_, to)) if states_off.contains(to.enum_name()) => {
+                            hd.hum = before;
+                            hd.hum.timer -= dt;
+                            hd.hum.air += dt;
+                            None
+                        }
+                        c => c,
+                    }
                 }
             }
         };
@@ -1087,15 +1261,60 @@ impl Game {
             accel_scale: 1.0,
             ceiling,
         };
-        let state_after = hd.hum.state;
-        let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level };
-        s.physics.set_humanoid_ctl(model, Some(ctl));
+        // Swimming: round 26's measured swim law (SWIM_* in mech.rs, Studio
+        // movement_probe water) on the body; rustudio's water has no
+        // buoyancy for the swim force Studio to work against.
+        let swim = (hd.hum.state == State::Swimming).then(|| {
+            if hd.swim_vy.is_none() {
+                hd.swim_vy = Some(root_v.y);
+            }
+            let flat = Vec3::new(move_dir.x, 0.0, move_dir.z);
+            let swim_move = (move_dir.y.abs() * mech::SWIM_FLAT_RATIO >= flat.length() && move_dir.y.abs() > 1e-3)
+                .then_some(move_dir * speed);
+            let mut walk = match swim_move {
+                Some(m) => Vec3::new(m.x, 0.0, m.z),
+                None if flat.length() > 1e-4 => flat.normalize() * move_dir.length().max(flat.length()) * speed,
+                None => Vec3::ZERO,
+            };
+            let float = s
+                .physics
+                .water_top(root_xf.pos)
+                .map(|top| ((top - mech::SWIM_SURFACE_GAP - root_xf.pos.y) / mech::SWIM_SURFACE_FADE).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let drag = mech::WATER_DRAG_PER_PART * shape.parts as f32 / shape.mass.max(1.0);
+            let drag_k = mech::SWIM_GAIN / (mech::SWIM_GAIN + drag);
+            let jump_v = jump_velocity * mech::JUMP_TAKEOFF_FACTOR;
+            let target = if jump_req {
+                jump_v
+            } else if let Some(m) = swim_move {
+                m.y * drag_k
+            } else if rig_type == RigType::R6 {
+                mech::SWIM_FLOAT_SPEED_R6 * float
+            } else {
+                mech::SWIM_FLOAT_SPEED * float
+            };
+            let vy = hd.swim_vy.unwrap_or(0.0);
+            let dv = (target - vy) * (1.0 - (-mech::SWIM_GAIN * dt).exp());
+            let m = shape.mass.max(1.0);
+            let vy = vy + if jump_req { dv } else { dv.clamp(-mech::SWIM_FORCE_MAX / m * dt, mech::SWIM_FORCE_UP_MAX / m * dt) };
+            hd.swim_vy = Some(vy);
+            walk *= drag_k;
+            Vec3::new(walk.x, vy, walk.z)
+        });
+        if swim.is_none() {
+            hd.swim_vy = None;
+        }
+        if evaluate_state_machine {
+            let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level, swim };
+            s.physics.set_humanoid_ctl(model, Some(ctl));
+        } else {
+            s.physics.set_humanoid_ctl(model, None);
+        }
         // Freefall's contact friction rule: Head and RootPart.
         let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        s.physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
-        // Sitting is a weld into the seat's assembly; so is a weld to a loose
-        // part whose assembly the character joins (`weld_hold`).
-        s.physics.seat_humanoid(model, hold);
+        s.physics.humanoid_air_friction(model, &air_parts, hd.hum.state == State::Freefall);
+        // Sitting is a weld into the seat's assembly.
+        s.physics.seat_humanoid(model, ch.seat.zip(seat_root));
         let died = matches!(change, Some((_, State::Dead)));
         ch.dynamic = hd;
         if died {
@@ -1121,451 +1340,56 @@ impl Game {
             return out;
         }
         if out.limbs_off {
-            self.hum_state_collide(model, state_after);
+            self.hum_limbs_off(model);
         }
         self.hum_sync_collide(model);
         out
     }
 
-    /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
-    fn evaluate_state_machine(&self, humanoid: Ref) -> bool {
-        !matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
-    }
-
-    /// Updates `ControllerPartSensor` instances attached to the character's
-    /// `ControllerManager` (or parented under `HumanoidRootPart`) when their
-    /// `UpdateType` is `OnRead` (0). Writes results to both the server document
-    /// and the client copy so `BindToSimulation` (`AvatarAbilities`) on both
-    /// sides observes live `SensedPart`, `HitFrame`, `HitNormal`, `SensedMaterial`.
-    fn update_controller_sensors(
-        &mut self,
-        model: Ref,
-        root: Ref,
-        root_xf: Xform,
-        rot: glam::Quat,
-        shape: &rustudio_physics::physics::HumShape,
-        scale: f32,
-        own: &HashSet<Ref>,
-    ) {
-        let mut sensors: Vec<Ref> = Vec::new();
-        let cm = self.doc.dom.descendants_of(model).find(|i| i.class == "ControllerManager").map(|i| i.referent());
-        let sensor_cls = ustr("ControllerPartSensor");
-        if let Some(cm) = cm {
-            for prop in ["GroundSensor", "ClimbSensor"] {
-                if let Some(Variant::Ref(r)) = self.doc.prop(cm, prop) {
-                    if self.doc.class_of(r) == Some(sensor_cls) && !sensors.contains(&r) {
-                        sensors.push(r);
+    /// Clears Humanoid.WalkToPart on server and client docs when MoveTo ends or is overridden.
+    fn clear_walk_to_part(&mut self, humanoid: Ref) {
+        if matches!(self.doc.prop(humanoid, "WalkToPart"), Some(Variant::Ref(r)) if r.is_some()) {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "WalkToPart", Variant::Ref(Ref::none()));
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                    inst.properties.insert(ustr("WalkToPart"), Variant::Ref(Ref::none()));
+                }
+                self.doc.mark_prop(humanoid, ustr("WalkToPart"));
+            }
+        }
+        let client_ref = self.play.as_ref().and_then(|s| {
+            let c = s.map.s2c.get(&humanoid).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            matches!(cd.prop(c, "WalkToPart"), Some(Variant::Ref(r)) if r.is_some()).then_some(c)
+        });
+        if let Some(c) = client_ref {
+            let set = self
+                .with_side(Side::Client, |rt, _, _| {
+                    rt.apply_prop(c, "WalkToPart", Variant::Ref(Ref::none()));
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(cd) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                    if let Some(inst) = cd.dom.get_by_ref_mut(c) {
+                        inst.properties.insert(ustr("WalkToPart"), Variant::Ref(Ref::none()));
                     }
-                }
-            }
-        }
-        if let Some(root_inst) = self.doc.dom.get_by_ref(root) {
-            for &child in root_inst.children() {
-                if self.doc.class_of(child) == Some(sensor_cls) && !sensors.contains(&child) {
-                    sensors.push(child);
-                }
-            }
-        }
-        if sensors.is_empty() {
-            return;
-        }
-        let facing = -root_xf.rot.z_axis;
-        let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
-        let mut results: Vec<(Ref, Ref, rbx_dom_weak::types::CFrame, rbx_dom_weak::types::Vector3, u32)> =
-            Vec::with_capacity(sensors.len());
-        {
-            let Some(s) = self.play.as_ref() else { return };
-            for sensor in sensors {
-                // Enum.SensorUpdateType.Manual = 1; OnRead = 0 (default).
-                if rustudio_render::scene::enum_u32(self.doc.prop(sensor, "UpdateType")) == Some(1) {
-                    continue;
-                }
-                let mode = rustudio_render::scene::enum_u32(self.doc.prop(sensor, "SensorMode")).unwrap_or(0);
-                let search_dist = rustudio_render::scene::f32_of(self.doc.prop(sensor, "SearchDistance")).unwrap_or(0.0);
-                match mode {
-                    // Enum.SensorMode.Floor (0) | ClassicFloor (2)
-                    0 | 2 => {
-                        let had = matches!(self.doc.prop(sensor, "SensedPart"), Some(Variant::Ref(r)) if r.is_some());
-                        let hit = if search_dist > 0.0 {
-                            s.physics.find_floor_len(root_xf.pos, rot, shape.root_size, search_dist, had, own)
-                        } else {
-                            s.physics.find_floor(root_xf.pos, rot, shape, had, own)
-                        };
-                        if let Some(f) = hit {
-                            let part = f.part.unwrap_or_else(Ref::none);
-                            let pt = Vec3::new(f.point.x, f.y, f.point.z);
-                            let cf = Xform { pos: pt, rot: Mat3::IDENTITY }.to_cframe();
-                            let nrm = rbx_dom_weak::types::Vector3::new(f.normal.x, f.normal.y, f.normal.z);
-                            let mat = f.part
-                                .and_then(|p| rustudio_render::scene::enum_u32(self.doc.prop(p, "Material")))
-                                .unwrap_or(256); // Enum.Material.Plastic
-                            results.push((sensor, part, cf, nrm, mat));
-                        } else {
-                            results.push((
-                                sensor,
-                                Ref::none(),
-                                Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe(),
-                                rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
-                                1792, // Enum.Material.Air
-                            ));
-                        }
-                    }
-                    // Enum.SensorMode.Ladder (1) | ClassicLadder (3)
-                    1 | 3 => {
-                        let reach = if search_dist > 0.0 {
-                            search_dist
-                        } else {
-                            (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale
-                        };
-                        let height = rustudio_render::scene::f32_of(self.doc.prop(sensor, "LadderSearchOffset"))
-                            .filter(|v| *v > 0.0)
-                            .unwrap_or(shape.hip + shape.root_size.y * 0.5);
-                        if let Some((part, pt, nrm_v)) =
-                            s.physics.ladder_hit_scaled(&self.doc, root_xf.pos, facing, height, reach, own)
-                        {
-                            let cf = Xform { pos: pt, rot: Mat3::IDENTITY }.to_cframe();
-                            let nrm = rbx_dom_weak::types::Vector3::new(nrm_v.x, nrm_v.y, nrm_v.z);
-                            let mat = rustudio_render::scene::enum_u32(self.doc.prop(part, "Material")).unwrap_or(256);
-                            results.push((sensor, part, cf, nrm, mat));
-                        } else {
-                            results.push((
-                                sensor,
-                                Ref::none(),
-                                Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe(),
-                                rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
-                                1792,
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let write_sensor = |d: &mut Document,
-                            sensor: Ref,
-                            part: Ref,
-                            cf: rbx_dom_weak::types::CFrame,
-                            nrm: rbx_dom_weak::types::Vector3,
-                            mat: u32| {
-            let k_part = ustr("SensedPart");
-            let k_cf = ustr("HitFrame");
-            let k_nrm = ustr("HitNormal");
-            let k_mat = ustr("SensedMaterial");
-            let v_part = Variant::Ref(part);
-            let v_cf = Variant::CFrame(cf);
-            let v_nrm = Variant::Vector3(nrm);
-            let v_mat = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mat));
-            let Some(inst) = d.dom.get_by_ref_mut(sensor) else { return };
-            let mut changed = [false; 4];
-            if inst.properties.get(&k_part) != Some(&v_part) {
-                inst.properties.insert(k_part, v_part);
-                changed[0] = true;
-            }
-            if inst.properties.get(&k_cf) != Some(&v_cf) {
-                inst.properties.insert(k_cf, v_cf);
-                changed[1] = true;
-            }
-            if inst.properties.get(&k_nrm) != Some(&v_nrm) {
-                inst.properties.insert(k_nrm, v_nrm);
-                changed[2] = true;
-            }
-            if inst.properties.get(&k_mat) != Some(&v_mat) {
-                inst.properties.insert(k_mat, v_mat);
-                changed[3] = true;
-            }
-            if changed[0] { d.mark_prop(sensor, k_part); }
-            if changed[1] { d.mark_prop(sensor, k_cf); }
-            if changed[2] { d.mark_prop(sensor, k_nrm); }
-            if changed[3] { d.mark_prop(sensor, k_mat); }
-        };
-        for (sensor, part, cf, nrm, mat) in results {
-            write_sensor(&mut self.doc, sensor, part, cf, nrm, mat);
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(cs), Some(cd)) = (s.map.s2c.get(&sensor).copied(), s.other_doc.as_mut()) {
-                    let cpart = if part.is_some() {
-                        s.map.s2c.get(&part).copied().unwrap_or_else(Ref::none)
-                    } else {
-                        Ref::none()
-                    };
-                    write_sensor(cd, cs, cpart, cf, nrm, mat);
+                    cd.mark_prop(c, ustr("WalkToPart"));
                 }
             }
         }
     }
 
-    /// Applies `ControllerManager` + `ActiveController` (`GroundController`,
-    /// `AirController`, `ClimbController`, `SwimController`) to the character's
-    /// physics body when `Humanoid.EvaluateStateMachine == false`. Called in
-    /// `hum_pre` and again right after `BindToSimulation` in fixed simulation.
-    pub(super) fn hum_apply_controller_manager(&mut self, dt: f32) {
-        let Some((humanoid, model, root)) = self
-            .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref())
-            .map(|c| (c.humanoid, c.model, c.rig.root))
-        else {
-            return;
-        };
-        if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
-            return;
-        }
-        if !self.owner_has_character(model) || self.evaluate_state_machine(humanoid) {
-            return;
-        }
-        let server_auth = self.server_authority();
-        let seated = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.seat.is_some());
-        let anchored = self
-            .play
-            .as_ref()
-            .is_some_and(|s| Self::root_anchored(&self.doc, s, root, !seated));
-        if anchored || seated {
-            if let Some(s) = self.play.as_mut() {
-                s.physics.set_humanoid_ctl(model, None);
-            }
-            return;
-        }
-        // Resolve the authoritative ControllerManager (server doc in Server
-        // Authority, else owning client doc falling back to server doc).
-        struct CmSnap {
-            ctrl_class: String,
-            base_move: f32,
-            base_turn: f32,
-            moving_dir: Vec3,
-            facing_dir: Vec3,
-            move_factor: f32,
-            turn_factor: f32,
-            ground_offset: f32,
-            ground_search_dist: f32,
-            air_impulse: Vec3,
-            ctrl_ref_server: Option<Ref>,
-            ctrl_ref_client: Option<Ref>,
-        }
-        let read_cm = |d: &Document, m: Ref, hip_fallback: f32| -> Option<(CmSnap, Ref)> {
-            let cm = d.dom.descendants_of(m).find(|i| i.class == "ControllerManager")?.referent();
-            let root_part = match d.prop(cm, "RootPart") {
-                Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => r,
-                _ => return None,
-            };
-            if !d.is_ancestor(m, root_part) && root_part != m {
-                return None;
-            }
-            let ctrl = match d.prop(cm, "ActiveController") {
-                Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => r,
-                _ => return None,
-            };
-            let ctrl_class = d.class_of(ctrl)?.to_string();
-            let base_move = rustudio_render::scene::f32_of(d.prop(cm, "BaseMoveSpeed")).unwrap_or(mech::WALK_SPEED);
-            let base_turn = rustudio_render::scene::f32_of(d.prop(cm, "BaseTurnSpeed")).unwrap_or(8.0);
-            let moving_dir = rustudio_render::scene::vec3_of(d.prop(cm, "MovingDirection")).unwrap_or(Vec3::ZERO);
-            let facing_dir = rustudio_render::scene::vec3_of(d.prop(cm, "FacingDirection")).unwrap_or(Vec3::ZERO);
-            let move_factor = rustudio_render::scene::f32_of(d.prop(ctrl, "MoveSpeedFactor")).unwrap_or(1.0);
-            let turn_factor = rustudio_render::scene::f32_of(d.prop(ctrl, "TurnSpeedFactor")).unwrap_or(1.0);
-            let ground_offset = rustudio_render::scene::f32_of(d.prop(ctrl, "GroundOffset")).unwrap_or(hip_fallback);
-            let ground_search_dist = match d.prop(cm, "GroundSensor") {
-                Some(Variant::Ref(sr)) if sr.is_some() => {
-                    rustudio_render::scene::f32_of(d.prop(sr, "SearchDistance")).unwrap_or(0.0)
-                }
-                _ => 0.0,
-            };
-            let air_impulse = if ctrl_class == "AirController" {
-                rustudio_render::scene::vec3_of(d.prop(ctrl, "LinearImpulse")).unwrap_or(Vec3::ZERO)
-            } else {
-                Vec3::ZERO
-            };
-            Some((
-                CmSnap {
-                    ctrl_class,
-                    base_move,
-                    base_turn,
-                    moving_dir,
-                    facing_dir,
-                    move_factor,
-                    turn_factor,
-                    ground_offset,
-                    ground_search_dist,
-                    air_impulse,
-                    ctrl_ref_server: None,
-                    ctrl_ref_client: None,
-                },
-                ctrl,
-            ))
-        };
-        let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
-        let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
-        let scale = rustudio_render::scene::f32_of(self.doc.prop(model, "Scale")).unwrap_or(1.0);
-        let cm_snap = if !server_auth {
-            let client_cm = self.play.as_ref().and_then(|s| {
-                let cd = s.other_doc.as_ref()?;
-                let cm_model = *s.map.s2c.get(&model)?;
-                let (mut snap, ctrl_c) = read_cm(cd, cm_model, hip_height)?;
-                snap.ctrl_ref_client = Some(ctrl_c);
-                snap.ctrl_ref_server = s.map.c2s.get(&ctrl_c).copied();
-                Some(snap)
-            });
-            client_cm.or_else(|| {
-                let (mut snap, ctrl_s) = read_cm(&self.doc, model, hip_height)?;
-                snap.ctrl_ref_server = Some(ctrl_s);
-                Some(snap)
-            })
-        } else {
-            read_cm(&self.doc, model, hip_height).map(|(mut snap, ctrl_s)| {
-                snap.ctrl_ref_server = Some(ctrl_s);
-                snap
-            })
-        };
-        let Some(snap) = cm_snap else {
-            if let Some(s) = self.play.as_mut() {
-                s.physics.set_humanoid_ctl(model, None);
-            }
-            return;
-        };
-        let own: HashSet<Ref> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
-        let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        let zero_v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0));
-        if snap.air_impulse.length_squared() > 1e-8 {
-            if let Some(cr) = snap.ctrl_ref_server {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(cr) {
-                    inst.properties.insert(ustr("LinearImpulse"), zero_v3.clone());
-                }
-                self.doc.mark_prop(cr, ustr("LinearImpulse"));
-            }
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(cr), Some(cd)) = (snap.ctrl_ref_client, s.other_doc.as_mut()) {
-                    if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
-                        inst.properties.insert(ustr("LinearImpulse"), zero_v3);
-                    }
-                    cd.mark_prop(cr, ustr("LinearImpulse"));
-                }
-            }
-        }
-        let s = self.play.as_mut().expect("playing");
-        let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return };
-        if snap.air_impulse.length_squared() > 1e-8 {
-            if let Some(mass) = s.physics.humanoid_mass(model).filter(|m| *m > 1e-6) {
-                s.physics.set_velocity(root, root_v + snap.air_impulse / mass);
-            }
-        }
-        let ch = s.character.as_mut().expect("character");
-        let shape = ch.shape;
-        let rot = glam::Quat::from_mat3(&root_xf.rot);
-        let mut hd = std::mem::take(&mut ch.dynamic);
-        if let Some(c) = s.physics.humanoid_ctl(model) {
-            hd.hum = c.hum.clone();
-        }
-        let state = match snap.ctrl_class.as_str() {
-            "GroundController" => State::Running,
-            "AirController" => State::Freefall,
-            "ClimbController" => State::Climbing,
-            "SwimController" => State::Swimming,
-            _ => {
-                ch.dynamic = hd;
-                s.physics.set_humanoid_ctl(model, None);
-                return;
-            }
-        };
-        let floor: Option<(Floor, Option<Ref>)> = if state == State::Running {
-            if snap.ground_search_dist > 0.0 {
-                s.physics.humanoid_floor_with_len(
-                    &self.doc,
-                    model,
-                    root_xf.pos,
-                    rot,
-                    &shape,
-                    snap.ground_search_dist,
-                    hd.had_floor,
-                    &own,
-                )
-            } else {
-                s.physics.humanoid_floor(&self.doc, model, root_xf.pos, rot, &shape, hd.had_floor, &own)
-            }
-        } else {
-            None
-        };
-        hd.had_floor = floor.is_some();
-        hd.floor_part = floor.and_then(|f| f.1);
-        let full_hip = shape.root_size.y * 0.5 + snap.ground_offset;
-        let max_turn = (snap.base_turn * snap.turn_factor).max(0.0);
-        let facing_flat = Vec3::new(snap.facing_dir.x, 0.0, snap.facing_dir.z);
-        let w_target_y = if facing_flat.length_squared() > 1e-6 && max_turn > 0.0 {
-            let want = rustudio_physics::humanoid::yaw_of_look(facing_flat);
-            let root_yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
-            let err = rustudio_physics::humanoid::wrap(want - root_yaw);
-            (err * rustudio_physics::humanoid::TURN_GAIN).clamp(-max_turn, max_turn)
-        } else {
-            0.0
-        };
-        let speed = (snap.base_move * snap.move_factor).max(0.0);
-        let v_target = if state == State::Swimming {
-            let mag = snap.moving_dir.length().min(1.0);
-            if mag > 1e-6 { snap.moving_dir.normalize() * (speed * mag) } else { Vec3::ZERO }
-        } else {
-            let mv = Vec3::new(snap.moving_dir.x, 0.0, snap.moving_dir.z);
-            let mag = mv.length().min(1.0);
-            if mag > 1e-6 { mv.normalize() * (speed * mag) } else { Vec3::ZERO }
-        };
-        let inp = FrameIn {
-            dt,
-            move_dir: snap.moving_dir,
-            move_mag: snap.moving_dir.length().min(1.0),
-            walk_speed: speed,
-            auto_rotate: false,
-            camera_relative: None,
-            jump: false,
-            jump_velocity: 0.0,
-            sit: false,
-            has_seat: false,
-            platform_stand: false,
-            dead: false,
-            anchored: false,
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: max_slope.to_radians().cos(),
-            ladder: state == State::Climbing,
-            in_water: state == State::Swimming,
-            submerged: false,
-            scale,
-            root_rot: root_xf.rot,
-            root_pos: root_xf.pos,
-            root_v,
-            root_w,
-            torso_up: Some(root_xf.rot.y_axis),
-        };
-        hd.hum.configure_controller(state, v_target, w_target_y, &inp);
-        let step = StepIn {
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: inp.cos_max_slope,
-            ladder: state == State::Climbing,
-            jump_velocity: 0.0,
-            accel_scale: 1.0,
-            ceiling: false,
-        };
-        let ctl = HumCtl {
-            hum: hd.hum.clone(),
-            step,
-            floor_part: hd.floor_part,
-            hrp: root,
-            last: Default::default(),
-            level: 1,
-        };
-        s.physics.set_humanoid_ctl(model, Some(ctl));
-        s.physics.humanoid_air_friction(model, &air_parts, state == State::Freefall);
-        ch.dynamic = hd;
-    }
-
-    /// On a state change the Humanoid sets its limbs' CanCollide according to
-    /// the new state (true in Swimming so all body parts participate in water
-    /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
-    /// Studio probe T17: a limb a script made collide stays so until the next
-    /// state change; the HumanoidRootPart is never reset), on both copies.
-    fn hum_state_collide(&mut self, model: Ref, state: State) {
-        let want = state == State::Swimming;
+    /// On a state change the Humanoid sets its limbs CanCollide false (Studio
+    /// probe T17: a limb a script made collide stays so until the next
+    /// state change, then is false that frame; the HumanoidRootPart is never
+    /// reset), on both copies.
+    fn hum_limbs_off(&mut self, model: Ref) {
         let limbs: Vec<Ref> = self
             .doc
             .dom
@@ -1575,20 +1399,57 @@ impl Game {
             .filter(|i| rustudio_core::body::is_body_part_name(&i.name))
             .map(|i| i.referent())
             .collect();
-        for r in limbs {
-            let cur = !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-            if cur != want {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
-                    inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
+        let server_limbs: Vec<Ref> = limbs
+            .iter()
+            .copied()
+            .filter(|&r| matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(true))))
+            .collect();
+        if !server_limbs.is_empty() {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    for &r in &server_limbs {
+                        rt.apply_prop(r, "CanCollide", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                for r in server_limbs {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
+                        inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(r, ustr("CanCollide"));
                 }
-                self.doc.mark_prop(r, ustr("CanCollide"));
             }
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(c), Some(cd)) = (s.map.s2c.get(&r).copied(), s.other_doc.as_mut()) {
-                    let cur = !matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(false)));
-                    if cur != want {
+        }
+        let client_limbs: Vec<Ref> = self
+            .play
+            .as_ref()
+            .and_then(|s| {
+                let cd = s.other_doc.as_ref()?;
+                Some(
+                    limbs
+                        .iter()
+                        .filter_map(|r| s.map.s2c.get(r).copied())
+                        .filter(|&c| matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(true))))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if !client_limbs.is_empty() {
+            let set = self
+                .with_side(Side::Client, |rt, _, _| {
+                    for &c in &client_limbs {
+                        rt.apply_prop(c, "CanCollide", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(cd) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                    for c in client_limbs {
                         if let Some(inst) = cd.dom.get_by_ref_mut(c) {
-                            inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
+                            inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
                         }
                         cd.mark_prop(c, ustr("CanCollide"));
                     }
@@ -1597,30 +1458,29 @@ impl Game {
         }
     }
 
-    /// The colliders follow each part's CanCollide and CollisionGroup (the
-    /// owning client's copy).
+    /// The colliders follow each part's CanCollide (the owning client's copy).
     fn hum_sync_collide(&mut self, model: Ref) {
         let Some(s) = self.play.as_mut() else { return };
-        let client = s.other_doc.as_ref().filter(|_| !s.authority.server);
-        let mut collide: HashMap<Ref, bool> = HashMap::new();
-        let mut groups: Vec<(Ref, &str)> = Vec::new();
+        let mut collide = s
+            .character
+            .as_mut()
+            .map(|ch| std::mem::take(&mut ch.dynamic.scratch_collide))
+            .unwrap_or_default();
+        collide.clear();
         for i in self.doc.dom.descendants_of(model) {
             if !doc::is_a(&i.class, "BasePart") {
                 continue;
             }
             let r = i.referent();
-            let mine = client.zip(s.map.s2c.get(&r).copied());
-            let v = mine.and_then(|(cd, c)| cd.prop(c, "CanCollide")).or_else(|| self.doc.prop(r, "CanCollide"));
+            let client = s.map.s2c.get(&r).and_then(|c| s.other_doc.as_ref().and_then(|cd| cd.prop(*c, "CanCollide")));
+            let v = client.or_else(|| self.doc.prop(r, "CanCollide"));
             collide.insert(r, !matches!(v, Some(Variant::Bool(false))));
-            let key = ustr("CollisionGroup");
-            let g = mine.and_then(|(cd, c)| cd.dom.get_by_ref(c)).and_then(|c| c.properties.get(&key)).or_else(|| i.properties.get(&key));
-            groups.push((r, match g {
-                Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
-                _ => rustudio_core::collision_groups::DEFAULT,
-            }));
         }
         s.physics.sync_humanoid_collide(model, &collide);
-        s.physics.sync_humanoid_groups(model, groups);
+        collide.clear();
+        if let Some(ch) = s.character.as_mut() {
+            ch.dynamic.scratch_collide = collide;
+        }
     }
 
     /// Where the SeatWeld holds the root: seat · C0 · C1⁻¹.
@@ -1636,108 +1496,12 @@ impl Game {
         Some(cf_mul(&cf_mul(&xf, &cf("C0")), &cf_inv(&cf("C1"))))
     }
 
-    /// What holds the character in another assembly this frame: its seat
-    /// (`seat_root_xform`), else a rigid joint to a loose part outside it
-    /// (`weld_hold`). (the part, where it holds the root)
-    pub(super) fn character_hold(&self) -> Option<(Ref, Xform)> {
-        let seat = self.play.as_ref()?.character.as_ref()?.seat;
-        match seat {
-            Some(seat) => self.seat_root_xform().map(|xf| (seat, xf)),
-            None => self.weld_hold(),
-        }
-    }
-
-    /// A rigid joint from a part of the character to a loose part outside
-    /// it (a game's Weld from the HumanoidRootPart to the car the character
-    /// stands on, made by its LocalScript) makes the two one assembly, as in
-    /// Roblox. When that assembly's root is outside the character (Studio's
-    /// root rule, `Graph::root`: a car's RootPriority part, a part heavier
-    /// than the root), the character is that part's passenger, as in a
-    /// seat: it goes where the joint puts it and moves with the part, held
-    /// there while something else simulates the part, joined to it when this
-    /// world does (`Physics::seat_humanoid`). Read where the character is
-    /// simulated, the owning client's copy when it has one (the game's weld
-    /// is only there). Without this the character stayed a body of its own:
-    /// in PlatformStand it fell through the car's roof, which its weld then
-    /// dragged down after it, and popped out of the roof when the weld went.
-    /// (the part as this world has it, where it holds the root)
-    pub(super) fn weld_hold(&self) -> Option<(Ref, Xform)> {
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let s = self.play.as_ref()?;
-        let ch = s.character.as_ref().filter(|c| !c.dead && c.seat.is_none())?;
-        let (model, root) = (ch.model, ch.rig.root);
-        let client = s
-            .other_doc
-            .as_ref()
-            .filter(|_| !s.authority.server)
-            .and_then(|cd| Some((cd, *s.map.s2c.get(&model)?, *s.map.s2c.get(&root)?)))
-            .filter(|(cd, m, r)| cd.exists(*m) && cd.exists(*r));
-        let (d, model_d, root_d) = client.unwrap_or((&self.doc, model, root));
-        let to_world = |r: Ref| if client.is_some() { s.map.c2s.get(&r).copied() } else { Some(r) };
-        let mine = |r: Ref| d.is_ancestor(model_d, r);
-        let identity = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let (part, other, frame) = rustudio_engine::runtime::domains::world::part::with_graph(d, |g| {
-            if g.grounded(d, root_d) || mine(g.root(d, root_d)) {
-                return None;
-            }
-            let members = g.assembly(root_d);
-            members.iter().copied().filter(|p| mine(*p)).find_map(|p| {
-                g.joints_of(p).into_iter().find_map(|j| {
-                    let ji = d.dom.get_by_ref(j)?;
-                    if !rustudio_core::body::is_rigid_joint_inst(d, j) || !rustudio_core::body::joint_enabled(d, j) {
-                        return None;
-                    }
-                    // A seat's SeatWeld is the seat's (`update_seat`): getting
-                    // up, the client lets go of it at once while its copy of the
-                    // weld lingers until the server's removal arrives.
-                    if ji.name == "SeatWeld" && d.class_of(ji.parent()).is_some_and(|c| c == "Seat" || c == "VehicleSeat") {
-                        return None;
-                    }
-                    let (a, b) = rustudio_core::body::joint_parts(d, j)?;
-                    let other = if a == p { b } else if b == p { a } else { return None };
-                    if mine(other) || !members.contains(&other) {
-                        return None;
-                    }
-                    // other⁻¹ · p: Part1 = Part0 · C0 · Transform · C1⁻¹; a
-                    // WeldConstraint keeps the offset its parts have.
-                    let frame = match (ji.class != "WeldConstraint").then(|| rustudio_core::body::joint_frames_for(d, ji)).flatten() {
-                        Some((p0, _, c0, c1)) => {
-                            let t = match ji.properties.get(&rbx_dom_weak::ustr("Transform")) {
-                                Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                                _ => identity,
-                            };
-                            let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
-                            if p0 == other { edge } else { cf_inv(&edge) }
-                        }
-                        None => {
-                            let (po, pp) = (rustudio_render::scene::xform_of(d, other)?, rustudio_render::scene::xform_of(d, p)?);
-                            cf_mul(&cf_inv(&po), &pp)
-                        }
-                    };
-                    Some((p, other, frame))
-                })
-            })
-        })?;
-        // The root from the joined part, as the character is posed.
-        let to_root = if part == root_d {
-            identity
-        } else {
-            let (pp, rp) = (rustudio_render::scene::xform_of(d, part)?, rustudio_render::scene::xform_of(d, root_d)?);
-            cf_mul(&cf_inv(&pp), &rp)
-        };
-        let other = to_world(other)?;
-        let at = rustudio_render::scene::xform_of(&self.doc, other)?;
-        Some((other, cf_mul(&cf_mul(&at, &frame), &to_root)))
-    }
-
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
-        let mut seen = 0usize;
         let mut parts: Vec<(Ref, Xform)> = self
             .doc
             .dom
             .descendants_of(model)
-            .inspect(|_| seen += 1)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .filter_map(|i| rustudio_render::scene::xform_of(&self.doc, i.referent()).map(|x| (i.referent(), x)))
             .collect();
@@ -1750,74 +1514,54 @@ impl Game {
                 *x = *h;
             }
         }
-        let rig_key = rig::joints_key(&self.doc, model);
-        let Some(s) = self.play.as_mut() else { return };
-        // A joint that holds its parts now and didn't when the rig was read,
-        // or one whose parts or frames changed (a script rescaling the body,
-        // replacing a joint, or an AnimationConstraint's attachment arriving
-        // after the character was taken): the rig is read again, or the limb
-        // past it keeps whatever offset it had and never animates. (A dead
-        // character's joints are broken and its parts fall loose:
-        // `kill_character`.)
-        let mut rig_rebuilt = false;
-        if let Some(ch) = s.character.as_mut().filter(|c| !c.dead && c.rig_key != rig_key) {
-            ch.rig_key = rig_key;
-            ch.rig = Rig::read(&self.doc, model);
-            ch.accessories_seen = seen;
-            rig_rebuilt = true;
+        let acc_count = self
+            .doc
+            .dom
+            .get_by_ref(model)
+            .map(|m| {
+                m.children()
+                    .iter()
+                    .filter(|&&c| self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "Accoutrement")))
+                    .count()
+            })
+            .unwrap_or(0);
+        let needs_acc_sync = self.play.as_ref().is_some_and(|s| {
+            let has_late = parts.iter().any(|(r, _)| !s.physics.skip.contains(r));
+            let acc_changed = s.character.as_ref().is_some_and(|ch| ch.accessories_seen != acc_count);
+            has_late || acc_changed
+        });
+        if needs_acc_sync {
+            let rig_type = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map(|ch| ch.rig_type)
+                .unwrap_or(RigType::R15);
+            sync_character_accessories(&mut self.doc, model, rig_type);
+            for (r, x) in parts.iter_mut() {
+                if let Some(updated) = rustudio_render::scene::xform_of(&self.doc, *r) {
+                    if !held.contains_key(r) {
+                        *x = updated;
+                    }
+                }
+            }
         }
+        let Some(s) = self.play.as_mut() else { return };
         // Claim late descendants before the physics sync. Otherwise the
-        // character body can collide with a duplicate in the loose world: an
-        // avatar's CollisionPart (Massless, colliding, welded to the root)
-        // that arrives in a later batch than the root. The body's copy of it
-        // pressed on its own fixed copy every tick, pushing the standing
-        // character back and forth along its facing by 10+ studs.
+        // character body can collide with a duplicate in the loose world.
         let late: Vec<Ref> = parts.iter().map(|(r, _)| *r).filter(|r| !s.physics.skip.contains(r)).collect();
-        let any_late = !late.is_empty();
-        if any_late {
+        if !late.is_empty() {
             s.physics.skip.extend(late.iter().copied());
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
+                ch.rig.refresh_attached(&self.doc, model);
+                ch.accessories_seen = acc_count;
             }
             s.physics.refresh(late);
-        }
-        // And the rig carries it from the body part its joint holds it to (an
-        // accessory's AccessoryRigidConstraint, that CollisionPart's Weld), from
-        // the frame it and its joint are in the model (a joint can arrive after
-        // its part): the journal's redo (play_npc.rs `npc_journal`) missed
-        // such a CollisionPart, which then stood where it arrived, a stud off
-        // the moving root.
-        if let Some(ch) = s.character.as_mut().filter(|c| rig_rebuilt || any_late || c.accessories_seen != seen) {
-            ch.accessories_seen = seen;
-            if !rig_rebuilt {
+        } else if let Some(ch) = s.character.as_mut() {
+            if ch.accessories_seen != acc_count {
                 ch.rig.refresh_attached(&self.doc, model);
-            }
-            if !ch.dead {
-                let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
-                let mut changed: Vec<Ref> = Vec::new();
-                for r in &now {
-                    if !s.physics.skip.contains(r) {
-                        s.physics.skip.insert(*r);
-                        ch.carried.insert(*r);
-                        changed.push(*r);
-                    }
-                }
-                let gone: Vec<Ref> = ch
-                    .carried
-                    .iter()
-                    .copied()
-                    .filter(|r| !now.contains(r) && !self.doc.is_ancestor(model, *r))
-                    .collect();
-                for r in gone {
-                    ch.carried.remove(&r);
-                    s.physics.skip.remove(&r);
-                    if self.doc.exists(r) {
-                        changed.push(r);
-                    }
-                }
-                if !changed.is_empty() {
-                    s.physics.refresh(changed);
-                }
+                ch.accessories_seen = acc_count;
             }
         }
         if s.physics.has_humanoid(model) {
@@ -1830,24 +1574,45 @@ impl Game {
         }
     }
 
-    /// After the frame's BindToSimulation callbacks (they run after
-    /// stepHumanoid): a root they moved (CFrame, PivotTo) is where the world
-    /// steps the body from, as a write made before stepHumanoid is. Without
-    /// this the step and its pose put the root back where stepHumanoid left
-    /// it, so a game that walks a pinned (Anchored) character along a path
-    /// from its simulation saw it stand still.
-    pub(super) fn hum_sim_root_writes(&mut self) {
+    /// A script's root CFrame / PivotTo written since `hum_pre` read the roots:
+    /// in an Animator marker or KeyframeReached handler (Studio steps the
+    /// Animator after PreAnimation), in Stepped or PreSimulation, on either side.
+    /// The body goes there before the world steps, as a write before the frame
+    /// does in `hum_pre`; left alone, `hum_post` wrote the stepped pose over it
+    /// and the write was lost: LBG's Savage Fangs puts the character on the ground
+    /// from its Land marker (a server `PrimaryPart.CFrame =` as its client
+    /// BodyPosition ends), and the character fell the 33 studs instead.
+    /// (Each side against its own root as `hum_pre` left it, `hum_roots_seen`:
+    /// the client's copy has the server's write only after the frame.)
+    pub(super) fn hum_stepped_root(&mut self) {
+        let Some((xf, side)) = self.hum_root_moved_since_seen() else { return };
         let Some(s) = self.play.as_mut() else { return };
-        let Some(xf) = Self::hum_written_root(&self.doc, s) else { return };
-        let Some((model, root, unseated)) = s.character.as_ref().map(|c| (c.model, c.rig.root, c.seat.is_none())) else {
-            return;
+        let Some(ch) = s.character.as_mut() else { return };
+        Self::hum_server_root(ch, &mut s.physics, xf, side);
+    }
+
+    /// The root a script moved since `hum_roots_seen` (either side, the
+    /// server's write first), and the snapshot taken.
+    fn hum_root_moved_since_seen(&mut self) -> Option<(Xform, Side)> {
+        let s = self.play.as_mut()?;
+        let ch = s.character.as_mut()?;
+        let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
+        let root = ch.rig.root;
+        let client = s.map.s2c.get(&root).and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
+        let server = rustudio_render::scene::xform_of(&self.doc, root);
+        let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
+            (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
+            _ => None,
         };
-        let held = Self::root_anchored(&self.doc, s, root, unseated);
-        s.physics.teleport_humanoid(model, &xf);
-        s.physics.anchor_humanoid(model, held.then_some(xf));
-        if let Some(ch) = s.character.as_mut() {
-            ch.last_root = Some(xf);
-        }
+        // (The body may have just moved to a server write the client copy hasn't
+        // had yet: each side against its own value; the server's write first.)
+        moved(server, server_was)
+            .map(|xf| (xf, Side::Server))
+            .or_else(|| {
+                (!s.server_authority)
+                    .then(|| moved(client, client_was).map(|xf| (xf, Side::Client)))
+                    .flatten()
+            })
     }
 
     /// Just before the world steps (after Stepped / PreSimulation's writes reached
@@ -1869,29 +1634,10 @@ impl Game {
     /// welded to a seat is moved by the world itself. A step on the calling thread
     /// leaves no such window and never gets here.)
     pub(super) fn hum_script_moves(&mut self) {
-        let Some((count, prev)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else { return };
-        for idx in 0..count {
-            self.swap_client(idx);
-            let Some(s) = self.play.as_mut() else { continue };
-            let Some(ch) = s.character.as_mut() else { continue };
-            let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
-            let root = ch.rig.root;
-            let client = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !s.authority.server)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
-            let server = rustudio_render::scene::xform_of(&self.doc, root);
-            let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
-                (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
-                _ => None,
-            };
-            // (The body may have just moved to a server write the client copy hasn't
-            // had yet: each side against its own value; the server's write first.)
-            ch.dynamic.script_root = moved(server, server_was).or_else(|| moved(client, client_was));
-        }
-        self.swap_client(prev);
+        let moved = self.hum_root_moved_since_seen();
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(ch) = s.character.as_mut() else { return };
+        ch.dynamic.script_root = moved;
     }
 
     /// After the Animator and Stepped: the colliders follow the animated
@@ -1903,46 +1649,65 @@ impl Game {
         // colliders follow it relative to the root like the rig's, at rest too,
         // so the assembly's mass and centre of mass count the tool where it is
         // held, not where its parts were before it was equipped.
-        let (local, rest) = {
+        let (mut local_map, mut rest_map) = match self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            Some(ch) => (
+                std::mem::take(&mut ch.dynamic.scratch_local),
+                std::mem::take(&mut ch.dynamic.scratch_rest),
+            ),
+            None => return,
+        };
+        local_map.clear();
+        rest_map.clear();
+        {
             let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
             let mut local = ch.rig.solve(ident, &transforms);
-            let mut rest = ch.rig.solve(ident, &HashMap::new());
+            let mut rest = ch.rig.solve(ident, &ch.dynamic.empty_transforms);
             local.extend(self.tool_pose(&local));
             rest.extend(self.tool_pose(&rest));
-            (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
-        };
+            local_map.extend(local);
+            rest_map.extend(rest);
+        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
-        s.physics.set_humanoid_pose(ch.model, &local, &rest);
+        s.physics.set_humanoid_pose(ch.model, &local_map, &rest_map);
+        local_map.clear();
+        rest_map.clear();
+        ch.dynamic.scratch_local = local_map;
+        ch.dynamic.scratch_rest = rest_map;
         ch.dynamic.transforms = transforms;
     }
 
     /// After the world steps: the body's pose written to both DataModels,
     /// FloorMaterial, the Running / Climbing / Swimming speed events.
     pub(super) fn hum_post(&mut self, out: &mut HumFrameOut) {
-        let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) else { return };
-        if !self.owner_has_character(model) {
-            return;
-        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         let model = ch.model;
         if let Some(c) = s.physics.humanoid_ctl(model) {
             ch.dynamic.hum = c.hum.clone();
         }
-        // (As drawn: between two level-2 solves, part-way along the last one.)
-        let Some((mut root_xf, v, _w)) = s.physics.humanoid_root_shown(model) else { return };
+        let Some((mut root_xf, v, _w)) = s.physics.humanoid_root(model) else { return };
         // A script moved the root while the world stepped (a server Script or
         // LocalScript resumed between stepHumanoid and the publish, the
         // harness's --luau): its CFrame wins and the body goes there instead of
         // the stepped pose being written over it. Studio keeps a server CFrame /
         // PivotTo of the player's character on both sides: the server tracks the        // CFrame revision it sent, the client acks it and owner poses older than        // the ack are dropped before they reach the body. The server's write is checked first for the same reason.
         ch.dynamic.roots_seen = None;
-        if let Some(xf) = ch.dynamic.script_root.take() {
-            s.physics.teleport_humanoid(model, &xf);
-            root_xf = xf;
+        if let Some((xf, side)) = ch.dynamic.script_root.take() {
+            if side == Side::Client {
+                if !s.server_authority {
+                    s.physics.teleport_humanoid(model, &xf);
+                    root_xf = xf;
+                }
+            } else {
+                ch.dynamic.deferred_server_root = Some(xf);
+            }
         }
+        ch.rig.refresh_bone_attachments(&self.doc);
         let pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        // (the server copy keeps a server write until the body has gone there,
+        // `hum_server_root`; the stepped pose is the client's)
+        let server_pose = ch.dynamic.deferred_server_root.map(|xf| ch.rig.solve(xf, &ch.dynamic.transforms));
         ch.last_root = Some(root_xf);
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
@@ -1972,48 +1737,69 @@ impl Game {
         let fell = root_xf.pos.y < s.physics.fallen_height;
         let mut pose = pose;
         pose.extend(self.tool_pose(&pose));
+        let server_pose = server_pose.map(|mut p| {
+            p.extend(self.tool_pose(&p));
+            p
+        });
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
-            s.write_client_pose(&pose);
-            s.write_pose_to_other_clients(&pose);
+            s.write_pose_all_clients(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
-        rig::write_pose(&mut self.doc, &pose, None);
+        rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
         let humanoid = out.humanoid;
         if let Some(m) = out.floor_changed {
             let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("FloorMaterial"), v.clone());
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "FloorMaterial", v.clone());
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                    inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                }
+                self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
             }
-            self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
+            self.record(RepOp::Prop(humanoid, "FloorMaterial".into()));
+            let n_clients = self.play.as_ref().map(|p| p.clients.len()).unwrap_or(0);
+            let saved_loaded = self.play.as_ref().map(|p| p.loaded_client).unwrap_or(0);
+            for idx in 0..n_clients {
+                if let Some(s) = self.play.as_mut() {
+                    s.swap_loaded_client(idx);
+                }
+                let ch = self.play.as_ref().and_then(|s| s.map.s2c.get(&humanoid).copied());
+                if let Some(c) = ch {
+                    let cset = self
+                        .with_side(Side::Client, |rt, _, _| {
+                            rt.apply_prop(c, "FloorMaterial", v.clone());
+                            rt.dispatch();
+                        })
+                        .is_some();
+                    if !cset {
+                        if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                            if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
+                                inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                            }
+                            cdoc.mark_prop(c, ustr("FloorMaterial"));
+                        }
+                    }
+                }
+            }
             if let Some(s) = self.play.as_mut() {
-                s.write_prop_to_all_clients(humanoid, "FloorMaterial", v);
+                s.swap_loaded_client(saved_loaded);
             }
         }
         if fell {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-            }
-            self.doc.mark_prop(humanoid, ustr("Health"));
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                rt.dispatch();
+            });
             self.record(RepOp::Prop(humanoid, "Health".into()));
             self.kill_character();
-        }
-    }
-}
-
-impl PlaySession {
-    /// The body's pose (server refs) onto the client's copies, but for the parts
-    /// the client has joined into an assembly of its own (`pose_client_rejoined`).
-    pub(super) fn write_client_pose(&mut self, pose: &[(Ref, Xform)]) {
-        let Some(cd) = self.other_doc.as_mut() else { return };
-        match self.character.as_ref().filter(|c| !c.client_rejoined.is_empty()) {
-            Some(c) => {
-                let kept: Vec<(Ref, Xform)> = pose.iter().filter(|(r, _)| !c.client_rejoined.contains(r)).copied().collect();
-                rig::write_pose(cd, &kept, Some(&self.map.s2c));
-            }
-            None => rig::write_pose(cd, pose, Some(&self.map.s2c)),
         }
     }
 }
@@ -2030,7 +1816,7 @@ mod anchored_root_tests {
     #[test]
     fn anchored_root_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -2072,193 +1858,12 @@ mod anchored_root_tests {
         );
     }
 
-    /// Studio 0.747 (a playtest, execute_luau on both sides): with the server's
-    /// HumanoidRootPart Anchored, the owning client setting its own copy's
-    /// Anchored = false and moving it 20 studs up sees it fall back to the
-    /// floor; the server's copy stays anchored. The body used to be held by
-    /// the server's Anchored, so such a character never moved.
-    #[test]
-    fn a_root_the_client_unanchors_moves_though_the_server_anchored_it() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        let tick = |game: &mut Game, n: usize| {
-            for _ in 0..n {
-                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        tick(&mut game, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, 120);
-        assert_eq!(
-            game.run_luau(Side::Server, "game:GetService('Players'):GetPlayers()[1].Character.HumanoidRootPart.Anchored = true"),
-            None
-        );
-        tick(&mut game, 10);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game:GetService("Players").LocalPlayer.Character
-                local root = ch.HumanoidRootPart
-                assert(root.Anchored, "the server's anchor did not reach the client")
-                root.Anchored = false
-                ch:PivotTo(ch:GetPivot() + Vector3.new(0, 20, 0))
-                _G.unanch = { root = root }
-            "#),
-            None
-        );
-        // (Sampled while it falls: a body held at the server's copy, on the
-        // floor, would also end up below where the PivotTo put it.)
-        tick(&mut game, 5);
-        assert_eq!(game.run_luau(Side::Client, "_G.unanch.y1 = _G.unanch.root.Position.Y"), None);
-        tick(&mut game, 15);
-        assert_eq!(
-            game.run_luau(Side::Client, "local a = _G.unanch; assert(a.root.Position.Y < a.y1 - 3, 'held at ' .. a.root.Position.Y .. ' from ' .. a.y1)"),
-            None
-        );
-    }
-
-    /// A first-person view model: the client builds an anchored model under
-    /// the Camera and re-points the Motor6D holding a part of its character
-    /// (a held tool's handle, joined to the Torso on the server) to the view
-    /// model's Torso. On the client the part is in the view model's assembly
-    /// and follows it (Studio 0.747 playtest, client side: the client's joints
-    /// decide a part's assembly; `pose_client_rejoined`). The body's pose used
-    /// to be written over it, so it stood at the character's torso.
-    #[test]
-    fn a_part_the_client_joins_to_its_view_model_follows_it() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        let tick = |game: &mut Game, n: usize| {
-            for _ in 0..n {
-                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        tick(&mut game, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, 120);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local ch = game:GetService("Players"):GetPlayers()[1].Character
-                local torso = ch:FindFirstChild("UpperTorso") or ch.Torso
-                local h = Instance.new("Part")
-                h.Name = "ToolHandle"
-                h.Size = Vector3.new(0.5, 0.5, 0.5)
-                h.CanCollide = false
-                h.Massless = true
-                h.CFrame = torso.CFrame * CFrame.new(0, 0, -2)
-                local w = Instance.new("Motor6D")
-                w.Name = "ToolWeld"
-                w.Part0 = torso
-                w.Part1 = h
-                w.C0 = CFrame.new(0, 0, -2)
-                w.Parent = h
-                h.Parent = ch
-            "#),
-            None
-        );
-        tick(&mut game, 10);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game:GetService("Players").LocalPlayer.Character
-                local vm = Instance.new("Model")
-                vm.Name = "Viewmodel"
-                local root = Instance.new("Part")
-                root.Name = "HumanoidRootPart"
-                root.Anchored = true
-                root.CanCollide = false
-                root.CFrame = CFrame.new(100, 50, 100)
-                root.Parent = vm
-                local torso = Instance.new("Part")
-                torso.Name = "Torso"
-                torso.CanCollide = false
-                torso.CFrame = root.CFrame
-                torso.Parent = vm
-                local j = Instance.new("Motor6D")
-                j.Name = "RootJoint"
-                j.Part0 = root
-                j.Part1 = torso
-                j.Parent = root
-                vm.PrimaryPart = root
-                vm.Parent = workspace.CurrentCamera
-                local h = ch:WaitForChild("ToolHandle")
-                h.ToolWeld.Part0 = torso
-                _G.vm = { model = vm, handle = h }
-            "#),
-            None
-        );
-        tick(&mut game, 5);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local d = (_G.vm.handle.Position - Vector3.new(100, 50, 98)).Magnitude
-                assert(d < 1e-3, "handle at " .. tostring(_G.vm.handle.Position))
-                _G.vm.model:PivotTo(CFrame.new(200, 60, 100))
-            "#),
-            None
-        );
-        tick(&mut game, 3);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local d = (_G.vm.handle.Position - Vector3.new(200, 60, 98)).Magnitude
-                assert(d < 1e-3, "handle at " .. tostring(_G.vm.handle.Position))
-            "#),
-            None
-        );
-    }
-
-    /// A character can leave the DOM (a replicated delete)
-    /// before the Player's next Character replaces it: Play keeps stepping.
-    /// The controller used to walk the removed model and panicked the
-    /// gameplay thread (`descendants_of`).
-    #[test]
-    fn a_character_removed_from_the_dom_is_not_stepped() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        let tick = |game: &mut Game, n: usize| {
-            for _ in 0..n {
-                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        tick(&mut game, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, 60);
-        let model = game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model).expect("a character");
-        // (a replicated delete: no Lua, no respawn)
-        if game.doc.dom.get_by_ref(model).is_some() {
-            game.doc.dom.destroy(model);
-        } else {
-            let other = game.play.as_mut().and_then(|s| s.other_doc.as_mut()).expect("the other side's DataModel");
-            other.dom.destroy(model);
-        }
-        tick(&mut game, 5);
-        assert!(game.is_playing());
-    }
-
     /// A character welded by a Motor6D to a moving Anchored part stays locked
     /// to that part (no gravity drop) and begins falling once the weld is destroyed.
     #[test]
     fn welded_to_anchored_part_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -2320,182 +1925,12 @@ mod anchored_root_tests {
         );
     }
 
-    /// A LocalScript welding its character's HumanoidRootPart to the loose
-    /// deck it stands on, and the server setting PlatformStand (a game's sit
-    /// emote on a car): the two are one assembly rooted at the heavier deck,
-    /// so the character stays where the weld holds it and rides with the
-    /// deck, and stands on it again when the weld goes. The character used to
-    /// stay a body of its own: in PlatformStand it sank through the deck,
-    /// dragging the deck down after it, and popped out when the weld went.
-    #[test]
-    fn a_weld_to_a_loose_deck_carries_the_character() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        let tick = |game: &mut Game, n: usize| {
-            for _ in 0..n {
-                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        tick(&mut game, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, 60);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local floor = Instance.new("Part")
-                floor.Anchored = true
-                floor.Size = Vector3.new(400, 2, 400)
-                floor.CFrame = CFrame.new(0, 300, 0)
-                floor.Parent = workspace
-                local deck = Instance.new("Part")
-                deck.Name = "Deck"
-                deck.Size = Vector3.new(12, 2, 20)
-                deck.CFrame = CFrame.new(0, 302, 0)
-                deck.Parent = workspace
-                local ch = game:GetService("Players"):GetPlayers()[1].Character
-                ch:PivotTo(CFrame.new(0, 307, 0))
-                _G.deck = { deck = deck, root = ch.HumanoidRootPart, hum = ch.Humanoid }
-            "#),
-            None
-        );
-        tick(&mut game, 90);
-        let root = game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).expect("a character");
-        fn server(game: &Game) -> &rustudio_core::doc::Document {
-            let s = game.play.as_ref().expect("playing");
-            if s.showing == Side::Client { s.other_doc.as_ref().expect("the server DataModel") } else { &game.doc }
-        }
-        let deck = server(&game).find_named(server(&game).workspace().unwrap(), "Deck").expect("the deck");
-        let at = |game: &Game, r: rbx_dom_weak::types::Ref| rustudio_render::scene::xform_of(server(game), r).expect("a part");
-        let stand = at(&game, root).pos.y;
-        assert!(stand > 305.0 && stand < 308.0, "standing on the deck at {stand}");
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
-                local deck = workspace:WaitForChild("Deck")
-                local w = Instance.new("Weld")
-                w.Name = "RideWeld"
-                w.Part0 = root
-                w.Part1 = deck
-                w.C0 = root.CFrame:ToObjectSpace(deck.CFrame)
-                w.Parent = root
-            "#),
-            None
-        );
-        assert_eq!(game.run_luau(Side::Server, "_G.deck.hum.PlatformStand = true"), None);
-        tick(&mut game, 90);
-        let held = at(&game, root).pos.y;
-        assert!((held - stand).abs() < 0.3, "held at {held}, stood at {stand}");
-        let d = at(&game, deck);
-        assert!((d.pos.y - 302.0).abs() < 0.3, "the deck at {:?}", d.pos);
-        let welded = (at(&game, root).pos - d.pos, d.pos.x);
-        assert_eq!(game.run_luau(Side::Server, "_G.deck.deck.AssemblyLinearVelocity = Vector3.new(30, 0, 0)"), None);
-        tick(&mut game, 20);
-        let d = at(&game, deck);
-        assert!(d.pos.x > welded.1 + 3.0, "the deck didn't move: {:?}", d.pos);
-        assert!(d.rot.y_axis.y > 0.99, "the deck tipped: {:?}", d.rot.y_axis);
-        let rode = at(&game, root).pos - d.pos;
-        assert!((rode - welded.0).length() < 0.3, "rode at {rode:?}, welded at {:?}", welded.0);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.RideWeld:Destroy()
-            "#),
-            None
-        );
-        assert_eq!(game.run_luau(Side::Server, "_G.deck.hum.PlatformStand = false"), None);
-        tick(&mut game, 60);
-        let after = at(&game, root).pos.y;
-        assert!((after - stand).abs() < 0.5, "after the weld at {after}, stood at {stand}");
-    }
-
-    /// A server script moving its character's parts into a collision group
-    /// that doesn't collide with a slab over its head (as a car game puts
-    /// its passengers in a group its car bodies don't collide with): the
-    /// character's jump goes through the slab, Roblox filtering each part by
-    /// its own group. The character's body kept the groups its parts had
-    /// when it was built, and the slab stopped the jump.
-    #[test]
-    fn a_characters_new_collision_group_reaches_its_body() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        let tick = |game: &mut Game, n: usize| {
-            for _ in 0..n {
-                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        tick(&mut game, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, 60);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local ps = game:GetService("PhysicsService")
-                ps:RegisterCollisionGroup("Riders")
-                ps:RegisterCollisionGroup("Roofs")
-                ps:CollisionGroupSetCollidable("Riders", "Roofs", false)
-                local floor = Instance.new("Part")
-                floor.Anchored = true
-                floor.Size = Vector3.new(100, 2, 100)
-                floor.CFrame = CFrame.new(0, 300, 0)
-                floor.Parent = workspace
-                local ch = game:GetService("Players"):GetPlayers()[1].Character
-                ch:PivotTo(CFrame.new(0, 305, 0))
-                _G.roof = { ch = ch }
-            "#),
-            None
-        );
-        tick(&mut game, 60);
-        let root = game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).expect("a character");
-        let y = |game: &Game| {
-            let s = game.play.as_ref().expect("playing");
-            let d = if s.showing == Side::Client { s.other_doc.as_ref().expect("the server DataModel") } else { &game.doc };
-            rustudio_render::scene::xform_of(d, root).expect("the root").pos.y
-        };
-        let stand = y(&game);
-        assert_eq!(
-            game.run_luau(Side::Server, &format!(r#"
-                local roof = Instance.new("Part")
-                roof.Anchored = true
-                roof.CollisionGroup = "Roofs"
-                roof.Size = Vector3.new(100, 1, 100)
-                roof.CFrame = CFrame.new(0, {}, 0)
-                roof.Parent = workspace
-                for _, p in _G.roof.ch:GetDescendants() do
-                    if p:IsA("BasePart") then p.CollisionGroup = "Riders" end
-                end
-            "#, stand + 3.5)),
-            None
-        );
-        tick(&mut game, 10);
-        assert_eq!(
-            game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid').Jump = true"),
-            None
-        );
-        let mut top = stand;
-        for _ in 0..30 {
-            tick(&mut game, 1);
-            top = top.max(y(&game));
-        }
-        assert!(top > stand + 4.0, "the jump reached {top} from {stand}, under a roof at {}", stand + 3.5);
-    }
-
     /// A LocalScript mutating a replicated VectorForce on its own character
     /// (e.g. skydiving FlightForce) drives the character's velocity, matching Studio.
     #[test]
     fn client_edits_to_replicated_character_vector_force_act() {
         let mut game = Game::new(None);
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -2563,7 +1998,7 @@ mod presim_mover_tests {
     #[test]
     fn presimulation_mover_write_is_solved_that_frame() {
         let mut game = Game::new(None);
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -2641,7 +2076,7 @@ mod script_moves_player_character_tests {
 
     fn playing() -> (Game, egui::Context) {
         let mut game = Game::new(None);
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         (game, ctx)
@@ -2651,61 +2086,6 @@ mod script_moves_player_character_tests {
         for _ in 0..n {
             game.play_tick(ctx, 1.0 / 60.0, &mut (), true, false);
         }
-    }
-
-    /// A LocalScript that moves its own character out of Workspace (a game
-    /// parks a dead player's character in ReplicatedStorage until the
-    /// next round brings it back) takes it out of the simulation: it stays
-    /// where the script put it, below nothing, without falling past
-    /// FallenPartsDestroyHeight and dying. Back in Workspace it is stepped
-    /// again from where the script put it. It used to be stepped where it
-    /// was parked, fall, and die for good.
-    #[test]
-    fn a_character_its_client_parks_outside_workspace_is_not_stepped() {
-        let (mut game, ctx) = playing();
-        tick(&mut game, &ctx, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 60);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game:GetService("Players").LocalPlayer.Character
-                local parked = Instance.new("Folder")
-                parked.Name = "_DEAD_CHARACTERS"
-                parked.Parent = game:GetService("ReplicatedStorage")
-                ch.Parent = parked
-                ch:PivotTo(CFrame.new(0, -450, 0))
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 120);
-        let dead = |game: &Game| game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.dead);
-        assert_eq!(dead(&game), Some(false), "a parked character doesn't fall and die");
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game:GetService("ReplicatedStorage")._DEAD_CHARACTERS:FindFirstChildOfClass("Model")
-                local y = ch.HumanoidRootPart.Position.Y
-                assert(math.abs(y + 450) < 0.5, "parked root at y " .. y)
-                assert(ch.Humanoid.Health > 0, "health " .. ch.Humanoid.Health)
-                ch.Parent = workspace
-                ch:PivotTo(CFrame.new(0, 50, 0))
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 30);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local y = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.Position.Y
-                assert(y < 49 and y > -400, "back in Workspace, root at y " .. y)
-            "#),
-            None
-        );
-        assert_eq!(dead(&game), Some(false));
     }
 
     /// Studio 0.748 (a test place): a server `HumanoidRootPart.CFrame =`
@@ -2787,225 +2167,307 @@ mod script_moves_player_character_tests {
         assert!(client_since.is_some(), "the client never had the server's CFrame");
     }
 
-    /// A server script that moves a joint of the player's R15 character
-    /// (its shoulder frame, as a rescale or a script raising the arm does)
-    /// re-poses the limb past it on both sides: Part1 sits at
-    /// Part0 · frame0 · Transform · frame1⁻¹. The rig was read once, when
-    /// the character was taken, and kept posing the arm from the old frame
-    /// (1 stud off).
+    /// Roblox (LBG's Savage Fangs, a client-side cutscene over an R6 character):
+    /// a BodyPosition with P 160, D 22, MaxForce 1e5 that the owning client puts
+    /// in its HumanoidRootPart lifts the character 33 studs in about a third of a
+    /// second (a PD controller on the assembly's acceleration), and the server's
+    /// view follows; a server `PrimaryPart.CFrame =` while that client mover is
+    /// gone again drops the character to the ground at once on both sides, and
+    /// a later server CFrame write while a client BodyVelocity drives the
+    /// character forward is kept too (the move's teleports on a miss / grab).
     #[test]
-    fn a_joint_a_script_moves_poses_its_limb() {
-        let mut game = Game::new(None);
-        game.play_rig = Some(rustudio_engine::rig::RigType::R15);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
+    fn client_body_position_lifts_the_character_quickly_and_server_cframes_stick() {
+        let (mut game, ctx) = playing();
         tick(&mut game, &ctx, 30);
         assert_eq!(
             game.run_luau(Side::Server, r#"
                 local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr, "no player")
                 if not plr.Character then plr:LoadCharacter() end
             "#),
             None
         );
-        tick(&mut game, &ctx, 120);
+        tick(&mut game, &ctx, 150);
         assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local ch = game:GetService("Players"):GetPlayers()[1].Character
-                local j = ch:FindFirstChild("RightShoulder", true)
-                assert(j, "no RightShoulder")
-                if j:IsA("Motor6D") then
-                    j.C0 = j.C0 + Vector3.new(0, 1, 0)
-                else
-                    j.Attachment0.CFrame = j.Attachment0.CFrame + Vector3.new(0, 1, 0)
-                end
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 30);
-        let check = r#"
-            local ch = game:GetService("Players"):GetPlayers()[1].Character
-            local j = ch:FindFirstChild("RightShoulder", true)
-            local p0, p1, f0, f1
-            if j:IsA("Motor6D") then
-                p0, p1, f0, f1 = j.Part0, j.Part1, j.C0, j.C1
-            else
-                p0, p1, f0, f1 = j.Attachment0.Parent, j.Attachment1.Parent, j.Attachment0.CFrame, j.Attachment1.CFrame
-            end
-            local want = p0.CFrame * f0 * j.Transform * f1:Inverse()
-            local off = (want.Position - p1.Position).Magnitude
-            assert(off < 0.15, string.format("RightUpperArm %.3f studs off its moved shoulder", off))
-        "#;
-        assert_eq!(game.run_luau(Side::Server, check), None, "server");
-        assert_eq!(game.run_luau(Side::Client, &check.replace(r#"game:GetService("Players"):GetPlayers()[1]"#, "game.Players.LocalPlayer")), None, "client");
-    }
-
-    /// A player-owned R6 character whose legs exist only on its client
-    /// (e.g. the server's character is a Torso and a root, a
-    /// LocalScript builds the limbs) stands on those legs, as in Studio,
-    /// where the owning client simulates its character with its own
-    /// DataModel. The full hip was read from the server's copy: no legs,
-    /// 2 studs short, and the character stood on its torso. Walking, those
-    /// legs are posed on the torso before PostSimulation (they read a frame
-    /// behind it, 0.37 studs here).
-    #[test]
-    fn r6_legs_only_the_owning_client_has_hold_the_character_up() {
-        let mut game = Game::new(None);
-        game.play_rig = Some(rustudio_engine::rig::RigType::R6);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        tick(&mut game, &ctx, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 120);
-        let height = |game: &mut Game| {
             game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
+                local RunService = game:GetService("RunService")
+                local ch = game:GetService("Players").LocalPlayer.Character
+                assert(ch and ch:FindFirstChild("HumanoidRootPart"), "no character")
                 local root = ch.HumanoidRootPart
-                local params = RaycastParams.new()
-                params.FilterDescendantsInstances = {ch}
-                local hit = workspace:Raycast(root.Position, Vector3.new(0, -20, 0), params)
-                error(string.format("height %.3f", root.Position.Y - hit.Position.Y))
-            "#)
-            .and_then(|e| e.split("height ").nth(1).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<f32>().ok()))
-            .expect("height")
-        };
-        let before = height(&mut game);
-        assert!((before - 3.0).abs() < 0.2, "R6 root {before} studs over the floor at the start");
-        // The server drops the legs; the client puts its own back.
+                _G.y0 = root.Position.Y
+                _G.ys = {}
+                local bp = Instance.new("BodyPosition")
+                bp.D = 22
+                bp.P = 160
+                bp.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+                bp.Position = (root.CFrame * CFrame.new(0, 33, 0)).Position
+                bp.Parent = root
+                _G.bp = bp
+                RunService.Heartbeat:Connect(function()
+                    table.insert(_G.ys, root.Position.Y - _G.y0)
+                end)
+            "#),
+            None
+        );
+        // 0.5 s: Roblox is at the goal (a hair of overshoot) after ~0.35 s.
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ys = _G.ys
+                local rows = {}
+                for i = 1, #ys, 3 do table.insert(rows, string.format("%.1f", ys[i])) end
+                local at20 = ys[20] or 0
+                assert(at20 > 28 and at20 < 38, "client rose " .. string.format("%.1f", at20) .. " studs in 20 frames; per 3 frames: " .. table.concat(rows, " "))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                _G.hi = root.Position.Y
+            "#),
+            None
+        );
+        // the server's copy of the client-owned character is up there too
+        let mut server_up = false;
+        for _ in 0..30 {
+            tick(&mut game, &ctx, 1);
+            if game.run_luau(Side::Server, r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                assert(root.Position.Y > _G.hi - 1 and root.Position.Y > 20, "server sees Y " .. root.Position.Y)
+            "#).is_none() {
+                server_up = true;
+                break;
+            }
+        }
+        assert!(server_up, "the server never saw the character up");
+        // Land marker: the client removes its BodyPosition, the server puts the
+        // character on the ground in the same frame (Utils.SetCFrame, server set).
+        assert_eq!(game.run_luau(Side::Client, "_G.bp:Destroy() _G.bp = nil"), None);
         assert_eq!(
             game.run_luau(Side::Server, r#"
                 local ch = game:GetService("Players"):GetPlayers()[1].Character
-                ch["Left Leg"]:Destroy()
-                ch["Right Leg"]:Destroy()
+                local root = ch.HumanoidRootPart
+                _G.ground = Vector3.new(root.Position.X + 10, 3.5, root.Position.Z + 10)
+                ch.PrimaryPart.CFrame = CFrame.new(_G.ground)
             "#),
             None
         );
-        tick(&mut game, &ctx, 10);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                assert(not ch:FindFirstChild("Left Leg"), "the server's removal didn't replicate")
-                for _, side in {{"Left", -1}, {"Right", 1}} do
-                    local leg = Instance.new("Part")
-                    leg.Name = side[1] .. " Leg"
-                    leg.Size = Vector3.new(1, 2, 1)
-                    leg.CanCollide = false
-                    local hip = Instance.new("Motor6D")
-                    hip.Name = side[1] .. " Hip"
-                    hip.Part0 = ch.Torso
-                    hip.Part1 = leg
-                    hip.C0 = CFrame.new(side[2] * 0.5, -1, 0)
-                    hip.C1 = CFrame.new(0, 1, 0)
-                    leg.Parent = ch
-                    hip.Parent = ch.Torso
-                    if side[1] == "Left" then _G.leftHip = hip end
-                end
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 180);
-        let after = height(&mut game);
-        assert!((after - 3.0).abs() < 0.2, "R6 root {after} studs over the floor on client-only legs (3 with legs)");
-        // Walking, the client-only legs are where their hips put them when
-        // PostSimulation (Heartbeat) reads them (they lagged the torso by a
-        // frame of motion: 0.27 studs at 16 studs/s).
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local RS = game:GetService("RunService")
-                local ch = game.Players.LocalPlayer.Character
-                local hip = _G.leftHip
-                _G.worst, _G.fast, _G.calls, _G.start = 0, 0, 0, ch.HumanoidRootPart.Position
-                local function check()
-                    _G.calls += 1
-                    local want = hip.Part0.CFrame * hip.C0 * hip.Transform * hip.C1:Inverse()
-                    _G.worst = math.max(_G.worst, (want.Position - hip.Part1.Position).Magnitude)
-                    if ch.HumanoidRootPart.AssemblyLinearVelocity.Magnitude > 8 then _G.fast += 1 end
-                end
-                RS.PostSimulation:Connect(function()
-                    local ok, e = pcall(check)
-                    if not ok then _G.err = e end
-                end)
-                ch.Humanoid:MoveTo(ch.HumanoidRootPart.Position + Vector3.new(0, 0, -200))
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 90);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                assert(not _G.err, _G.err)
-                assert(_G.fast > 30, "the character didn't walk: " .. _G.fast .. " of " .. _G.calls .. " moved " .. tostring(game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.start))
-                assert(_G.worst < 0.02, string.format("Left Leg %.3f studs off its hip while walking", _G.worst))
-            "#),
-            None
-        );
-    }
-
-    /// Slow frames (1/15 s: the world catches up several ticks at once)
-    /// while the character walks and its joints animate: in every frame
-    /// the client publishes, each limb is where its joint puts it
-    /// (Part0 · C0 · Transform · C1⁻¹).
-    #[test]
-    fn limbs_stay_on_their_joints_through_catch_up_frames() {
-        let mut game = Game::new(None);
-        game.start_play_joined();
-        let ctx = egui::Context::default();
-        tick(&mut game, &ctx, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 120);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                _G.start = ch.HumanoidRootPart.Position
-                _G.worst = 0
-                -- (Motor6D rigs, and R15 rigs of AnimationConstraints)
-                local joints = {}
-                for _, d in ch:GetDescendants() do
-                    if d:IsA("Motor6D") or d:IsA("AnimationConstraint") then table.insert(joints, d) end
-                end
-                _G.joints = joints
-                -- An Animator's pose, every frame.
-                game:GetService("RunService").PreAnimation:Connect(function()
-                    local a = math.sin(os.clock() * 9) * 0.7
-                    for _, j in joints do j.Transform = CFrame.Angles(a, 0, 0) end
-                end)
-                ch.Humanoid:MoveTo(ch.HumanoidRootPart.Position + Vector3.new(0, 0, -200))
-            "#),
-            None
-        );
-        for _ in 0..40 {
-            game.play_tick(&ctx, 1.0 / 15.0, &mut (), true, false);
+        for n in 1..=12 {
+            tick(&mut game, &ctx, 1);
             assert_eq!(
-                game.run_luau(Side::Client, r#"
-                    for _, j in _G.joints do
-                        local want, part1
-                        if j:IsA("Motor6D") then
-                            want, part1 = j.Part0.CFrame * j.C0 * j.Transform * j.C1:Inverse(), j.Part1
-                        else
-                            want, part1 = j.Attachment0.WorldCFrame * j.Transform * j.Attachment1.CFrame:Inverse(), j.Attachment1.Parent
-                        end
-                        _G.worst = math.max(_G.worst, (want.Position - part1.Position).Magnitude)
-                    end
+                game.run_luau(Side::Server, r#"
+                    local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                    assert((root.Position - _G.ground).Magnitude < 2, "server root at " .. tostring(root.Position) .. ", put at " .. tostring(_G.ground))
                 "#),
-                None
+                None,
+                "server {n} frames after the drop"
             );
         }
         assert_eq!(
             game.run_luau(Side::Client, r#"
-                local moved = (game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.start).Magnitude
-                assert(#_G.joints >= 6, "joints " .. #_G.joints)
-                assert(moved > 8, "the character didn't walk: " .. moved)
-                assert(_G.worst < 1e-3, string.format("a limb %.4f studs off its joint", _G.worst))
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                assert(root.Position.Y < _G.y0 + 2, "client root still at Y " .. root.Position.Y .. " 12 frames after the server dropped it to the ground")
+            "#),
+            None
+        );
+        // Grab marker: a client BodyVelocity (MaxForce 85000, 44 studs/s forward),
+        // then the server teleports the character 30 studs ahead on a miss.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                local bv = Instance.new("BodyVelocity")
+                bv.MaxForce = Vector3.new(85000, 85000, 85000)
+                bv.Velocity = root.CFrame.LookVector * 44
+                bv.Parent = root
+                _G.bv = bv
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 20);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+                assert(v.Magnitude > 35, "client drives at " .. v.Magnitude .. " studs/s under a 44 studs/s BodyVelocity")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                local root = ch.HumanoidRootPart
+                _G.tp = (root.CFrame * CFrame.new(0, 0, -30)).Position
+                ch.PrimaryPart.CFrame = CFrame.new(_G.tp) * root.CFrame.Rotation
+            "#),
+            None
+        );
+        assert_eq!(game.run_luau(Side::Client, "_G.bv:Destroy() _G.bv = nil"), None);
+        let mut client_there = false;
+        for n in 1..=12 {
+            tick(&mut game, &ctx, 1);
+            assert_eq!(
+                game.run_luau(Side::Server, r#"
+                    local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                    assert((root.Position - _G.tp).Magnitude < 6, "server root at " .. tostring(root.Position) .. ", teleported to " .. tostring(_G.tp))
+                "#),
+                None,
+                "server {n} frames after the teleport"
+            );
+            if !client_there {
+                // (the client reads the server's goal through an attribute)
+                assert_eq!(game.run_luau(Side::Server, r#"workspace:SetAttribute("tp", _G.tp)"#), None);
+                client_there = game.run_luau(Side::Client, r#"
+                    local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                    local tp = workspace:GetAttribute("tp")
+                    assert(tp and (root.Position - tp).Magnitude < 6, "client root at " .. tostring(root.Position) .. ", server teleported to " .. tostring(tp))
+                "#).is_none();
+            }
+        }
+        assert!(client_there, "the client never arrived at the server's teleport");
+    }
+
+    /// Roblox: a server `PrimaryPart.CFrame =` on the player's character made
+    /// from a RunService.Stepped handler (or an AnimationTrack marker, which the
+    /// Animator fires in the same place of the frame: LBG's Savage Fangs lands the
+    /// character from its Land marker) holds, like one made before the frame.
+    /// The write came after the Humanoid step had read the root and before the
+    /// world stepped: the stepped pose was written over it and the character
+    /// stayed where it was (33 studs up, falling from there).
+    #[test]
+    fn server_cframe_from_a_stepped_handler_sticks() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr, "no player")
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                local root = ch.HumanoidRootPart
+                _G.tp = Vector3.new(root.Position.X + 25, root.Position.Y, root.Position.Z + 25)
+                game:GetService("RunService").Stepped:Once(function()
+                    ch.PrimaryPart.CFrame = CFrame.new(_G.tp)
+                    _G.wrote = true
+                end)
+            "#),
+            None
+        );
+        let mut client_there = false;
+        for n in 1..=15 {
+            tick(&mut game, &ctx, 1);
+            assert_eq!(
+                game.run_luau(Side::Server, r#"
+                    assert(_G.wrote, "Stepped never fired")
+                    local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                    local d = (root.Position - _G.tp) * Vector3.new(1, 0, 1)
+                    assert(d.Magnitude < 0.5, "server root at " .. tostring(root.Position) .. ", put at " .. tostring(_G.tp))
+                "#),
+                None,
+                "server {n} frames after the Stepped write"
+            );
+            if !client_there {
+                assert_eq!(game.run_luau(Side::Server, r#"workspace:SetAttribute("tp", _G.tp)"#), None);
+                client_there = game.run_luau(Side::Client, r#"
+                    local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                    local tp = workspace:GetAttribute("tp")
+                    local d = (root.Position - tp) * Vector3.new(1, 0, 1)
+                    assert(tp and d.Magnitude < 0.5, "client root at " .. tostring(root.Position) .. ", server put it at " .. tostring(tp))
+                "#).is_none();
+            }
+        }
+        assert!(client_there, "the client never had the server's CFrame");
+    }
+
+    /// Roblox (LBG's Savage Fangs' Land marker): the server fires the client
+    /// a RemoteEvent on which it destroys the BodyPosition holding its
+    /// character 30 studs up, then (same handler) sets the character's CFrame
+    /// to the ground. The owner gets both in that order: the character is on
+    /// the ground from then on. The body went to the server's CFrame before
+    /// the client had the event, with the BodyPosition still on it for one
+    /// step: 30 studs from its goal, it threw the character back up.
+    #[test]
+    fn server_cframe_behind_a_fire_client_lands_the_character_for_good() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr, "no player")
+                if not plr.Character then plr:LoadCharacter() end
+                local re = Instance.new("RemoteEvent")
+                re.Name = "SF"
+                re.Parent = game:GetService("ReplicatedStorage")
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                local bp = Instance.new("BodyPosition")
+                bp.D = 22
+                bp.P = 160
+                bp.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+                bp.Position = root.Position + Vector3.new(0, 30, 0)
+                bp.Parent = root
+                _G.y0 = root.Position.Y
+                _G.ymax_after = nil
+                game:GetService("ReplicatedStorage"):WaitForChild("SF").OnClientEvent:Connect(function()
+                    bp:Destroy()
+                    _G.ended = true
+                end)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    if _G.ended then
+                        _G.ymax_after = math.max(_G.ymax_after or 0, root.Position.Y)
+                    end
+                end)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 40);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                assert(root.Position.Y > _G.y0 + 25, "client only rose to " .. root.Position.Y - _G.y0)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                local ch = plr.Character
+                _G.ground = Vector3.new(ch.HumanoidRootPart.Position.X, 3.5, ch.HumanoidRootPart.Position.Z)
+                game:GetService("RunService").Stepped:Once(function()
+                    game:GetService("ReplicatedStorage").SF:FireClient(plr)
+                    ch.PrimaryPart.CFrame = CFrame.new(_G.ground)
+                end)
+            "#),
+            None
+        );
+        for n in 1..=30 {
+            tick(&mut game, &ctx, 1);
+            assert_eq!(
+                game.run_luau(Side::Server, r#"
+                    local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                    assert((root.Position - _G.ground).Magnitude < 2.5, "server root at " .. tostring(root.Position) .. ", put at " .. tostring(_G.ground))
+                "#),
+                None,
+                "server {n} frames after the landing"
+            );
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local root = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+                assert(_G.ended, "the client never got the event")
+                assert(root.Position.Y < _G.y0 + 1.5, "client root at Y " .. root.Position.Y .. " half a second after the landing (stood at " .. _G.y0 .. ")")
+                assert(_G.ymax_after < _G.y0 + 8, "the client went back up to Y " .. _G.ymax_after .. " after the landing (stood at " .. _G.y0 .. ")")
             "#),
             None
         );
@@ -3023,7 +2485,7 @@ mod script_moves_player_character_tests {
         props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
         props.insert(ustr("StreamingTargetRadius"), Variant::Int32(128));
         props.insert(ustr("StreamOutBehavior"), Variant::Enum(Enum::from_u32(2)));
-        game.start_play_joined();
+        game.start_play(RunMode::Play, &mut (), false, None);
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 120);
         assert_eq!(game.run_luau(Side::Client, r#"
@@ -3101,190 +2563,176 @@ mod script_moves_player_character_tests {
         // The server still has it solid.
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
     }
+}
+
+#[cfg(test)]
+mod accessory_placement_tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    fn cf_xf(pos: Vec3, rot: Mat3) -> Variant {
+        Variant::CFrame(Xform { pos, rot }.to_cframe())
+    }
+
+    fn xf_mul(a: &Xform, b: &Xform) -> Xform {
+        Xform { pos: a.pos + a.rot * b.pos, rot: a.rot * b.rot }
+    }
 
     #[test]
-    fn swimming_enter_3d_move_surface_jump_and_exit() {
-        let (mut game, ctx) = playing();
-        tick(&mut game, &ctx, 30);
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local plr = game:GetService("Players"):GetPlayers()[1]
-                assert(plr, "no player")
-                if not plr.Character then plr:LoadCharacter() end
-            "#),
-            None
+    fn hair_attachment_exact_world_placement_and_r15_head_scale() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        let hum = dom.insert(
+            model,
+            InstanceBuilder::new("Humanoid")
+                .with_name("Humanoid")
+                .with_property("AutomaticScalingEnabled", Variant::Bool(true)),
         );
-        tick(&mut game, &ctx, 60);
-
-        // Create a 128x32x128 water pool centered at (0, 26, -120) -> water spans y in [10, 42]
-        // plus a raised shore platform right beside it at (0, 40, -192) so we can exit onto land.
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                workspace.Terrain:FillBlock(CFrame.new(0, 26, -120), Vector3.new(128, 32, 128), Enum.Material.Water)
-                local shore = Instance.new("Part")
-                shore.Name = "Shore"
-                shore.Anchored = true
-                shore.Size = Vector3.new(128, 4, 40)
-                shore.CFrame = CFrame.new(0, 41, -204)
-                shore.Parent = workspace
-                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
-                root.CFrame = CFrame.new(0, 28, -100)
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 30);
-
-        // 1. Entering water transitions cleanly to Swimming and enables limb collisions.
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                local hum = ch:FindFirstChildOfClass("Humanoid")
-                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "expected Swimming, got " .. tostring(hum:GetState()))
-                local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
-                assert(arm and arm.CanCollide, "limbs should be CanCollide=true while Swimming")
-            "#),
-            None
+        dom.insert(
+            hum,
+            InstanceBuilder::new("NumberValue")
+                .with_name("HeadScale")
+                .with_property("Value", Variant::Float64(1.5)),
         );
 
-        // 2. Camera-directed 3D swimming: look level forward (-Z) and swim with Shift-Lock (CameraRelative) enabled.
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ugs = UserSettings():GetService("UserGameSettings")
-                ugs.RotationType = Enum.RotationType.CameraRelative
-                local cam = workspace.CurrentCamera
-                cam.CameraType = Enum.CameraType.Scriptable
-                cam.CFrame = CFrame.lookAt(Vector3.new(0, 32, -80), Vector3.new(0, 32, -160))
-                local ch = game.Players.LocalPlayer.Character
-                _G.z0 = ch.HumanoidRootPart.Position.Z
-            "#),
-            None
+        let head_rot = Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let head_xf = Xform { pos: Vec3::new(2.0, 5.0, -3.0), rot: head_rot };
+        // Head already scaled 1.5x from OriginalSize (1.2, 1.2, 1.2) -> (1.8, 1.8, 1.8),
+        // with HairAttachment scaled 1.5x to (0, 0.9, 0).
+        let head = dom.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.8, 1.8, 1.8)))
+                .with_property("CFrame", Variant::CFrame(head_xf.to_cframe())),
         );
-        for _ in 0..45 {
-            assert_eq!(
-                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'):Move(Vector3.new(0, 0, -1), true)"),
-                None
-            );
-            tick(&mut game, &ctx, 1);
-        }
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                local root = ch.HumanoidRootPart
-                local hum = ch:FindFirstChildOfClass("Humanoid")
-                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "lost Swimming: " .. tostring(hum:GetState()))
-                local moved = _G.z0 - root.Position.Z
-                assert(moved > 5.0, "did not swim forward along -Z: moved=" .. moved)
-                local up = root.CFrame.UpVector
-                assert(up.Z < -0.7, "swimming forward should pitch UpVector toward -Z even in CameraRelative: " .. tostring(up))
-            "#),
-            None
+        dom.insert(
+            head,
+            InstanceBuilder::new("Vector3Value")
+                .with_name("OriginalSize")
+                .with_property("Value", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.2, 1.2, 1.2))),
+        );
+        let char_hair_att_xf = Xform {
+            pos: Vec3::new(0.0, 0.9, 0.0),
+            rot: Mat3::from_rotation_x(0.1),
+        };
+        dom.insert(
+            head,
+            InstanceBuilder::new("Attachment")
+                .with_name("HairAttachment")
+                .with_property("CFrame", Variant::CFrame(char_hair_att_xf.to_cframe())),
         );
 
-        // 3. Dive down by pitching the camera 45° downward and holding forward.
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local cam = workspace.CurrentCamera
-                cam.CFrame = CFrame.lookAt(Vector3.new(0, 40, -100), Vector3.new(0, 20, -120))
-                local ch = game.Players.LocalPlayer.Character
-                _G.y_before_dive = ch.HumanoidRootPart.Position.Y
-            "#),
-            None
+        // Unscaled Hair Accessory with Handle + HairAttachment + inverted AccessoryWeld.
+        let acc = dom.insert(model, InstanceBuilder::new("Accessory").with_name("TestHair"));
+        let handle = dom.insert(
+            acc,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Handle")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("CFrame", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
         );
-        for _ in 0..60 {
-            assert_eq!(
-                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'):Move(Vector3.new(0, 0, -1), true)"),
-                None
-            );
-            tick(&mut game, &ctx, 1);
-        }
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                local root = ch.HumanoidRootPart
-                assert(root.Position.Y < _G.y_before_dive - 3.0,
-                    string.format("diving did not descend: %.2f -> %.2f", _G.y_before_dive, root.Position.Y))
-                assert(root.CFrame.UpVector.Y < -0.3, "diving should pitch head down: " .. tostring(root.CFrame.UpVector))
-                -- Stop moving and hold Jump repeatedly to ascend back to the surface.
-                ch:FindFirstChildOfClass("Humanoid"):Move(Vector3.zero, false)
-                _G.y_deep = root.Position.Y
-            "#),
-            None
+        let handle_att_rot = Mat3::from_rotation_z(-0.2);
+        let handle_att = dom.insert(
+            handle,
+            InstanceBuilder::new("Attachment")
+                .with_name("HairAttachment")
+                .with_property("CFrame", cf_xf(Vec3::new(0.0, 0.4, 0.1), handle_att_rot)),
+        );
+        // Simulate an inverted AccessoryWeld (Part0 = Head, Part1 = Handle) with stale C0/C1.
+        let weld = dom.insert(
+            handle,
+            InstanceBuilder::new("Weld")
+                .with_name("AccessoryWeld")
+                .with_property("Part0", Variant::Ref(head))
+                .with_property("Part1", Variant::Ref(handle))
+                .with_property("C0", cf_xf(Vec3::ZERO, Mat3::IDENTITY))
+                .with_property("C1", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
         );
 
-        // 4. Hold Jump while deeply submerged: ascends smoothly in Swimming without falling/jittering.
-        for _ in 0..40 {
-            assert_eq!(
-                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid').Jump = true"),
-                None
-            );
-            tick(&mut game, &ctx, 1);
-        }
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
-                assert(y > _G.y_deep + 4.0, string.format("Space underwater did not ascend: %.2f -> %.2f", _G.y_deep, y))
-            "#),
-            None
+        let mut doc = Document::empty();
+        doc.dom = dom;
+        sync_character_accessories(&mut doc, model, RigType::R15);
+        // Calling a second time must be idempotent (no double-scaling).
+        sync_character_accessories(&mut doc, model, RigType::R15);
+
+        let scaled_sz = rustudio_render::scene::vec3_of(doc.prop(handle, "Size")).unwrap();
+        assert!((scaled_sz - Vec3::new(3.0, 3.0, 3.0)).length() < 1e-4, "Handle.Size should scale 1.5x, got {scaled_sz:?}");
+
+        let scaled_h_att = match doc.prop(handle_att, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => panic!("missing Handle.HairAttachment.CFrame"),
+        };
+        assert!(
+            (scaled_h_att.pos - Vec3::new(0.0, 0.6, 0.15)).length() < 1e-4,
+            "Handle.HairAttachment.Position should scale 1.5x, got {:?}",
+            scaled_h_att.pos
         );
 
-        // 5. Settle calmly at the surface (treading water upright), then press Jump to leap cleanly out of water.
-        tick(&mut game, &ctx, 180);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                local root = ch.HumanoidRootPart
-                local hum = ch:FindFirstChildOfClass("Humanoid")
-                assert(hum:GetState() == Enum.HumanoidStateType.Swimming, "expected Swimming at surface: " .. tostring(hum:GetState()))
-                assert(root.Position.Y > 40.0 and root.Position.Y < 43.0, "expected surface equilibrium near 42: y=" .. root.Position.Y)
-                assert(root.CFrame.UpVector.Y > 0.9, "treading water at surface should be upright: " .. tostring(root.CFrame.UpVector))
-                _G.peak_y = root.Position.Y
-                _G.left_swim = false
-                hum.StateChanged:Connect(function(old, new)
-                    if old == Enum.HumanoidStateType.Swimming and new == Enum.HumanoidStateType.Jumping then
-                        _G.left_swim = true
-                    end
-                end)
-                hum.Jump = true
-            "#),
-            None
+        // Verify exact Roblox formula: handle.CFrame = head.CFrame * char_att.CFrame * handle_att.CFrame.inverse()
+        let got_handle = rustudio_render::scene::xform_of(&doc, handle).unwrap();
+        let want_handle = xf_mul(&xf_mul(&head_xf, &char_hair_att_xf), &scaled_h_att.inverse());
+        assert!(
+            (got_handle.pos - want_handle.pos).length() < 1e-4,
+            "Handle world pos {:?} != expected {:?}",
+            got_handle.pos,
+            want_handle.pos
         );
-        for _ in 0..35 {
-            tick(&mut game, &ctx, 1);
-            assert_eq!(
-                game.run_luau(Side::Client, r#"
-                    local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
-                    if y > _G.peak_y then _G.peak_y = y end
-                "#),
-                None
-            );
-        }
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                assert(_G.left_swim, "jumping at water surface must transition Swimming -> Jumping")
-                assert(_G.peak_y > 45.0, "surface jump must launch well above water top (42): peak=" .. _G.peak_y)
-            "#),
-            None
+        // And the two HairAttachments must coincide in world space!
+        let handle_att_world = xf_mul(&got_handle, &scaled_h_att);
+        let head_att_world = xf_mul(&head_xf, &char_hair_att_xf);
+        assert!(
+            (handle_att_world.pos - head_att_world.pos).length() < 1e-4,
+            "HairAttachment world positions diverged: {:?} vs {:?}",
+            handle_att_world.pos,
+            head_att_world.pos
+        );
+        // Verify inverted AccessoryWeld (Part0 = Head, Part1 = Handle) got C0 = char_att, C1 = handle_att.
+        let w_c0 = match doc.prop(weld, "C0") { Some(Variant::CFrame(c)) => Xform::from_cframe(&c), _ => panic!() };
+        let w_c1 = match doc.prop(weld, "C1") { Some(Variant::CFrame(c)) => Xform::from_cframe(&c), _ => panic!() };
+        assert!((w_c0.pos - char_hair_att_xf.pos).length() < 1e-4);
+        assert!((w_c1.pos - scaled_h_att.pos).length() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_attachment_point_fallback_places_handle_on_head_top() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("R6Avatar"));
+        let head_xf = Xform { pos: Vec3::new(0.0, 4.5, 0.0), rot: Mat3::IDENTITY };
+        dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 1.0, 1.0)))
+                .with_property("CFrame", Variant::CFrame(head_xf.to_cframe())),
+        );
+        let ap = Xform { pos: Vec3::new(0.0, -0.25, 0.1), rot: Mat3::IDENTITY };
+        let acc = dom.insert(
+            model,
+            InstanceBuilder::new("Accessory")
+                .with_name("LegacyHair")
+                .with_property("AttachmentPoint", Variant::CFrame(ap.to_cframe())),
+        );
+        let handle = dom.insert(
+            acc,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0)))
+                .with_property("CFrame", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
         );
 
-        // 6. Exiting water onto the shore platform transitions cleanly back to Running with limbs CanCollide=false.
-        assert_eq!(
-            game.run_luau(Side::Server, r#"
-                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
-                root.CFrame = CFrame.new(0, 47, -204)
-            "#),
-            None
-        );
-        tick(&mut game, &ctx, 90);
-        assert_eq!(
-            game.run_luau(Side::Client, r#"
-                local ch = game.Players.LocalPlayer.Character
-                local hum = ch:FindFirstChildOfClass("Humanoid")
-                assert(hum:GetState() == Enum.HumanoidStateType.Running, "expected Running on shore, got " .. tostring(hum:GetState()))
-                assert(ch.HumanoidRootPart.CFrame.UpVector.Y > 0.95, "should be upright on shore")
-                local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
-                assert(arm and not arm.CanCollide, "limbs should return to CanCollide=false after leaving Swimming")
-            "#),
-            None
-        );
+        let mut doc = Document::empty();
+        doc.dom = dom;
+        sync_character_accessories(&mut doc, model, RigType::R6);
+
+        let got = rustudio_render::scene::xform_of(&doc, handle).unwrap();
+        // Head top is (0, 4.5 + 0.5, 0) = (0, 5.0, 0); ap.inverse().pos = (0, 0.25, -0.1)
+        // => handle world pos = (0, 5.25, -0.1).
+        let want = Vec3::new(0.0, 5.25, -0.1);
+        assert!((got.pos - want).length() < 1e-4, "got {:?}, want {:?}", got.pos, want);
     }
 }

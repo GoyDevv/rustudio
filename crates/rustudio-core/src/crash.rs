@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Where reports go.
+/// Where reports go. On Android the app's external files folder
+/// (`Android/data/<package>/files/crash`, readable over USB and `adb pull`
+/// without root; the cache folder is private and the system may clear it).
 pub fn dir() -> PathBuf {
     #[cfg(target_os = "android")]
-    if let Some(ext) = crate::android_ffi::logs_dir() {
-        return ext.join("crash");
-    }
+    return crate::android_dirs::data_dir().join("crash");
+    #[cfg(not(target_os = "android"))]
     crate::paths::cache().join("rustudio").join("crash")
 }
 
@@ -26,6 +27,11 @@ static SIGNAL_PATH: OnceLock<CString> = OnceLock::new();
 /// The first fatal event writes the report; a panic that then aborts must
 /// not overwrite its own report with the abort's.
 static WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// Disarms core crash reporting during normal application exit.
+pub fn begin_shutdown() {
+    WRITTEN.store(true, Ordering::SeqCst);
+}
 
 thread_local! {
     /// Inside `recoverable`: a panic here is caught and handled, not a crash.
@@ -63,12 +69,45 @@ fn header(kind: &str) -> String {
     format!(
         "rustudio {} ({}) crashed: {kind}\npid {}\nargs: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        option_env!("RUSTUDIO_GIT_SHA")
-            .or(option_env!("RUSTUDIO_GIT"))
-            .unwrap_or("unknown commit"),
+        option_env!("RUSTUDIO_GIT").unwrap_or("unknown commit"),
         std::process::id(),
         args_line()
     )
+}
+
+/// The report this process wrote (the panic hook's), if any.
+static LAST_REPORT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The last [`NOTES_KEPT`] notes (`note`), oldest first.
+static NOTES: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const NOTES_KEPT: usize = 24;
+
+/// Keeps `line` for the crash report: the panic hook's report ends with
+/// the last [`NOTES_KEPT`] notes, so a report says what led up to it — a
+/// GPU error or a lost device (src/android/mod.rs install_gpu_error_handler),
+/// a memory warning. (The fatal-signal report can't: it takes no locks.)
+pub fn note(line: impl Into<String>) {
+    if let Ok(mut n) = NOTES.lock() {
+        if n.len() >= NOTES_KEPT {
+            n.pop_front();
+        }
+        n.push_back(format!("{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), line.into()));
+    }
+}
+
+fn notes_block() -> String {
+    match NOTES.try_lock() {
+        Ok(n) if !n.is_empty() => {
+            let mut s = String::from("\nrecent notes (oldest first):\n");
+            for l in n.iter() {
+                s.push_str(l);
+                s.push('\n');
+            }
+            s
+        }
+        _ => String::new(),
+    }
 }
 
 fn write_report(body: &str) -> Option<PathBuf> {
@@ -77,7 +116,23 @@ fn write_report(body: &str) -> Option<PathBuf> {
     let path = d.join(format!("{}-{}.txt", stamp(), std::process::id()));
     let mut f = std::fs::File::create(&path).ok()?;
     f.write_all(body.as_bytes()).ok()?;
+    if let Ok(mut l) = LAST_REPORT.lock() {
+        *l = Some(path.clone());
+    }
     Some(path)
+}
+
+/// A report of a fatal event that is neither a panic nor a signal — the
+/// GPU device lost under the editor (src/android/mod.rs `gpu_watch`) —
+/// with the recent notes; the next start lists it like the others.
+pub fn write_event(kind: &str, body: &str) -> Option<PathBuf> {
+    write_report(&format!("{}{body}\n{}", header(kind), notes_block()))
+}
+
+/// The report this process's panic hook wrote, if a panic happened (the
+/// Android entry names it in logcat before leaving).
+pub fn last_report() -> Option<PathBuf> {
+    LAST_REPORT.lock().ok().and_then(|l| l.clone())
 }
 
 /// Install the panic hook and the fatal-signal handlers. Call first in main.
@@ -107,8 +162,9 @@ pub fn install() {
             crate::diagnostics::panic_at(&loc);
             let bt = Backtrace::force_capture();
             let body = format!(
-                "{}panic in thread '{name}' at {loc}:\n{msg}\n\nbacktrace:\n{bt}\n",
-                header("panic")
+                "{}panic in thread '{name}' at {loc}:\n{msg}\n\nbacktrace:\n{bt}\n{}",
+                header("panic"),
+                notes_block()
             );
             if let Some(p) = write_report(&body) {
                 eprintln!("rustudio: crash report written to {}", p.display());
@@ -198,12 +254,23 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
                     w(b"rustudio crashed: fatal signal ");
                     w(sig_name(sig));
                     w(b"\n\n");
-                    libc::alarm(5);
-                    // Not async-signal-safe; we are dying anyway.
-                    let body = format!("{}backtrace:\n{}\n", header("signal"), Backtrace::force_capture());
-                    w(body.as_bytes());
+                    // On Android the backtrace is debuggerd's: the handler
+                    // before this one writes the tombstone (`adb logcat -b
+                    // crash`: the signal, the abort message, every thread's
+                    // stack, the maps) out of process. Capturing one here
+                    // under the alarm has ended runs that were out of
+                    // memory with SIGALRM instead, and no tombstone.
+                    #[cfg(target_os = "android")]
                     libc::close(fd);
-                    libc::alarm(0);
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        libc::alarm(5);
+                        // Not async-signal-safe; we are dying anyway.
+                        let body = format!("{}backtrace:\n{}\n", header("signal"), Backtrace::force_capture());
+                        w(body.as_bytes());
+                        libc::close(fd);
+                        libc::alarm(0);
+                    }
                 }
             }
         }

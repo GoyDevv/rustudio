@@ -46,12 +46,6 @@ pub struct RunHarness {
     /// `--no-render`: no GPU device on purpose (src/offscreen.rs); shots
     /// write no picture.
     pub no_render: bool,
-    /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack)
-    /// starts shown: false by default in `--headless` / `--no-render` runs
-    /// unless overridden by `--show-core-ui` or `RUSTUDIO_SHOW_CORE_UI=1`.
-    pub show_core_gui: bool,
-    /// True when `show_core_gui` was explicitly forced by CLI or env.
-    pub show_core_gui_explicit: bool,
     /// `--seconds N` without --bench in a --no-ui run: end the run at N
     /// seconds on the harness clock (from Play's start with --from-play).
     pub end_after: Option<f32>,
@@ -83,29 +77,10 @@ pub struct HarnessInput {
     pub pointer: Option<egui::Pos2>,
     /// `--shift S:HOLD`: Shift held (egui reports it as a modifier, not a key).
     pub shift: bool,
-    /// Modifiers held through a `--ldrag alt+…` / `alt+shift+…` (mouse-as-touch's
-    /// pinch and two-finger pan).
-    pub mods: egui::Modifiers,
 }
 
 /// The process's exit code once a harness run finished (finish_run).
 pub static EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-/// Resolves whether Play Core UI (topbar, leaderboard, chat, backpack) starts
-/// shown and whether that value was explicitly overridden.
-///
-/// Precedence: explicit CLI flag (`--show-core-ui` / `--hide-core-ui` /
-/// `--no-core-ui`) > `RUSTUDIO_SHOW_CORE_UI` env var > `!headless`.
-pub fn resolve_show_core_gui(cli: Option<bool>, env: Option<&str>, headless: bool) -> (bool, bool) {
-    if let Some(v) = cli {
-        return (v, true);
-    }
-    if let Some(v) = env.map(str::trim).filter(|s| !s.is_empty()) {
-        let on = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
-        return (on, true);
-    }
-    (!headless, false)
-}
 
 impl RunHarness {
     /// Whether StudioTestService:EndTest ends the whole run here (a --no-ui
@@ -192,7 +167,6 @@ impl RunHarness {
                     Level::Info => "info",
                     Level::Warn => "warning",
                     Level::Error => "error",
-                    Level::System => "system",
                 };
                 serde_json::json!({"level": level, "text": l.text.replace(STACK_MARK, "")})
             })
@@ -215,7 +189,9 @@ impl RunHarness {
         serde_json::json!({
             "ended": reason,
             "exit_code": code,
-            "state": if self.play_started.is_some() { "play" } else { "edit" },
+            // (what the run is in as it ends: a Play the Stop button ended
+            // reads "edit")
+            "state": if game.is_playing() { "play" } else { "edit" },
             "no_ui": self.no_ui,
             "end_test_value": value,
             "seconds": self.now(),
@@ -347,26 +323,31 @@ impl RunHarness {
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
-            let due: Vec<(Option<usize>, String)> = self.input
+            let due: Vec<(bool, bool, String)> = self.input
                 .actions
                 .iter()
                 .filter_map(|(at, a)| match a {
-                    HarnessAction::Luau(true, code) if *at <= t => Some((None, code.clone())),
-                    HarnessAction::Luau(false, code) if *at <= t => Some((Some(1), code.clone())),
-                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((Some(*idx), code.clone())),
+                    HarnessAction::Luau(server, code) if *at <= t => Some((*server, false, code.clone())),
+                    HarnessAction::LuauCore(code) if *at <= t => Some((false, true, code.clone())),
                     _ => None,
                 })
                 .collect();
             if !due.is_empty() {
-                self.input.actions.retain(|(at, a)| {
-                    !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) && *at <= t)
-                });
-                for (client_idx, code) in due {
-                    let res = match client_idx {
-                        None => game.run_luau(rustudio_engine::runtime::Side::Server, &code),
-                        Some(idx) => game.run_luau_client(idx.saturating_sub(1), &code),
+                self.input
+                    .actions
+                    .retain(|(at, a)| !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauCore(..)) && *at <= t));
+                for (server, core, code) in due {
+                    let side = if server {
+                        rustudio_engine::runtime::Side::Server
+                    } else {
+                        rustudio_engine::runtime::Side::Client
                     };
-                    if let Some(e) = res {
+                    let err = if core {
+                        game.run_luau_as(side, &code, rustudio_engine::runtime::security::CORE)
+                    } else {
+                        game.run_luau(side, &code)
+                    };
+                    if let Some(e) = err {
                         game.error(format!("--luau: {e}"));
                     }
                 }
@@ -416,34 +397,6 @@ impl RunHarness {
             })
         });
         if let Some(image) = shot {
-            // RUSTUDIO_SAVE_PLACE=FILE.rbxl: Workspace and Lighting as drawn
-            // at the first shot, for offline repros of a played map
-            // (without PackageLinks, whose PackageContent a server sends
-            // as a string the file format refuses).
-            if let Ok(place) = std::env::var("RUSTUDIO_SAVE_PLACE") {
-                if self.shot_next == 0 {
-                    let doc = &game.doc;
-                    let roots: Vec<_> = doc
-                        .dom
-                        .root()
-                        .children()
-                        .iter()
-                        .copied()
-                        .filter(|c| doc.class_of(*c).is_some_and(|k| k == "Workspace" || k == "Lighting"))
-                        .collect();
-                    let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
-                    doc.dom.clone_multiple_into_external(&roots, &mut dom);
-                    let links: Vec<_> = dom.descendants().filter(|i| i.class == "PackageLink").map(|i| i.referent()).collect();
-                    for r in links {
-                        dom.destroy(r);
-                    }
-                    let copy = rustudio_core::doc::Document::from_play_dom(dom, String::new());
-                    match copy.encode_all(false).and_then(|b| std::fs::write(&place, b).map_err(|e| e.to_string())) {
-                        Ok(()) => eprintln!("[place] {place}"),
-                        Err(e) => eprintln!("save place failed: {e}"),
-                    }
-                }
-            }
             if let Ok(hdr_path) = std::env::var("RUSTUDIO_DUMP_HDR") {
                 if let Some((w,h,data)) = game.renderer.as_ref().zip(game.render_state.as_ref()).and_then(|(r,rs)| r.read_hdr(rs)) {
                     if std::fs::write(&hdr_path, data).is_ok() { eprintln!("HDR {w} {h} RGBA16Float {hdr_path}"); }
@@ -548,9 +501,6 @@ impl RunHarness {
                     if let Some(profile) = game.worker_lua_profile(frames) {
                         report["gameplay_lua"] = profile;
                     }
-                    if let Some(api) = game.worker_api_profile(frames) {
-                        report["gameplay_api"] = api;
-                    }
                     if let Some(scripts) = rustudio_engine::script_profiler::bench_report() {
                         report["scripts"] = scripts;
                     }
@@ -631,10 +581,11 @@ pub enum HarnessAction {
     /// going down / up.
     PointerAt(f32, f32),
     LeftButton(f32, f32, bool),
-    /// `--luau server|client FILE@S`: run Luau on that side of Play.
+    /// `--luau server|client|core FILE@S`: run Luau on that side of Play
+    /// (`core`: on the client at CoreScript identity, as the in-game menu
+    /// runs — the chunk can require RobloxGui.Modules).
     Luau(bool, String),
-    /// `--luau client:N FILE@S`: run Luau on a specific simulated client (1-based).
-    LuauClient(usize, String),
+    LuauCore(String),
     /// `--action NAME@S`: a Studio menu action by id (`panel_output` closes
     /// or opens the Output panel, resizing the 3D view mid-run).
     UiAction(String),
@@ -643,8 +594,6 @@ pub enum HarnessAction {
     /// frames, as a real click arrives (egui widgets need the hover first).
     UiPointer(f32, f32),
     UiButton(f32, f32, bool),
-    /// Modifiers held from now on (`--ldrag alt+…`).
-    Mods(egui::Modifiers),
 }
 
 pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
@@ -692,20 +641,6 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
 }
 
 impl HarnessAction {
-    /// Parses the target side of `--luau server|client[:N] FILE@S`.
-    pub fn parse_luau(side: &str, code: String) -> Result<HarnessAction, String> {
-        if let Some(rest) = side.strip_prefix("client:") {
-            match rest.parse::<usize>() {
-                Ok(n) if n >= 1 => Ok(HarnessAction::LuauClient(n, code)),
-                _ => Err(format!(
-                    "--luau: bad client index in {side:?} (expected client:N with N >= 1)"
-                )),
-            }
-        } else {
-            Ok(HarnessAction::Luau(side != "client", code))
-        }
-    }
-
     /// "X,Y@S" for clicks, "[MOD+]NAME@S" for a key tap, "[MOD+]NAME@S:HOLD" to hold
     /// it HOLD seconds.
     pub fn parse(s: &str, click: bool) -> Option<Vec<(f32, HarnessAction)>> {
@@ -801,14 +736,6 @@ impl HarnessAction {
     }
 
     pub fn parse_ldrag(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
-        // (alt+ / alt+shift+: the modifiers held through the drag)
-        let (mods, s) = if let Some(rest) = s.strip_prefix("alt+shift+") {
-            (egui::Modifiers { alt: true, shift: true, ..Default::default() }, rest)
-        } else if let Some(rest) = s.strip_prefix("alt+") {
-            (egui::Modifiers { alt: true, ..Default::default() }, rest)
-        } else {
-            (egui::Modifiers::NONE, s)
-        };
         let (what, at) = s.split_once('@')?;
         let at: f32 = at.trim().parse().ok()?;
         let (a, b) = what.split_once('>')?;
@@ -823,10 +750,6 @@ impl HarnessAction {
             v.push((at + 0.05 * k as f32, HarnessAction::PointerAt(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f)));
         }
         v.push((at + 0.6, HarnessAction::LeftButton(x2, y2, false)));
-        if mods != egui::Modifiers::NONE {
-            v.insert(0, (at - 0.25, HarnessAction::Mods(mods)));
-            v.push((at + 0.7, HarnessAction::Mods(egui::Modifiers::NONE)));
-        }
         Some(v)
     }
 
@@ -862,9 +785,7 @@ impl HarnessAction {
 
 impl HarnessInput {
     /// Timed harness input, injected like real events.
-    /// `view_scale`: window points per view unit (a simulated device's
-    /// scale: --click X,Y are then the device screen's points).
-    pub fn inject(&mut self, view: egui::Rect, view_scale: f32, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
+    pub fn inject(&mut self, view: egui::Rect, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
         let Some(t) = now else { return };
         // No 3D view yet (the start page): clicks are window coordinates.
         let vp = if view.is_finite() {
@@ -890,15 +811,15 @@ impl HarnessInput {
                 i += 1;
                 continue;
             }
-            if matches!(self.actions[i].1, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) {
+            if matches!(self.actions[i].1, HarnessAction::Luau(..) | HarnessAction::LuauCore(..)) {
                 i += 1;
                 continue;
             }
             let (_, a) = self.actions.remove(i);
             match a {
-                HarnessAction::Luau(..) | HarnessAction::LuauClient(..) => {}
+                HarnessAction::Luau(..) | HarnessAction::LuauCore(..) => {}
                 HarnessAction::Click(x, y) => {
-                    let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
+                    let p = if locked { held_at } else { vp.min + egui::vec2(x, y) };
                     if !locked {
                         raw.events.push(egui::Event::PointerMoved(p));
                     }
@@ -951,7 +872,7 @@ impl HarnessInput {
                 }
                 HarnessAction::Paste(text) => raw.events.push(egui::Event::Paste(text)),
                 HarnessAction::Wheel(n, at) => {
-                    let p = at.map_or(vp.center(), |(x, y)| vp.min + egui::vec2(x, y) * view_scale);
+                    let p = at.map_or(vp.center(), |(x, y)| vp.min + egui::vec2(x, y));
                     raw.events.push(egui::Event::PointerMoved(p));
                     raw.events.push(egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
@@ -962,10 +883,6 @@ impl HarnessInput {
                 }
                 HarnessAction::Text(text) => raw.events.push(egui::Event::Text(text)),
                 HarnessAction::Shift(on) => self.shift = on,
-                HarnessAction::Mods(m) => {
-                    self.mods = m;
-                    raw.events.push(egui::Event::ModifiersChanged(m));
-                }
                 HarnessAction::RightButton(pressed) => {
                     let p = if locked { held_at } else { vp.center() };
                     if !locked {
@@ -980,11 +897,11 @@ impl HarnessInput {
                 }
                 HarnessAction::PointerAt(x, y) => {
                     if !locked {
-                        raw.events.push(egui::Event::PointerMoved(vp.min + egui::vec2(x, y) * view_scale));
+                        raw.events.push(egui::Event::PointerMoved(vp.min + egui::vec2(x, y)));
                     }
                 }
                 HarnessAction::LeftButton(x, y, pressed) => {
-                    let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
+                    let p = if locked { held_at } else { vp.min + egui::vec2(x, y) };
                     if !locked {
                         raw.events.push(egui::Event::PointerMoved(p));
                     }
@@ -1113,21 +1030,4 @@ pub fn frame_grid(dt: f32) -> f32 {
     // period of that is held against the frames that follow.)
     *owed = (*owed - n / hz).max(-0.25 / hz);
     n / hz
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_show_core_gui;
-
-    #[test]
-    fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {
-        assert_eq!(resolve_show_core_gui(None, None, false), (true, false));
-        assert_eq!(resolve_show_core_gui(None, None, true), (false, false));
-        assert_eq!(resolve_show_core_gui(Some(true), None, true), (true, true));
-        assert_eq!(resolve_show_core_gui(Some(false), None, false), (false, true));
-        assert_eq!(resolve_show_core_gui(None, Some("1"), true), (true, true));
-        assert_eq!(resolve_show_core_gui(None, Some("0"), false), (false, true));
-        assert_eq!(resolve_show_core_gui(None, Some("false"), false), (false, true));
-        assert_eq!(resolve_show_core_gui(Some(false), Some("1"), false), (false, true));
-    }
 }

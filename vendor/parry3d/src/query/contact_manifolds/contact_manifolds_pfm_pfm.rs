@@ -59,10 +59,7 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
     // We use very small thresholds for the manifold update because something to high would
     // cause numerical drifts with the effect of introducing bumps in
     // what should have been smooth rolling motions.
-    // Tighter angular threshold (1 - 1e-6 ≈ 0.08°) prevents rolling convex polyhedra
-    // from freezing stale local anchors across multiple 240 Hz ticks while still keeping
-    // resting / pure-translation manifolds stable.
-    if manifold.try_update_contacts_eps(pos12, 1.0 - 1.0e-6, 1.0e-6) {
+    if manifold.try_update_contacts_eps(pos12, crate::utils::COS_1_DEGREES, 1.0e-6) {
         return;
     }
 

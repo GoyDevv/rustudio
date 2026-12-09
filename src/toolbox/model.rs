@@ -15,16 +15,19 @@ pub enum Price {
     Free,
     /// US cents.
     Cents(u64),
+    /// Avatar Marketplace Robux price (still insertable into Studio places for free).
+    Robux(u64),
     /// Not on sale (own creations, inventory items).
     OffSale,
 }
 
 impl Price {
-    /// Studio's label: "FREE" on the Creator Store cards, "$9.99".
+    /// Studio's label: "FREE" on the Creator Store cards, "$9.99", "R$ 100".
     pub fn label(self, store_style: bool) -> String {
         match self {
             Price::Free => if store_style { "FREE".into() } else { "Free".into() },
             Price::Cents(c) => format!("${}.{:02}", c / 100, c % 100),
+            Price::Robux(r) => format!("R$ {r}"),
             Price::OffSale | Price::Unknown => String::new(),
         }
     }
@@ -39,9 +42,6 @@ pub struct Creator {
     pub name: String,
     /// 1 user, 2 group (Toolbox's numbering).
     pub kind: u8,
-    /// Creator Store ID/phone verification (`creator.verified` / `isVerifiedCreator`).
-    /// This is NOT Roblox's blue Verified Badge (`hasVerifiedBadge`); Studio
-    /// shows no badge when `true` and an unverified warning icon when `false`.
     pub verified: bool,
 }
 
@@ -118,12 +118,18 @@ impl Asset {
             self.price = o.price;
         }
         self.has_scripts |= o.has_scripts;
+        if self.script_count == 0 {
+            self.script_count = o.script_count;
+        }
         if self.created.is_empty() {
             self.created = o.created.clone();
             self.updated = o.updated.clone();
         }
         if self.category_path.is_empty() {
             self.category_path = o.category_path.clone();
+        }
+        if self.sub_types.is_empty() {
+            self.sub_types = o.sub_types.clone();
         }
         if self.triangles.is_none() {
             self.triangles = o.triangles;
@@ -306,6 +312,57 @@ pub fn parse_id_list(v: &Value) -> Page {
     page
 }
 
+/// `catalog.roblox.com/v1/search/items/details`: Avatar Marketplace accessories.
+pub fn parse_catalog_search(v: &Value) -> Page {
+    let mut page = Page::default();
+    for e in arr(v, "data") {
+        // Only insertable Asset items (skip Bundles if any appear).
+        if let Some(it) = e.get("itemType").and_then(|x| x.as_str()) {
+            if !it.eq_ignore_ascii_case("Asset") {
+                continue;
+            }
+        }
+        let Some(id) = num(e.get("id")).filter(|i| *i > 0) else { continue };
+        let creator_kind = if s(e, "creatorType").eq_ignore_ascii_case("Group") { 2 } else { 1 };
+        let price_status = s(e, "priceStatus");
+        let price = if price_status.eq_ignore_ascii_case("Free") {
+            Price::Free
+        } else if price_status.eq_ignore_ascii_case("Off Sale") {
+            Price::OffSale
+        } else {
+            match num(e.get("price")).or_else(|| num(e.get("lowestPrice"))) {
+                Some(0) => Price::Free,
+                Some(r) => Price::Robux(r),
+                None => Price::Unknown,
+            }
+        };
+        let asset = Asset {
+            id,
+            name: s(e, "name"),
+            description: s(e, "description"),
+            type_id: num(e.get("assetType")).unwrap_or(8) as u32,
+            creator: Creator {
+                id: num(e.get("creatorTargetId")).unwrap_or(0),
+                name: s(e, "creatorName"),
+                kind: creator_kind,
+                verified: b(e.get("creatorHasVerifiedBadge")),
+            },
+            price,
+            detailed: true,
+            ..Default::default()
+        };
+        page.ids.push(id);
+        page.assets.push(asset);
+    }
+    page.next = v
+        .get("nextPageCursor")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.is_empty())
+        .map(str::to_string);
+    page.total = num(v.get("totalResults"));
+    page
+}
+
 /// `toolbox-service/v1/items/details`.
 pub fn parse_details(v: &Value) -> Vec<Asset> {
     let mut out = Vec::new();
@@ -383,6 +440,7 @@ pub fn parse_develop(v: &Value) -> Vec<Asset> {
                 created: s(e, "created"),
                 updated: s(e, "updated"),
                 price: Price::Free,
+                detailed: true,
                 ..Default::default()
             })
         })
@@ -618,6 +676,7 @@ mod tests {
             let _ = parse_groups(&v);
             let _ = parse_develop(&v);
             let _ = parse_home_config(&v);
+            let _ = parse_catalog_search(&v);
             let _ = error_message(400, t);
         }
         let v: Value = serde_json::from_str("{\"data\":[{\"id\":\"12\"}]}").unwrap();

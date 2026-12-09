@@ -10,7 +10,7 @@
 //! Debug and Display print `<redacted>`.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::api::AssetDownloadError;
 use crate::{Error, Result};
 
 pub const AUTHENTICATED_URL: &str = "https://users.roblox.com/v1/users/authenticated";
-pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v2/avatar/avatar";
+pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v1/avatar";
 pub const MY_UNIVERSES_URL: &str = "https://develop.roblox.com/v1/user/universes";
 /// The Roblox place the editor has open (0: none), sent with asset requests.
 pub static PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -33,6 +33,9 @@ pub fn set_place_context(place_id: u64) {
 }
 
 pub const ASSET_V2_URL: &str = "https://assetdelivery.roblox.com/v2/assetId";
+pub const ASSET_V1_URL: &str = "https://assetdelivery.roblox.com/v1/asset/";
+pub const ASSET_BATCH_URL: &str = "https://assetdelivery.roblox.com/v1/assets/batch";
+const STUDIO_ASSET_USER_AGENT: &str = "RobloxStudio/WinInet RobloxApp/0.744.0.7441077 (GlobalDist; RobloxDirectDownload)";
 
 const KEYRING_SERVICE: &str = "rustudio";
 const KEYRING_KEY: &str = "roblox-cookie";
@@ -67,12 +70,75 @@ impl std::fmt::Display for Cookie {
     }
 }
 
+fn trim_cookie_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+    })
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let mut chars = s.chars();
+    let (Some(first), Some(last)) = (chars.next(), chars.next_back()) else {
+        return s;
+    };
+    let matched = matches!(
+        (first, last),
+        ('"', '"') | ('\'', '\'') | ('\u{201c}', '\u{201d}') | ('\u{2018}', '\u{2019}')
+    );
+    if matched {
+        &s[first.len_utf8()..s.len() - last.len_utf8()]
+    } else {
+        s
+    }
+}
+
 impl Cookie {
-    /// From the raw line (with or without the `.ROBLOSECURITY=` prefix).
+    /// Normalizes a pasted or stored `.ROBLOSECURITY` cookie: strips leading
+    /// blank/comment lines, surrounding quotes, `Cookie:` / `Set-Cookie:`
+    /// prefixes, `.ROBLOSECURITY=` labels, trailing `;` attributes, and
+    /// wrapped whitespace while preserving `_|WARNING:...` intact.
     pub fn new(raw: &str) -> Option<Cookie> {
-        let v = raw.lines().next()?.trim();
-        let v = v.strip_prefix(".ROBLOSECURITY=").unwrap_or(v).trim();
-        (!v.is_empty()).then(|| Cookie(v.to_string()))
+        let joined: String = raw
+            .lines()
+            .map(trim_cookie_ws)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        let mut s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(&joined)));
+        if let Some(rest) = s
+            .get(..11)
+            .filter(|p| p.eq_ignore_ascii_case("set-cookie:"))
+            .map(|_| &s[11..])
+        {
+            s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(rest)));
+        } else if let Some(rest) = s
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("cookie:"))
+            .map(|_| &s[7..])
+        {
+            s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(rest)));
+        }
+        let extracted = if let Some(val) = s.split(';').find_map(|part| {
+            let (name, val) = part.split_once('=')?;
+            trim_cookie_ws(name)
+                .eq_ignore_ascii_case(".ROBLOSECURITY")
+                .then_some(val)
+        }) {
+            val
+        } else {
+            s.split(';').next().unwrap_or(s)
+        };
+        let v = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(extracted)));
+        let cleaned: String = v
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+            })
+            .collect();
+        if cleaned.is_empty() || cleaned.bytes().any(|b| b < 0x21 || b >= 0x7f) {
+            return None;
+        }
+        Some(Cookie(cleaned))
     }
 
     pub(crate) fn header(&self) -> String {
@@ -99,17 +165,10 @@ pub fn cookie_file() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTUDIO_COOKIE_FILE") {
         return PathBuf::from(p);
     }
-    #[cfg(target_os = "ios")]
-    let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support"))
-        .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(target_os = "android")]
-    let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("config"))
-        .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("rustudio").join("roblox-cookie")
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("rustudio")
+        .join("roblox-cookie")
 }
 
 /// Where a loaded cookie came from.
@@ -130,7 +189,7 @@ fn keyring_disabled() -> bool {
 /// rustudio key roblox-cookie`, plus `user <id>` for saved accounts). The
 /// keyring crate looks items up by `service` and `username`, so it doesn't
 /// see them. One is read once, moved into the keyring and then removed.
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(test)))]
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 mod legacy {
     use super::Cookie;
     use std::process::{Command, Stdio};
@@ -161,7 +220,7 @@ mod legacy {
 }
 
 /// Nothing was ever stored with `secret-tool` here.
-#[cfg(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test)))]
+#[cfg(not(any(all(unix, not(target_os = "macos")), test)))]
 mod legacy {
     use super::Cookie;
 
@@ -202,12 +261,8 @@ fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
     if keyring_disabled() {
         return None;
     }
-    match crate::store::load(user) {
-        Ok(Some(v)) => return Cookie::new(&String::from_utf8_lossy(&v)),
-        Ok(None) => {}
-        // Don't fall back to an older `secret-tool` copy on a transient keyring
-        // error, or a stale cookie could replace/masquerade as the active one.
-        Err(_) => return None,
+    if let Ok(Some(v)) = crate::store::load(user) {
+        return Cookie::new(&String::from_utf8_lossy(&v));
     }
     let c = legacy::lookup(legacy_attrs)?;
     if crate::store::save(user, c.0.as_bytes()).is_ok() {
@@ -289,47 +344,32 @@ pub fn account_forget(user_id: u64) {
 /// Next to the cookie file: the one-way key of the file's cookie once it has
 /// been imported, so a file left in place doesn't take the active slot back
 /// after a switch. A new value pasted into the file still wins.
-fn file_marker(file: &Path) -> PathBuf {
-    let mut p = file.as_os_str().to_owned();
+fn file_marker() -> PathBuf {
+    let mut p = cookie_file().into_os_string();
     p.push(".imported");
     PathBuf::from(p)
 }
 
-fn file_seen(file: &Path, c: &Cookie) -> bool {
-    std::fs::read_to_string(file_marker(file)).is_ok_and(|s| s.trim() == c.cache_key())
+fn file_seen(c: &Cookie) -> bool {
+    std::fs::read_to_string(file_marker()).is_ok_and(|s| s.trim() == c.cache_key())
 }
 
-fn mark_seen(file: &Path, c: &Cookie) {
-    let _ = std::fs::write(file_marker(file), c.cache_key());
+fn mark_seen(c: &Cookie) {
+    let _ = std::fs::write(file_marker(), c.cache_key());
 }
 
 /// Marks whatever the cookie file holds now as already imported (before a
 /// switch, so the file doesn't switch back).
 pub fn mark_file_seen() {
-    if std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some() {
-        return;
-    }
     if let Ok(Some(f)) = file_cookie() {
-        mark_seen(&cookie_file(), &f);
+        mark_seen(&f);
     }
 }
 
 /// The import file's cookie (only if it is not readable by others).
 pub fn file_cookie() -> Result<Option<Cookie>> {
-    read_cookie_file(&cookie_file())
-}
-
-/// A cookie file named for this run, never imported: a missing or empty
-/// file is an error, not a fall-back to the keyring's account.
-fn explicit_cookie(path: &Path) -> Result<Option<(Cookie, CookieSource)>> {
-    match read_cookie_file(path)? {
-        Some(c) => Ok(Some((c, CookieSource::File { imported: false }))),
-        None => Err(Error(format!("{} holds no Roblox session", path.display()))),
-    }
-}
-
-fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let path = cookie_file();
+    let Ok(meta) = std::fs::metadata(&path) else {
         return Ok(None);
     };
     #[cfg(unix)]
@@ -353,43 +393,21 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// keyring). `allow_file` false skips the file (after an explicit sign-out).
 /// A cookie file that differs from the keyring copy wins once: it is the
 /// person pasting a fresh session after the old one expired.
-///
-/// A file named by `RUSTUDIO_COOKIE_FILE` is a choice for this one run: it
-/// is used as-is and never imported or marked seen. Imported, a second run
-/// with the same file lost to whatever the keyring held (the file was seen),
-/// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
-    if let Some(uid) = std::env::var("RUSTUDIO_ACCOUNT_ID")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        if let Some(c) = account_cookie(uid) {
-            return Ok(Some((c, CookieSource::Keyring)));
-        }
-    }
-    load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
-}
-
-/// `load_cookie` with the cookie file at `file`, `explicit` when the run
-/// named it.
-fn load_cookie_from(allow_file: bool, file: &Path, explicit: bool) -> Result<Option<(Cookie, CookieSource)>> {
-    if explicit {
-        return explicit_cookie(file);
-    }
     let keyring = keyring_cookie();
     if !allow_file {
         return Ok(keyring.map(|c| (c, CookieSource::Keyring)));
     }
-    let from_file = match read_cookie_file(file) {
+    let file = match file_cookie() {
         Ok(f) => f,
         Err(e) if keyring.is_none() => return Err(e),
         Err(_) => None,
     };
-    match (keyring, from_file) {
-        (Some(k), Some(f)) if k.0 == f.0 || file_seen(file, &f) => Ok(Some((k, CookieSource::Keyring))),
+    match (keyring, file) {
+        (Some(k), Some(f)) if k.0 == f.0 || file_seen(&f) => Ok(Some((k, CookieSource::Keyring))),
         (_, Some(f)) => {
             let imported = keyring_store(&f).is_ok();
-            mark_seen(file, &f);
+            mark_seen(&f);
             Ok(Some((f, CookieSource::File { imported })))
         }
         (Some(k), None) => Ok(Some((k, CookieSource::Keyring))),
@@ -426,15 +444,6 @@ pub struct ProfileCache {
     pub profile: Profile,
     #[serde(default)]
     pub avatar: Option<serde_json::Value>,
-    #[serde(default)]
-    pub avatar_fetched_at: Option<u64>,
-}
-
-pub(crate) fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub fn cache_path() -> PathBuf {
@@ -461,14 +470,6 @@ impl ProfileCache {
         (p.key == c.cache_key()).then_some(p)
     }
 
-    /// True when the cached avatar JSON exists and was fetched within `max_age_secs`.
-    pub fn is_avatar_fresh(&self, max_age_secs: u64) -> bool {
-        self.avatar.is_some()
-            && self
-                .avatar_fetched_at
-                .is_some_and(|ts| unix_now_secs().saturating_sub(ts) < max_age_secs)
-    }
-
     pub fn save(&self) -> Result<()> {
         let path = cache_path();
         if let Some(d) = path.parent() {
@@ -483,6 +484,13 @@ impl ProfileCache {
     }
 }
 
+/// Realistic browser User-Agent for Roblox session and sign-in calls so
+/// Cloudflare / Roblox WAF doesn't reject requests with HTTP 403.
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const ROBLOX_WININET_USER_AGENT: &str = "Roblox/WinInet";
+pub(crate) const ROBLOX_ORIGIN: &str = "https://www.roblox.com";
+pub(crate) const ROBLOX_REFERER: &str = "https://www.roblox.com/";
+
 /// HTTP agent for cookie calls: a browser-like user agent (Cloudflare in
 /// front of these hosts turns other clients away) and statuses as values.
 pub fn session_agent() -> ureq::Agent {
@@ -495,29 +503,31 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
     // a login page is a refusal, and a POST must not be replayed elsewhere.
     //
     // No limit on a whole call (an upload or a big download takes what it
-    // takes), but a limit on every step of one so dead connections fail and
-    // retry instead of hanging indefinitely.
+    // takes), but a limit on every step of one: a connection that dies
+    // under the app — a phone switching from Wi-Fi to mobile data while
+    // the browser is in front for a sign-in, a process frozen in the
+    // background and thawed — must fail and be retried, not hang the
+    // caller for as long as the kernel keeps retransmitting (the
+    // "Confirmed, signing in…" that never ended). The connect budget is
+    // shared by a host's addresses (crate::http): short enough that one
+    // that doesn't answer costs seconds, not the better part of a minute.
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(timeout)
         .timeout_resolve(Some(Duration::from_secs(15)))
-        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(crate::http::CONNECT_TIMEOUT))
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .timeout_per_write(Some(Duration::from_secs(60)))
-        // Asset downloads run up to 32 at a time on a shared copy of the
-        // session (`downloader`); keep enough idle connections per host so
-        // CDN workers reuse TLS connections instead of re-handshaking.
-        .max_idle_connections_per_host(32)
-        .max_idle_connections(64)
-        .user_agent(concat!(
-            "Mozilla/5.0 (X11; Linux x86_64) rustudio/",
-            env!("CARGO_PKG_VERSION")
-        ))
+        // Desktop pools connections for concurrent asset downloads; Android
+        // disables idle pooling (0) to avoid stale half-closed CGNAT sockets.
+        .max_idle_connections_per_host(crate::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+        .max_idle_connections(crate::http::MAX_IDLE_CONNECTIONS)
+        .user_agent(BROWSER_USER_AGENT)
         .build();
-    crate::http::agent_with_config(config)
+    crate::http::agent(config)
 }
 
 /// A validated session.
@@ -529,7 +539,7 @@ pub struct Session {
     cookie: Arc<Mutex<Cookie>>,
     agent: ureq::Agent,
     /// X-CSRF-TOKEN from the last 403, reused until the session rotates it.
-    csrf: Arc<Mutex<Option<String>>>,
+    csrf: Mutex<Option<String>>,
     /// Store a rotation where `load_cookie` finds it. Off for
     /// [`Session::unchecked`]: a mock server's `Set-Cookie` must never
     /// replace the person's stored session.
@@ -545,16 +555,25 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// A reply body read as text (bounded), with its status.
-fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
+/// A reply body read as text (bounded), with its status, preserving `ureq::Error`
+/// so transient mid-stream IO errors can be retried by `crate::http`.
+fn text_of_ureq(
+    mut r: ureq::http::Response<ureq::Body>,
+) -> std::result::Result<(u16, String), ureq::Error> {
     let status = r.status().as_u16();
     let mut s = String::new();
     r.body_mut()
         .with_config()
         .limit(16 << 20)
         .reader()
-        .read_to_string(&mut s)?;
+        .read_to_string(&mut s)
+        .map_err(ureq::Error::Io)?;
     Ok((status, s))
+}
+
+/// A reply body read as text (bounded), with its status.
+fn text_of(r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
+    Ok(text_of_ureq(r)?)
 }
 
 /// The `.ROBLOSECURITY` value a reply rotated out (`Set-Cookie`), if any.
@@ -608,12 +627,40 @@ fn persist_rotation(new: &Cookie, old: &Cookie, user_id: u64) {
     if !saved_active {
         return;
     }
-    if std::env::var_os("RUSTUDIO_COOKIE_FILE").is_none() {
-        if let Ok(Some(f)) = file_cookie() {
-            if f.0 == old.0 {
-                mark_seen(&cookie_file(), &f);
-            }
+    if let Ok(Some(f)) = file_cookie() {
+        if f.0 == old.0 {
+            mark_seen(&f);
         }
+    }
+}
+
+fn roblox_error_message(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.get("errors")?
+        .get(0)?
+        .get("message")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_failure_message(status: u16, text: &str, challenged: bool) -> String {
+    let detail = roblox_error_message(text)
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    match status {
+        401 => format!(
+            "{SIGNED_OUT} (cookie expired or invalid — paste a fresh .ROBLOSECURITY cookie from your browser; HTTP 401{detail})"
+        ),
+        403 if challenged => format!(
+            "{SIGNED_OUT} (Roblox requested extra verification for this session — sign in on roblox.com in your browser and paste a fresh .ROBLOSECURITY cookie; HTTP 403{detail})"
+        ),
+        403 => format!(
+            "{SIGNED_OUT} (Roblox blocked the session check (HTTP 403{detail}) — the cookie may be invalid, expired, or bound to another network; paste a fresh .ROBLOSECURITY cookie from this device's browser)"
+        ),
+        _ => format!(
+            "{SIGNED_OUT} (Roblox did not accept the saved session: HTTP {status}{detail})"
+        ),
     }
 }
 
@@ -621,18 +668,32 @@ impl Session {
     /// Asks Roblox who the cookie belongs to. Err(SIGNED_OUT…) when it isn't
     /// accepted; the cookie never appears in the error.
     pub fn validate(cookie: Cookie) -> Result<Session> {
+        Self::validate_at(cookie, AUTHENTICATED_URL)
+    }
+
+    fn validate_at(cookie: Cookie, url: &str) -> Result<Session> {
         let agent = session_agent();
-        let r = agent
-            .get(AUTHENTICATED_URL)
-            .header("Cookie", &cookie.header())
-            .call()
-            .map_err(|e| Error(format!("{SIGNED_OUT} (could not reach Roblox: {e})")))?;
-        let rotated = rotated_cookie(&r);
-        let (status, text) = text_of(r)?;
+        let cookie_header = cookie.header();
+        let (status, text, rotated, challenged) = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let r = agent
+                    .get(url)
+                    .header("Cookie", &cookie_header)
+                    .header("Accept", "application/json")
+                    .header("Origin", ROBLOX_ORIGIN)
+                    .header("Referer", ROBLOX_REFERER)
+                    .call()?;
+                let rotated = rotated_cookie(&r);
+                let challenged = r.headers().contains_key("rblx-challenge-id");
+                let (status, text) = text_of_ureq(r)?;
+                Ok((status, text, rotated, challenged))
+            },
+            |(status, _, _, _)| Some(*status),
+        )
+        .map_err(|e| Error(format!("{SIGNED_OUT} (could not reach Roblox: {e})")))?;
         if status != 200 {
-            return Err(Error(format!(
-                "{SIGNED_OUT} (Roblox did not accept the saved session: HTTP {status})"
-            )));
+            return Err(Error(validate_failure_message(status, &text, challenged)));
         }
         let profile: Profile = serde_json::from_str(&text)
             .map_err(|_| Error(format!("{SIGNED_OUT} (unexpected reply from Roblox)")))?;
@@ -653,19 +714,20 @@ impl Session {
         Ok(Session {
             cookie: Arc::new(Mutex::new(cookie)),
             agent,
-            csrf: Arc::new(Mutex::new(None)),
+            csrf: Mutex::new(None),
             persist: true,
             profile,
         })
     }
 
-    /// A copy for background threads, so they don't queue on the account's
-    /// lock (shares the connection pool, cookie rotation, and CSRF token).
+    /// A copy for downloads on other threads, so they don't queue on the
+    /// account's lock (it shares the connection pool; no CSRF token).
+    /// The cookie is shared, so a rotation seen by one copy is seen by all.
     pub fn downloader(&self) -> Session {
         Session {
             cookie: self.cookie.clone(),
             agent: self.agent.clone(),
-            csrf: self.csrf.clone(),
+            csrf: Mutex::new(None),
             persist: self.persist,
             profile: self.profile.clone(),
         }
@@ -685,7 +747,7 @@ impl Session {
         Session {
             cookie: Arc::new(Mutex::new(cookie)),
             agent: session_agent(),
-            csrf: Arc::new(Mutex::new(None)),
+            csrf: Mutex::new(None),
             persist: false,
             profile,
         }
@@ -735,41 +797,67 @@ impl Session {
 
     /// GET with the session and extra request headers.
     pub fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
-        let mut req = self.agent.get(url).header("Cookie", &self.held().header());
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let r = req.call()?;
-        self.apply_rotation(&r);
-        text_of(r)
+        let res = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let mut req = self.agent.get(url).header("Cookie", &self.held().header());
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                let r = req.call()?;
+                self.apply_rotation(&r);
+                text_of_ureq(r)
+            },
+            |(status, _)| Some(*status),
+        )?;
+        Ok(res)
     }
 
     pub(crate) fn get_with_timeout(&self, url: &str, timeout: Option<Duration>) -> Result<(u16, String)> {
-        let mut req = self.agent.get(url).header("Cookie", &self.held().header());
-        if let Some(timeout) = timeout {
-            req = req.config().timeout_global(Some(timeout)).build();
-        }
-        let r = req.call()?;
-        self.apply_rotation(&r);
-        text_of(r)
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let res = crate::http::retry_idempotent(
+            deadline,
+            |_| {
+                let mut req = self.agent.get(url).header("Cookie", &self.held().header());
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+                    }
+                    req = req.config().timeout_global(Some(remaining)).build();
+                }
+                let r = req.call()?;
+                self.apply_rotation(&r);
+                text_of_ureq(r)
+            },
+            |(status, _)| Some(*status),
+        )?;
+        Ok(res)
     }
 
     /// GET with the session, also returning one reply header (asset
     /// delivery's `roblox-assetversionnumber`).
     pub fn get_with_header(&self, url: &str, header: &str) -> Result<(u16, Option<String>, String)> {
-        let r = self
-            .agent
-            .get(url)
-            .header("Cookie", &self.held().header())
-            .call()?;
-        let h = r
-            .headers()
-            .get(header)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        self.apply_rotation(&r);
-        let (status, text) = text_of(r)?;
-        Ok((status, h, text))
+        let res = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let r = self
+                    .agent
+                    .get(url)
+                    .header("Cookie", &self.held().header())
+                    .call()?;
+                let h = r
+                    .headers()
+                    .get(header)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                self.apply_rotation(&r);
+                let (status, text) = text_of_ureq(r)?;
+                Ok((status, h, text))
+            },
+            |(status, _, _)| Some(*status),
+        )?;
+        Ok(res)
     }
 
     /// GET returning bytes, gzip bodies inflated; the cookie only when asked
@@ -780,16 +868,24 @@ impl Session {
 
     /// GET returning bytes (assets), gzip bodies inflated.
     fn get_bytes(&self, url: &str, with_cookie: bool) -> Result<(u16, Vec<u8>)> {
-        let response = self.get_bytes_response(url, with_cookie)?;
-        let status = response.status().as_u16();
-        Ok((status, Self::read_bytes(response)?))
+        let res = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let response = self.get_bytes_response_ureq(url, with_cookie)?;
+                let status = response.status().as_u16();
+                let bytes = Self::read_bytes_ureq(response)?;
+                Ok((status, bytes))
+            },
+            |(status, _)| Some(*status),
+        )?;
+        Ok(res)
     }
 
-    fn get_bytes_response(
+    fn get_bytes_response_ureq(
         &self,
         url: &str,
         with_cookie: bool,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
         let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
         if with_cookie {
             req = req.header("Cookie", &self.held().header());
@@ -797,6 +893,9 @@ impl Session {
             if place != 0 {
                 req = req.header("Roblox-Place-Id", &place.to_string());
             }
+        } else {
+            // CDN locations carry no session cookie; allow regional edge redirects.
+            req = req.config().max_redirects(5).build();
         }
         let r = req.call()?;
         if with_cookie {
@@ -805,16 +904,21 @@ impl Session {
         Ok(r)
     }
 
-    fn read_bytes(mut r: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>> {
+    fn read_bytes_ureq(
+        mut r: ureq::http::Response<ureq::Body>,
+    ) -> std::result::Result<Vec<u8>, ureq::Error> {
         let mut bytes = Vec::new();
         r.body_mut()
             .with_config()
             .limit(1 << 30)
             .reader()
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut bytes)
+            .map_err(ureq::Error::Io)?;
         if bytes.starts_with(&[0x1f, 0x8b]) {
             let mut out = Vec::new();
-            flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out)?;
+            flate2::read::GzDecoder::new(&bytes[..])
+                .read_to_end(&mut out)
+                .map_err(ureq::Error::Io)?;
             bytes = out;
         }
         Ok(bytes)
@@ -824,20 +928,50 @@ impl Session {
     /// response headers. Credentials and response tokens are never returned.
     pub fn engine_data_request(&self, method: &str, url: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<(u16, Vec<(String, String)>, String)> {
         if !matches!(method, "GET" | "POST" | "DELETE") { return Err(Error::new("unsupported engine data HTTP method")); }
-        for _ in 0..=CSRF_MAX_RETRIES {
-            let token = self.csrf.lock().ok().and_then(|g| g.clone());
+        let build_req = |token: &Option<String>| {
             let mut request = ureq::http::Request::builder().method(method).uri(url)
                 .header("Cookie", self.held().header());
-            for (k,v) in extra { request = request.header(*k,*v); }
-            if method != "GET" { if let Some(token) = &token { request = request.header("X-CSRF-TOKEN", token); } }
-            let request = request.body(body).map_err(|_|Error::new("invalid engine data HTTP request"))?;
-            let response = self.agent.run(request)?;
+            for (k, v) in extra { request = request.header(*k, *v); }
+            if method != "GET" { if let Some(token) = token { request = request.header("X-CSRF-TOKEN", token); } }
+            request.body(body).map_err(|_| Error::new("invalid engine data HTTP request"))
+        };
+        if method == "GET" {
+            let _ = build_req(&None)?;
+            let (status, headers, text) = crate::http::retry_idempotent(
+                None,
+                |_| {
+                    let mut request = ureq::http::Request::builder().method(method).uri(url)
+                        .header("Cookie", self.held().header());
+                    for (k, v) in extra { request = request.header(*k, *v); }
+                    let request = request.body(body).expect("validated request");
+                    let response = self.agent.run(request)?;
+                    self.apply_rotation(&response);
+                    let headers = response.headers().iter().filter(|(k,_)| k.as_str().starts_with("roblox-object-") || k.as_str()=="retry-after" || k.as_str()=="content-type" || k.as_str()=="etag" || k.as_str()=="usn" || k.as_str()=="content-md5")
+                        .filter_map(|(k,v)|v.to_str().ok().map(|v|(k.as_str().to_owned(),v.to_owned()))).collect();
+                    let (status, text) = text_of_ureq(response)?;
+                    Ok((status, headers, text))
+                },
+                |(status, _, _)| Some(*status),
+            )?;
+            return Ok((status, headers, text));
+        }
+        for _ in 0..=CSRF_MAX_RETRIES {
+            let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let _ = build_req(&token)?;
+            let response = crate::http::retry_stale_socket(None, |_| {
+                let mut request = ureq::http::Request::builder().method(method).uri(url)
+                    .header("Cookie", self.held().header());
+                for (k, v) in extra { request = request.header(*k, *v); }
+                if let Some(token) = &token { request = request.header("X-CSRF-TOKEN", token); }
+                let request = request.body(body).expect("validated request");
+                self.agent.run(request)
+            })?;
             self.apply_rotation(&response);
             let fresh = response.headers().get("x-csrf-token").and_then(|v|v.to_str().ok()).map(str::to_owned);
             let headers = response.headers().iter().filter(|(k,_)| k.as_str().starts_with("roblox-object-") || k.as_str()=="retry-after" || k.as_str()=="content-type" || k.as_str()=="etag" || k.as_str()=="usn" || k.as_str()=="content-md5")
                 .filter_map(|(k,v)|v.to_str().ok().map(|v|(k.as_str().to_owned(),v.to_owned()))).collect();
             let (status, text) = text_of(response)?;
-            if method != "GET" && status == 403 {
+            if status == 403 {
                 if let Some(fresh) = fresh.filter(|t|!t.is_empty() && token.as_deref()!=Some(t.as_str())) {
                     if let Ok(mut held)=self.csrf.lock(){ *held=Some(fresh); } continue;
                 }
@@ -864,16 +998,17 @@ impl Session {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>)> {
-        let send_cookie = {
-            let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-            let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-            host == "roblox.com" || host.ends_with(".roblox.com")
+        let send_cookie = match url.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+                let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+                let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+                host == "roblox.com" || host.ends_with(".roblox.com")
+            }
+            _ => false,
         };
-        let is_read = matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE");
-        for _ in 0..=CSRF_MAX_RETRIES {
-            let token = self.csrf.lock().ok().and_then(|g| g.clone());
+        let is_read = crate::http::is_idempotent_method(method);
+        let build_raw_req = |token: &Option<String>| {
             let mut req = ureq::http::Request::builder().method(method).uri(url);
             if send_cookie {
                 req = req.header("Cookie", self.held().header());
@@ -888,15 +1023,49 @@ impl Session {
                 req = req.header(k.as_str(), v.as_str());
             }
             if !is_read && send_cookie {
-                if let Some(t) = &token {
+                if let Some(t) = token {
                     req = req.header("X-CSRF-TOKEN", t);
                 }
             }
-            let req = match body {
-                Some(b) => req.body(b).map_err(|_| Error::new("invalid HTTP request"))?,
-                None => req.body(&[][..]).map_err(|_| Error::new("invalid HTTP request"))?,
-            };
-            let mut resp = self.agent.run(req)?;
+            let payload = body.unwrap_or(&[]);
+            req.body(payload).map_err(|_| Error::new("invalid HTTP request"))
+        };
+        if is_read {
+            let _ = build_raw_req(&None)?;
+            let res = crate::http::retry_idempotent(
+                None,
+                |_| {
+                    let req = build_raw_req(&None).expect("validated request");
+                    let mut resp = self.agent.run(req)?;
+                    if send_cookie {
+                        self.apply_rotation(&resp);
+                    }
+                    let status = resp.status();
+                    let status_code = status.as_u16();
+                    let reason = status.canonical_reason().unwrap_or("").to_string();
+                    let resp_headers: Vec<(String, String)> = resp
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                        .collect();
+                    let resp_body = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(1 << 28)
+                        .read_to_vec()?;
+                    Ok((status_code, reason, resp_headers, resp_body))
+                },
+                |(status_code, _, _, _)| Some(*status_code),
+            )?;
+            return Ok(res);
+        }
+        for _ in 0..=CSRF_MAX_RETRIES {
+            let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let _ = build_raw_req(&token)?;
+            let mut resp = crate::http::retry_stale_socket(None, |_| {
+                let req = build_raw_req(&token).expect("validated request");
+                self.agent.run(req)
+            })?;
             if send_cookie {
                 self.apply_rotation(&resp);
             }
@@ -918,7 +1087,7 @@ impl Session {
                 .with_config()
                 .limit(1 << 28)
                 .read_to_vec()?;
-            if !is_read && send_cookie && status_code == 403 {
+            if send_cookie && status_code == 403 {
                 if let Some(t) = fresh.filter(|t| !t.is_empty() && token.as_deref() != Some(t.as_str())) {
                     if let Ok(mut g) = self.csrf.lock() {
                         *g = Some(t);
@@ -962,27 +1131,35 @@ impl Session {
         timeout: Option<std::time::Duration>,
     ) -> Result<(u16, String)> {
         let started = std::time::Instant::now();
+        let deadline = timeout.map(|d| started + d);
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
-            let mut req = self
-                .agent
-                .post(url)
-                .header("Cookie", &self.held().header())
-                .header("Content-Type", content_type);
-            for (k, v) in extra {
-                req = req.header(*k, *v);
-            }
-            if let Some(t) = &token {
-                req = req.header("X-CSRF-TOKEN", t);
-            }
-            if let Some(timeout) = timeout {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
+            if let Some(dl) = deadline {
+                if dl.saturating_duration_since(Instant::now()).is_zero() {
                     return Err(Error::new("Request timed out"));
                 }
-                req = req.config().timeout_global(Some(remaining)).build();
             }
-            let r = req.send(body)?;
+            let r = crate::http::retry_stale_socket(deadline, |_| {
+                let mut req = self
+                    .agent
+                    .post(url)
+                    .header("Cookie", &self.held().header())
+                    .header("Content-Type", content_type);
+                for (k, v) in extra {
+                    req = req.header(*k, *v);
+                }
+                if let Some(t) = &token {
+                    req = req.header("X-CSRF-TOKEN", t);
+                }
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+                    }
+                    req = req.config().timeout_global(Some(remaining)).build();
+                }
+                req.send(body)
+            })?;
             self.apply_rotation(&r);
             let fresh = r
                 .headers()
@@ -1020,26 +1197,60 @@ impl Session {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(u16, String)> {
+        self.send_csrf_with_timeout_and_user_agent(method, url, content_type, body, timeout, None)
+    }
+
+    pub(crate) fn send_csrf_with_timeout_and_user_agent(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+    ) -> Result<(u16, String)> {
         let started = Instant::now();
+        let deadline = timeout.map(|d| started + d);
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
-            let mut req = ureq::http::Request::builder()
+            if let Some(dl) = deadline {
+                if dl.saturating_duration_since(Instant::now()).is_zero() {
+                    return Err(Error::new("Request timed out"));
+                }
+            }
+            let mut check = ureq::http::Request::builder()
                 .method(method)
                 .uri(url)
                 .header("Cookie", self.held().header())
                 .header("Content-Type", content_type);
-            if let Some(t) = &token {
-                req = req.header("X-CSRF-TOKEN", t);
+            if let Some(ua) = user_agent {
+                check = check.header("User-Agent", ua);
             }
-            let mut req = req.body(body).map_err(|_| Error::new("invalid HTTP request"))?;
-            if let Some(timeout) = timeout {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(Error::new("Request timed out"));
+            let _ = check
+                .body(body)
+                .map_err(|_| Error::new("invalid HTTP request"))?;
+            let r = crate::http::retry_stale_socket(deadline, |_| {
+                let mut req = ureq::http::Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .header("Cookie", self.held().header())
+                    .header("Content-Type", content_type);
+                if let Some(ua) = user_agent {
+                    req = req.header("User-Agent", ua);
                 }
-                req = self.agent.configure_request(req).timeout_global(Some(remaining)).build();
-            }
-            let r = self.agent.run(req)?;
+                if let Some(t) = &token {
+                    req = req.header("X-CSRF-TOKEN", t);
+                }
+                let mut req = req.body(body).expect("validated request");
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+                    }
+                    req = self.agent.configure_request(req).timeout_global(Some(remaining)).build();
+                }
+                self.agent.run(req)
+            })?;
             self.apply_rotation(&r);
             let fresh = r.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
             let (status, text) = text_of(r)?;
@@ -1102,25 +1313,36 @@ impl Session {
     /// changed. Every reply is checked anyway (`apply_rotation`); this is for
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
-    pub fn refresh_cookie(&self) -> Result<bool> {
+    fn refresh_cookie(&self) -> Result<bool> {
         let before = self.held();
         let (status, _) = self.get(AUTHENTICATED_URL)?;
         Ok(status == 200 && self.held().0 != before.0)
     }
 
-    /// Downloads an asset's bytes from a CDN location resolved by
-    /// [`Self::resolve_asset_batch`].
-    pub fn download_asset_location(
+    /// Downloads raw asset bytes from a CDN location URL (following CDN redirects,
+    /// never sending session cookies).
+    fn download_cdn_location(
         &self,
         asset_id: u64,
         location: &str,
     ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
-        let response = self.get_bytes_response(location, false)?;
-        if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &response) {
+        let (status, bytes, transient_err) = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let response = self.get_bytes_response_ureq(location, false)?;
+                if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &response) {
+                    return Ok((response.status().as_u16(), Vec::new(), Some(error)));
+                }
+                let status = response.status().as_u16();
+                let bytes = Self::read_bytes_ureq(response)?;
+                Ok((status, bytes, None))
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "download", e))?;
+        if let Some(error) = transient_err {
             return Err(error);
         }
-        let status = response.status().as_u16();
-        let bytes = Self::read_bytes(response)?;
         if !(200..300).contains(&status) {
             return Err(Error(format!(
                 "asset {asset_id}: download returned HTTP {status}"
@@ -1129,82 +1351,114 @@ impl Session {
         Ok(bytes)
     }
 
-    /// Resolves up to ~100 asset CDN locations in one `POST /v2/assets/batch`
-    /// call over the login session (preserving `Roblox-Place-Id`, CSRF token
-    /// rotation, and cookie rotation on auth refusal).
-    pub fn resolve_asset_batch(
+    /// Authenticated v1 asset delivery fallback (`v1/asset/?id=...` with Cookie
+    /// and `Roblox-Place-Id`): handles v2 rate limits (HTTP 429) and regional
+    /// delivery differences while keeping cookies off the redirected CDN request.
+    fn download_asset_batch(
         &self,
-        items: &[(u64, Option<u64>)],
-    ) -> std::result::Result<Vec<std::result::Result<String, AssetDownloadError>>, AssetDownloadError>
-    {
-        let first = self.resolve_asset_batch_at(items);
-        if let Ok(list) = &first {
-            let needs_refresh = list.iter().any(|r| {
-                matches!(
-                    r,
-                    Err(AssetDownloadError::Refused(e) | AssetDownloadError::Other(e))
-                        if e.0.contains("Authentication required")
-                )
-            });
-            if needs_refresh && self.refresh_cookie().unwrap_or(false) {
-                return self.resolve_asset_batch_at(items);
+        asset_id: u64,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let place_hdr = place.to_string();
+        let payload = serde_json::json!([{
+            "requestId": "0",
+            "assetId": asset_id
+        }]);
+        let r = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let req = self
+                    .agent
+                    .post(ASSET_BATCH_URL)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr)
+                    .header("Content-Type", "application/json");
+                let resp = req.send_json(&payload)?;
+                self.apply_rotation(&resp);
+                Ok(resp)
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery batch", e))?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery batch", &r) {
+            return Err(error);
+        }
+        let (_, text) = text_of_ureq(r)
+            .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery batch", e))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| Error(format!("asset {asset_id}: asset delivery batch invalid JSON")))?;
+        let locations: Vec<&str> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|item| {
+                item.get("locations")
+                    .and_then(|l| l.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.get("location").and_then(|l| l.as_str()))
+                    .chain(item.get("location").and_then(|l| l.as_str()))
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        for location in locations {
+            if let Ok(bytes) = self.download_cdn_location(asset_id, location) {
+                return Ok(bytes);
             }
         }
-        first
+        Err(Error(format!("asset {asset_id}: asset delivery batch returned no location")).into())
     }
 
-    fn resolve_asset_batch_at(
+    fn download_asset_v1(
         &self,
-        items: &[(u64, Option<u64>)],
-    ) -> std::result::Result<Vec<std::result::Result<String, AssetDownloadError>>, AssetDownloadError>
-    {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let body = crate::api::encode_batch_body(items);
+        asset_id: u64,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let url = format!("{ASSET_V1_URL}?id={asset_id}");
         let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
-        let place_str = (place != 0).then(|| place.to_string());
-        for _ in 0..=CSRF_MAX_RETRIES {
-            let token = self.csrf.lock().ok().and_then(|g| g.clone());
-            let mut req = self
-                .agent
-                .post(crate::api::PUBLIC_ASSET_BATCH_URL)
-                .header("Cookie", &self.held().header())
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json");
-            if let Some(p) = &place_str {
-                req = req.header("Roblox-Place-Id", p);
+        let place_hdr = place.to_string();
+        let r = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let req = self
+                    .agent
+                    .get(&url)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr);
+                let resp = req.call()?;
+                self.apply_rotation(&resp);
+                Ok(resp)
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery v1", e))?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery v1", &r) {
+            return Err(error);
+        }
+        if r.status().is_redirection() {
+            if let Some(location) = r.headers().get("location").and_then(|l| l.to_str().ok()) {
+                return self.download_cdn_location(asset_id, location);
             }
-            if let Some(t) = &token {
-                req = req.header("X-CSRF-TOKEN", t);
-            }
-            let r = req.send(body.as_bytes()).map_err(Error::from)?;
-            self.apply_rotation(&r);
-            if r.status().as_u16() == 403 {
-                if let Some(fresh) = r
-                    .headers()
-                    .get("x-csrf-token")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                {
-                    if token.as_deref() != Some(fresh.as_str()) {
-                        if let Ok(mut g) = self.csrf.lock() {
-                            *g = Some(fresh);
-                        }
-                        continue;
-                    }
+        }
+        let status = r.status().as_u16();
+        let bytes = Self::read_bytes_ureq(r)
+            .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery v1", e))?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                if let Some(why) = v.pointer("/errors/0/message").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) {
+                    return Err(AssetDownloadError::Refused(Error(format!(
+                        "asset {asset_id}: asset delivery v1: {why}"
+                    ))));
                 }
             }
-            if let Some(error) =
-                AssetDownloadError::transient_response(items[0].0, "asset batch", &r)
-            {
-                return Err(error);
-            }
-            let (status, text) = text_of(r)?;
-            return crate::api::parse_batch_locations(items, status, &text, "asset delivery");
         }
-        Err(Error::new("Roblox kept refusing the CSRF token").into())
+        if (200..300).contains(&status) && !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        Err(Error(format!(
+            "asset {asset_id}: asset delivery v1 returned HTTP {status}"
+        )).into())
     }
 
     /// One asset delivery attempt.
@@ -1221,23 +1475,69 @@ impl Session {
         // (`Roblox-Place-Id`): assets the place's creator owns (private
         // animations, audio) are then served to its collaborators.
         let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
-        let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
-        if place != 0 {
-            req = req.header("Roblox-Place-Id", &place.to_string());
-        }
-        let r = req.call().map_err(Error::from)?;
-        self.apply_rotation(&r);
-        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &r) {
-            return Err(error);
-        }
-        let (status, text) = text_of(r)?;
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            Error(format!(
-                "asset {asset_id}: asset delivery returned HTTP {status}"
-            ))
-        })?;
-        let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
+        let v2_res = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let place_hdr = place.to_string();
+                let req = self
+                    .agent
+                    .get(&url)
+                    .header("Cookie", &self.held().header())
+                    .header("User-Agent", STUDIO_ASSET_USER_AGENT)
+                    .header("Roblox-Place-Id", &place_hdr);
+                let r = req.call()?;
+                self.apply_rotation(&r);
+                if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &r) {
+                    return Ok((r.status().as_u16(), String::new(), Some(error)));
+                }
+                let (status, text) = text_of_ureq(r)?;
+                Ok((status, text, None))
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery", e));
+        let (status, text) = match v2_res {
+            Ok((status, text, None)) => (status, text),
+            Ok((_, _, Some(error))) | Err(error) => {
+                if version.is_none() {
+                    if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                        return Ok(bytes);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                if version.is_none() {
+                    if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                        return Ok(bytes);
+                    }
+                }
+                return Err(Error(format!(
+                    "asset {asset_id}: asset delivery returned HTTP {status}"
+                )).into());
+            }
+        };
+        let locations: Vec<&str> = v
+            .get("locations")
+            .and_then(|l| l.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("location").and_then(|l| l.as_str()))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if locations.is_empty() {
             let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
+            if version.is_none() {
+                if let Ok(bytes) = self.download_asset_batch(asset_id) {
+                    return Ok(bytes);
+                }
+                if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                    return Ok(bytes);
+                }
+            }
             // v2 answers 200 with the refusal in the body (see `public_asset_typed`).
             let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
             let error = Error(format!(
@@ -1248,19 +1548,20 @@ impl Session {
                 Some(_) => AssetDownloadError::Refused(error),
                 None => AssetDownloadError::Other(error),
             });
-        };
-        let response = self.get_bytes_response(location, false)?;
-        if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &response) {
-            return Err(error);
         }
-        let status = response.status().as_u16();
-        let bytes = Self::read_bytes(response)?;
-        if !(200..300).contains(&status) {
-            return Err(Error(format!(
-                "asset {asset_id}: download returned HTTP {status}"
-            )).into());
+        let mut last_err = None;
+        for location in locations {
+            match self.download_cdn_location(asset_id, location) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_err = Some(e),
+            }
         }
-        Ok(bytes)
+        if version.is_none() {
+            if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                return Ok(bytes);
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error(format!("asset {asset_id}: no download location")).into()))
     }
 
     /// Experiences this account owns (develop.roblox.com/v1/user/universes;
@@ -1346,6 +1647,48 @@ mod tests {
     }
 
     #[test]
+    fn session_get_retries_peer_disconnected_and_recovers() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/retry-test", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen.clone();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                seen_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if attempt == 0 {
+                    // Drop immediately without sending a response (Peer disconnected / UnexpectedEof).
+                    drop(stream);
+                } else {
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let session = Session::unchecked(
+            Cookie::new("test-cookie").unwrap(),
+            Profile { id: 1, name: "test".into(), display_name: "test".into() },
+        );
+        let (status, body) = session.get(&url).unwrap();
+        server.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn cookie_never_prints() {
         let c = Cookie::new(".ROBLOSECURITY=_|WARNING:-secret-value-123\n").unwrap();
         assert_eq!(format!("{c}"), "<redacted>");
@@ -1362,38 +1705,72 @@ mod tests {
         assert!(Cookie::new("").is_none());
         assert!(Cookie::new("   \n").is_none());
         assert!(Cookie::new(".ROBLOSECURITY=").is_none());
+        assert!(Cookie::new("\"\"").is_none());
+        assert!(Cookie::new("GuestData=1; .ROBLOSECURITY=; rbx-ip2=1").is_none());
     }
 
-    /// A run that names its cookie file (RUSTUDIO_COOKIE_FILE) signs in as
-    /// that file's account, every time, and leaves the keyring's session
-    /// alone. Imported, the file took over the keyring on its first run,
-    /// and once seen it lost to whatever the keyring held: a later run with
-    /// the same file signed in as another account.
     #[test]
-    fn an_explicit_cookie_file_beats_the_keyring_and_is_not_imported() {
-        let dir = std::env::temp_dir().join(format!("rustudio-explicit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("second-account");
-        std::fs::write(&path, "second-account-cookie\n").unwrap();
-        // (the file mode the import path checks on unix; Windows has none)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fn cookie_normalizes_quotes_prefixes_semicolons_and_whitespace() {
+        let expected = "_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ";
+        let cases = [
+            expected,
+            "\n  _|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ  \r\n",
+            "\"_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ\"",
+            "'_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ'",
+            ".ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ",
+            ".ROBLOSECURITY=\"_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ\"; Domain=.roblox.com; Path=/; HttpOnly",
+            "Cookie: GuestData=1; .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ; rbx-ip2=1",
+            "Set-Cookie: .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ; Secure; HttpOnly",
+            "_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ;",
+            "\u{feff}_|WARNING:-DO-NOT-SHARE-THIS.|_\nabc123XYZ\n",
+        ];
+        for raw in cases {
+            let parsed = Cookie::new(raw).unwrap_or_else(|| panic!("expected cookie from {raw:?}"));
+            assert_eq!(parsed.0, expected, "input: {raw:?}");
+            assert_eq!(parsed.header(), format!(".ROBLOSECURITY={expected}"));
         }
-        let person = Cookie::new("first-account-cookie").unwrap();
-        keyring_store(&person).unwrap();
-        for run in 0..2 {
-            let (c, src) = load_cookie_from(true, &path, true).unwrap().unwrap();
-            assert_eq!(c.0, "second-account-cookie", "run {run}");
-            assert_eq!(src, CookieSource::File { imported: false });
-            assert_eq!(keyring_cookie().unwrap().0, person.0, "run {run}: the keyring keeps its session");
-        }
-        // A file seen by an earlier run (its import marker) still wins.
-        mark_seen(&path, &Cookie::new("second-account-cookie").unwrap());
-        assert_eq!(load_cookie_from(true, &path, true).unwrap().unwrap().0 .0, "second-account-cookie");
-        assert!(load_cookie_from(true, &dir.join("missing"), true).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_sends_browser_headers_and_distinguishes_401_vs_403() {
+        use crate::mock::{MockReply, MockRequest, MockServer};
+
+        let server = MockServer::start(Arc::new(|req: &MockRequest| match req.path.as_str() {
+            "/ok" => MockReply::json(200, r#"{"id":42,"name":"Builder","displayName":"Builder"}"#),
+            "/expired" => MockReply::json(401, r#"{"errors":[{"code":0,"message":"Unauthorized"}]}"#),
+            "/blocked" => MockReply::json(403, r#"{"errors":[{"code":0,"message":"Forbidden"}]}"#),
+            "/challenged" => MockReply::json(403, r#"{"errors":[{"code":0,"message":"Challenge is required"}]}"#)
+                .with_header("rblx-challenge-id", "chal-1"),
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+
+        let cookie = Cookie::new("\".ROBLOSECURITY=_|WARNING:-tok123;\"").unwrap();
+        let session = Session::validate_at(cookie.clone(), &format!("{}/ok", server.base)).unwrap();
+        assert_eq!(session.profile.id, 42);
+        assert_eq!(session.profile.name, "Builder");
+
+        let err_401 = Session::validate_at(cookie.clone(), &format!("{}/expired", server.base)).unwrap_err().0;
+        assert!(err_401.starts_with(SIGNED_OUT), "{err_401}");
+        assert!(err_401.contains("expired or invalid"), "{err_401}");
+        assert!(err_401.contains("HTTP 401"), "{err_401}");
+        assert!(!cookie.appears_in(&err_401));
+
+        let err_403 = Session::validate_at(cookie.clone(), &format!("{}/blocked", server.base)).unwrap_err().0;
+        assert!(err_403.starts_with(SIGNED_OUT), "{err_403}");
+        assert!(err_403.contains("blocked"), "{err_403}");
+        assert!(err_403.contains("HTTP 403"), "{err_403}");
+        assert!(!cookie.appears_in(&err_403));
+
+        let err_chal = Session::validate_at(cookie.clone(), &format!("{}/challenged", server.base)).unwrap_err().0;
+        assert!(err_chal.contains("extra verification"), "{err_chal}");
+
+        let reqs = server.requests();
+        assert_eq!(reqs[0].header("cookie"), Some(".ROBLOSECURITY=_|WARNING:-tok123"));
+        assert_eq!(reqs[0].header("accept"), Some("application/json"));
+        assert_eq!(reqs[0].header("origin"), Some(ROBLOX_ORIGIN));
+        assert_eq!(reqs[0].header("referer"), Some(ROBLOX_REFERER));
+        assert_eq!(reqs[0].header("user-agent"), Some(BROWSER_USER_AGENT));
     }
 
     fn legacy_put(attrs: &[&str], v: &str) {
@@ -1703,5 +2080,25 @@ mod rotation {
             s.cookie().cache_key(),
             Cookie::new("stale-value").unwrap().cache_key()
         );
+    }
+
+    #[test]
+    fn cdn_download_follows_redirects_without_sending_cookie() {
+        let edge = MockServer::start(Arc::new(|_: &MockRequest| {
+            MockReply::json(200, "OggS-audio-payload")
+        }))
+        .unwrap();
+        let edge_url = format!("{}/edge/audio.ogg", edge.base);
+        let origin = MockServer::start(Arc::new(move |_: &MockRequest| {
+            MockReply::json(302, "").with_header("Location", &edge_url)
+        }))
+        .unwrap();
+        let s = Session::unchecked(Cookie::new("secret-cookie-value").unwrap(), mock(""));
+        let bytes = s
+            .download_cdn_location(42, &format!("{}/cdn/42", origin.base))
+            .expect("CDN redirect must succeed");
+        assert_eq!(bytes, b"OggS-audio-payload");
+        assert!(origin.requests()[0].header("cookie").is_none());
+        assert!(edge.requests()[0].header("cookie").is_none());
     }
 }

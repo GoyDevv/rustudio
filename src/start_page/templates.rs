@@ -17,9 +17,8 @@
 //! from `builtin.rs`: Studio's DataModel after opening each template,
 //! property for property.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 
 use rbx_dom_weak::types::{
     Attributes, BinaryString, CFrame, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Content, ContentId,
@@ -106,30 +105,6 @@ pub fn measured() -> Vec<TemplateInfo> {
         .collect()
 }
 
-static DYNAMIC_TEMPLATE_PLACES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
-
-fn remember_template_places(list: &[TemplateInfo]) {
-    let lock = DYNAMIC_TEMPLATE_PLACES.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut set) = lock.lock() {
-        for t in list {
-            set.insert(t.place_id);
-        }
-    }
-}
-
-/// True when `place_id` matches one of Studio's built-in / measured template
-/// places or a template place fetched from Roblox's `v1/gametemplates` endpoint
-/// (which must not be overwritten directly via Save/Publish to Roblox).
-pub fn is_template_place(place_id: u64) -> bool {
-    if MEASURED.iter().any(|&(_, pid, _, _)| pid == place_id) {
-        return true;
-    }
-    DYNAMIC_TEMPLATE_PLACES
-        .get()
-        .and_then(|lock| lock.lock().ok())
-        .is_some_and(|set| set.contains(&place_id))
-}
-
 /// The list from a `v1/gametemplates` reply (`data[].gameTemplateType`,
 /// `data[].universe.{id, rootPlaceId, name}`), in its order.
 pub fn parse_list(text: &str) -> Result<Vec<TemplateInfo>, String> {
@@ -150,11 +125,9 @@ pub fn parse_list(text: &str) -> Result<Vec<TemplateInfo>, String> {
     if out.is_empty() {
         return Err("gametemplates: empty list".into());
     }
-    remember_template_places(&out);
     Ok(out)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut r = agent.get(url).call().map_err(|e| e.to_string())?;
@@ -173,27 +146,13 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The template list from Roblox (public; no sign-in needed).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_list(develop: &str) -> Result<Vec<TemplateInfo>, String> {
     let agent = rustudio_account::session::session_agent();
     let bytes = get(&agent, &format!("{develop}/v1/gametemplates"))?;
     parse_list(&String::from_utf8_lossy(&bytes))
 }
 
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_list_async(develop: &str) -> Result<Vec<TemplateInfo>, String> {
-    let url = format!("{develop}/v1/gametemplates");
-    let r = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None)
-        .await
-        .map_err(|e| e.0)?;
-    if r.status != 200 {
-        return Err(format!("{url}: HTTP {}", r.status));
-    }
-    parse_list(&String::from_utf8_lossy(&r.bytes))
-}
-
 /// Each universe's game icon (PNG bytes), as Studio's tiles show them.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_icons(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
     let agent = rustudio_account::session::session_agent();
     let mut out = Vec::new();
@@ -214,42 +173,6 @@ pub fn fetch_icons(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
             }
             if let Ok(png) = get(&agent, url) {
                 out.push((id, png));
-            }
-        }
-    }
-    out
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_icons_async(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
-    let mut out = Vec::new();
-    for chunk in universes.chunks(50) {
-        let ids: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
-        let url = format!(
-            "{thumbnails}/v1/games/icons?universeIds={}&size=256x256&format=Png&isCircular=false",
-            ids.join(",")
-        );
-        let Ok(r) = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await else {
-            continue;
-        };
-        if r.status != 200 {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.bytes) else { continue };
-        for t in v.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
-            let (Some(id), Some(img_url)) = (
-                t.get("targetId").and_then(|x| x.as_u64()),
-                t.get("imageUrl").and_then(|x| x.as_str()),
-            ) else {
-                continue;
-            };
-            if t.get("state").and_then(|s| s.as_str()) != Some("Completed") {
-                continue;
-            }
-            if let Ok(ir) = rustudio_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None).await {
-                if ir.status == 200 && !ir.bytes.is_empty() {
-                    out.push((id, ir.bytes));
-                }
             }
         }
     }
@@ -299,40 +222,6 @@ pub fn cached(place_id: u64) -> Option<(u64, Vec<u8>)> {
     })
 }
 
-/// True when a cached place file exists on disk for `place_id` without
-/// reading its bytes.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn has_cached(place_id: u64) -> bool {
-    let dirs = [
-        cache_dir().join(place_id.to_string()),
-        rustudio_account::cloud::PlaceCache::default().dir(place_id),
-    ];
-    dirs.iter().any(|d| newest(d).is_some())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn has_cached(_place_id: u64) -> bool {
-    false
-}
-
-/// True when this Roblox template has a built-in (or bundled web) copy that
-/// opens without being signed in to Roblox.
-pub fn has_builtin(place_id: u64) -> bool {
-    if matches!(
-        place_id,
-        DEFAULT_PLACE_ID | CLASSIC_BASEPLATE_PLACE_ID | FLAT_TERRAIN_PLACE_ID
-    ) {
-        return true;
-    }
-    #[cfg(target_arch = "wasm32")]
-    if place_id == 203810088
-        && rustudio_core::assets::read_studio_file("templates/castle.rbxl").is_some()
-    {
-        return true;
-    }
-    false
-}
-
 fn store(place_id: u64, version: u64, bytes: &[u8]) {
     let dir = cache_dir().join(place_id.to_string());
     if std::fs::create_dir_all(&dir).is_err() {
@@ -353,7 +242,6 @@ fn store(place_id: u64, version: u64, bytes: &[u8]) {
 /// The template's place file: the newest version from Roblox (unless the
 /// cache holds it already), else a cached copy. Err says why neither was
 /// possible.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> Result<(Vec<u8>, Source), String> {
     let cache = cached(place_id);
     let why = match api {
@@ -379,29 +267,6 @@ pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> R
         Some((v, bytes)) => Ok((bytes, Source::Cached(v))),
         None => Err(why),
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_place_async(
-    api: Option<&rustudio_account::CloudApi>,
-    place_id: u64,
-) -> Result<(Vec<u8>, Source), String> {
-    if let Some(api) = api {
-        if let Ok((bytes, v)) = api.download_place_async(place_id, None).await {
-            return Ok((bytes, Source::Downloaded(v)));
-        }
-    }
-    // Bundled Castle template fallback when signed out on web.
-    if place_id == 203810088 {
-        if let Some(bytes) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
-            return Ok((bytes.to_vec(), Source::BuiltIn));
-        }
-    }
-    Err(if api.is_some() {
-        "couldn't download template from Roblox".into()
-    } else {
-        "sign in to Roblox to download this template".into()
-    })
 }
 
 // ---------------------------------------------------------- built-in places
@@ -647,23 +512,11 @@ pub fn baseplate() -> Document {
     new_place(&info, None).expect("Baseplate is built in")
 }
 
-/// Strips Roblox place ownership metadata (`PlaceId`, `GameId`, `CreatorId`,
-/// `CreatorType`) from the root `DataModel` of a template document so it starts
-/// as an unlinked local place rather than carrying Roblox's template IDs.
-pub fn strip_template_root_metadata(doc: &mut Document) {
-    let root_ref = doc.dom.root_ref();
-    if let Some(root) = doc.dom.get_by_ref_mut(root_ref) {
-        for prop in ["PlaceId", "GameId", "CreatorId", "CreatorType"] {
-            root.properties.remove(&rbx_dom_weak::ustr(prop));
-        }
-    }
-}
-
 /// The new place for a template: its place file when there is one, else
 /// the built-in copy. Unsaved and named after the template, as Studio
 /// opens it.
 pub fn new_place(info: &TemplateInfo, file: Option<&[u8]>) -> Result<Document, String> {
-    let mut doc = match file {
+    let doc = match file {
         Some(bytes) => {
             let mut d = Document::from_place_bytes(bytes, info.name.clone())?;
             migrate_lighting(&mut d);
@@ -674,62 +527,5 @@ pub fn new_place(info: &TemplateInfo, file: Option<&[u8]>) -> Result<Document, S
             None => return Err(format!("the {} template isn't built in", info.name)),
         },
     };
-    strip_template_root_metadata(&mut doc);
     Ok(doc)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn is_template_place_recognizes_measured_templates() {
-        assert!(is_template_place(DEFAULT_PLACE_ID));
-        assert!(is_template_place(CLASSIC_BASEPLATE_PLACE_ID));
-        assert!(is_template_place(FLAT_TERRAIN_PLACE_ID));
-        assert!(is_template_place(203810088)); // Castle
-        assert!(!is_template_place(0));
-        assert!(!is_template_place(999_999_999_999));
-    }
-
-    #[test]
-    fn new_place_strips_template_root_ownership_metadata() {
-        let mut src = baseplate();
-        let root_ref = src.dom.root_ref();
-        {
-            let root = src.dom.get_by_ref_mut(root_ref).unwrap();
-            root.properties.insert(rbx_dom_weak::ustr("PlaceId"), Variant::Int64(95206881));
-            root.properties.insert(rbx_dom_weak::ustr("GameId"), Variant::Int64(28220420));
-            root.properties.insert(rbx_dom_weak::ustr("CreatorId"), Variant::Int64(998796));
-            root.properties.insert(rbx_dom_weak::ustr("CreatorType"), Variant::Enum(Enum::from_u32(0)));
-        }
-
-        // Encode before stripping so we also verify round-trip through downloaded .rbxl bytes
-        let bytes = src.encode_all(false).expect("encode template bytes");
-
-        // Direct strip helper
-        strip_template_root_metadata(&mut src);
-        let root = src.dom.root();
-        for prop in ["PlaceId", "GameId", "CreatorId", "CreatorType"] {
-            assert!(
-                !root.properties.contains_key(&rbx_dom_weak::ustr(prop)),
-                "expected {prop} to be stripped from root"
-            );
-        }
-
-        // Round-trip through encoded .rbxl template bytes
-        let info = measured()
-            .into_iter()
-            .find(|t| t.place_id == DEFAULT_PLACE_ID)
-            .unwrap();
-        let opened = new_place(&info, Some(&bytes)).expect("open template from bytes");
-        let opened_root = opened.dom.root();
-        for prop in ["PlaceId", "GameId", "CreatorId", "CreatorType"] {
-            assert!(
-                !opened_root.properties.contains_key(&rbx_dom_weak::ustr(prop)),
-                "expected {prop} to be stripped when opening downloaded template"
-            );
-        }
-        assert!(opened.cloud.is_none());
-    }
 }

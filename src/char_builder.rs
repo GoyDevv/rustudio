@@ -10,20 +10,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use egui::{Color32, Rect, Sense, Vec2};
+use egui::{Rect, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-#[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::characters::{self, Outfit, Person, Thumb};
-#[cfg(target_arch = "wasm32")]
-use self::web_characters::{self as characters, Outfit, Person, Thumb};
-use rustudio_core::time::{Duration, Instant};
 
 use crate::app::Editor;
 use rustudio_engine::avatar::{self, AvatarLook};
 use rustudio_core::doc;
 use rustudio_engine::rig::{self, RigType};
-use rustudio_engine::theme;
 
 /// Studio's presets (RigGenerator/Src/RigPresets): label, masculine outfit,
 /// feminine outfit.
@@ -39,8 +34,6 @@ pub const PRESETS: &[(&str, &str, u64, u64)] = &[
 /// What a card builds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pick {
-    /// Built-in offline block rig (no Roblox sign-in or network needed).
-    Builtin,
     /// One of [`PRESETS`] (its outfit for the chosen body shape).
     Preset { key: &'static str, outfit: u64 },
     /// The signed-in person's avatar.
@@ -52,7 +45,6 @@ pub enum Pick {
 impl Pick {
     fn label(&self) -> String {
         match self {
-            Pick::Builtin => "Block Rig".into(),
             Pick::Preset { key, .. } => PRESETS.iter().find(|p| p.0 == *key).map(|p| p.1).unwrap_or("Preset").into(),
             Pick::Me => "My avatar".into(),
             Pick::Outfit { name, .. } | Pick::User { name, .. } => name.clone(),
@@ -61,7 +53,6 @@ impl Pick {
 
     fn thumb(&self, me: Option<u64>) -> Option<(Thumb, u64)> {
         match self {
-            Pick::Builtin => None,
             Pick::Preset { outfit, .. } => Some((Thumb::Outfit, *outfit)),
             Pick::Me => me.map(|id| (Thumb::User, id)),
             Pick::Outfit { id, .. } => Some((Thumb::Outfit, *id)),
@@ -72,38 +63,13 @@ impl Pick {
     /// The Model's name when none is typed: Studio's "Rig" for presets.
     fn model_name(&self) -> String {
         match self {
-            Pick::Builtin | Pick::Preset { .. } => "Rig".into(),
+            Pick::Preset { .. } => "Rig".into(),
             Pick::Me => "Avatar".into(),
             Pick::Outfit { name, .. } | Pick::User { name, .. } => {
                 let n: String = name.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == ' ').collect();
                 if n.trim().is_empty() { "Rig".into() } else { n.trim().to_string() }
             }
         }
-    }
-}
-
-/// Builds a local offline `AvatarLook` for built-in / signed-out rig generation
-/// without any network requests.
-fn offline_look(pick: &Pick, feminine: bool, rig_type: RigType) -> AvatarLook {
-    let mut scales = rig::Scales::default();
-    if let Pick::Preset { key, .. } = pick {
-        if *key == "rthro" {
-            scales.body_type = 1.0;
-            scales.proportion = if feminine { 0.3 } else { 0.0 };
-        }
-    }
-    if feminine {
-        scales.width = 0.92;
-        scales.depth = 0.92;
-    }
-    AvatarLook {
-        user_id: 0,
-        r15: rig_type == RigType::R15,
-        colors: rig::BodyColors::default(),
-        scales,
-        proportion: scales.proportion,
-        body_type: scales.body_type,
-        ..Default::default()
     }
 }
 
@@ -149,7 +115,7 @@ pub struct CharBuilder {
     pub tab: Tab,
     pub query: String,
     searched: String,
-    search_due: Option<Instant>,
+    search_due: Option<std::time::Instant>,
     results: Option<Vec<Person>>,
     outfits: Option<Vec<Outfit>>,
     friends: Option<Vec<Person>>,
@@ -170,8 +136,6 @@ pub struct CharBuilder {
     pub target: Target,
     pub name: String,
     pub status: Option<(bool, String)>,
-    #[cfg(target_arch = "wasm32")]
-    repaint_ctx: Option<egui::Context>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -204,8 +168,6 @@ impl Default for CharBuilder {
             target: Target::Workspace,
             name: String::new(),
             status: None,
-            #[cfg(target_arch = "wasm32")]
-            repaint_ctx: None,
             tx,
             rx,
         }
@@ -220,32 +182,33 @@ fn decode_thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 /// A two-or-more way toggle (Studio's radio list, flattened into one row).
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let pal = crate::studio_ui::theme::current();
     let mut changed = false;
     let font = egui::FontId::proportional(12.0);
     let widths: Vec<f32> = options
         .iter()
-        .map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), theme::text()).size().x) + 20.0)
+        .map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), pal.text).size().x) + 20.0)
         .collect();
     let (r, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum::<f32>() + 4.0, 24.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(r, 5.0, theme::panel_dark());
-    p.rect_stroke(r, 5.0, egui::Stroke::new(1.0, theme::divider()), egui::StrokeKind::Inside);
+    p.rect_filled(r, 6.0, pal.input_bg);
+    p.rect_stroke(r, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     let mut x = r.min.x + 2.0;
     for ((v, label), w) in options.iter().zip(widths) {
         let cell = Rect::from_min_size(egui::pos2(x, r.min.y + 2.0), Vec2::new(w, 20.0));
         let resp = ui.interact(cell, ui.id().with(("seg", label)), Sense::click());
         let on = *value == *v;
         if on {
-            ui.painter().rect_filled(cell, 4.0, theme::accent());
+            ui.painter().rect_filled(cell, 4.0, pal.accent);
         } else if resp.hovered() {
-            ui.painter().rect_filled(cell, 4.0, theme::hover_bg());
+            ui.painter().rect_filled(cell, 4.0, pal.hover);
         }
         ui.painter().text(
             cell.center(),
             egui::Align2::CENTER_CENTER,
             *label,
             font.clone(),
-            if on { theme::text_on(theme::accent()) } else { theme::text() },
+            if on { pal.text_on_accent } else { pal.text },
         );
         if resp.clicked() && !on {
             *value = *v;
@@ -258,18 +221,19 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(
 
 /// A tab header button.
 fn tab_button(ui: &mut egui::Ui, icon: &str, label: &str, on: bool) -> bool {
+    let pal = crate::studio_ui::theme::current();
     let font = egui::FontId::proportional(12.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), pal.text).size().x);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(tw + 34.0, 28.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() && !on {
-        p.rect_filled(r, 4.0, theme::hover_bg());
+        p.rect_filled(r, 5.0, pal.tab_hover);
     }
-    let col = if on { Color32::WHITE } else { theme::text_dim() };
+    let col = if on { pal.text } else { pal.text_muted };
     rustudio_engine::ti::paint(p, Rect::from_center_size(egui::pos2(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), icon, col);
     p.text(egui::pos2(r.min.x + 25.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, col);
     if on {
-        p.rect_filled(Rect::from_min_max(egui::pos2(r.min.x + 4.0, r.max.y - 2.0), egui::pos2(r.max.x - 4.0, r.max.y)), 1.0, theme::accent());
+        p.rect_filled(Rect::from_min_max(egui::pos2(r.min.x + 4.0, r.max.y - 2.0), egui::pos2(r.max.x - 4.0, r.max.y)), 1.0, pal.accent);
     }
     resp.clicked()
 }
@@ -307,57 +271,58 @@ impl CharBuilder {
         if ui.is_rect_visible(r.expand(CARD.y)) {
             vis.extend(pick.thumb(me));
         }
+        let pal = crate::studio_ui::theme::current();
         let p = ui.painter();
         let busy = self.building.contains(pick);
         let hovered = resp.hovered();
-        p.rect_filled(r, 6.0, if hovered { theme::active_tab() } else { theme::panel_dark() });
+        p.rect_filled(r, 8.0, if hovered { pal.card_hover } else { pal.card });
         p.rect_stroke(
             r,
-            6.0,
-            egui::Stroke::new(1.0, if hovered { theme::accent() } else { theme::divider() }),
+            8.0,
+            egui::Stroke::new(1.0, if hovered { pal.accent } else { pal.border }),
             egui::StrokeKind::Inside,
         );
         let img = Rect::from_min_size(r.min + Vec2::new(6.0, 6.0), Vec2::splat(CARD.x - 12.0));
-        p.rect_filled(img, 4.0, theme::panel_alt());
+        p.rect_filled(img, 5.0, pal.panel_alt);
         match pick.thumb(me).and_then(|k| self.texture(k)) {
             Some(t) => {
-                egui::Image::new(t).corner_radius(4.0).paint_at(ui, img);
+                egui::Image::new(t).corner_radius(5.0).paint_at(ui, img);
             }
             None => {
                 let icon = match pick {
-                    Pick::Builtin | Pick::Preset { .. } => "user-square",
+                    Pick::Preset { .. } => "user-square",
                     Pick::Me => "user-circle",
                     Pick::Outfit { .. } => "shirt",
                     Pick::User { .. } => "user",
                 };
-                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(img.center(), Vec2::splat(34.0)), icon, theme::text_dim());
+                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(img.center(), Vec2::splat(34.0)), icon, pal.text_muted);
             }
         }
         if busy {
-            ui.painter().rect_filled(img, 4.0, Color32::from_black_alpha(140));
-            egui::Spinner::new().size(22.0).color(Color32::WHITE).paint_at(ui, Rect::from_center_size(img.center(), Vec2::splat(22.0)));
+            ui.painter().rect_filled(img, 5.0, pal.overlay_scrim);
+            egui::Spinner::new().size(22.0).color(pal.text_on_accent).paint_at(ui, Rect::from_center_size(img.center(), Vec2::splat(22.0)));
         }
         let label = pick.label();
         let font = egui::FontId::proportional(12.0);
         let galley = ui.fonts_mut(|f| {
             let mut s = label.clone();
-            while s.chars().count() > 3 && f.layout_no_wrap(s.clone(), font.clone(), theme::text()).size().x > CARD.x - 10.0 {
+            while s.chars().count() > 3 && f.layout_no_wrap(s.clone(), font.clone(), pal.text).size().x > CARD.x - 10.0 {
                 s.pop();
                 s = s.trim_end_matches('…').to_string();
                 s.pop();
                 s.push('…');
             }
-            f.layout_no_wrap(s, font.clone(), theme::text())
+            f.layout_no_wrap(s, font.clone(), pal.text)
         });
         let ty = img.max.y + 4.0;
-        ui.painter().galley(egui::pos2(r.center().x - galley.size().x / 2.0, ty), galley, theme::text());
+        ui.painter().galley(egui::pos2(r.center().x - galley.size().x / 2.0, ty), galley, pal.text);
         if !sub.is_empty() {
             ui.painter().text(
                 egui::pos2(r.center().x, ty + 17.0),
                 egui::Align2::CENTER_TOP,
                 if sub.chars().count() > 17 { format!("{}…", sub.chars().take(16).collect::<String>()) } else { sub.to_string() },
                 egui::FontId::proportional(10.5),
-                theme::text_dim(),
+                pal.text_muted,
             );
         }
         let resp = resp.on_hover_text(format!("{label}\nClick to insert · right-click for more"));
@@ -373,15 +338,12 @@ impl CharBuilder {
                 *out = Some(CardDo::InsertAs(pick.clone(), Target::StarterCharacter));
                 ui.close();
             }
-            if !matches!(pick, Pick::Builtin) {
-                ui.separator();
-                if ui.button("Download again").clicked() {
-                    *out = Some(CardDo::Rebuild(pick.clone()));
-                    ui.close();
-                }
+            ui.separator();
+            if ui.button("Download again").clicked() {
+                *out = Some(CardDo::Rebuild(pick.clone()));
+                ui.close();
             }
             let id = match pick {
-                Pick::Builtin => None,
                 Pick::Preset { outfit, .. } => Some(("outfit", *outfit)),
                 Pick::Outfit { id, .. } => Some(("outfit", *id)),
                 Pick::User { id, .. } => Some(("user", *id)),
@@ -414,7 +376,6 @@ impl CharBuilder {
         }
         for (kind, ids) in by {
             let tx = self.tx.clone();
-            #[cfg(not(target_arch = "wasm32"))]
             std::thread::spawn(move || {
                 let got = characters::thumbnails(kind, &ids).unwrap_or_default();
                 let mut done = HashSet::new();
@@ -426,24 +387,6 @@ impl CharBuilder {
                     let _ = tx.send(Msg::Thumb(kind, id, None));
                 }
             });
-            #[cfg(target_arch = "wasm32")]
-            {
-                let ctx = self.repaint_ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let got = characters::thumbnails(kind, &ids).await.unwrap_or_default();
-                    let mut done = HashSet::new();
-                    for (id, bytes) in got {
-                        done.insert(id);
-                        let _ = tx.send(Msg::Thumb(kind, id, decode_thumb(&bytes)));
-                    }
-                    for id in ids.into_iter().filter(|i| !done.contains(i)) {
-                        let _ = tx.send(Msg::Thumb(kind, id, None));
-                    }
-                    if let Some(c) = ctx {
-                        c.request_repaint();
-                    }
-                });
-            }
         }
     }
 }
@@ -476,7 +419,7 @@ impl Editor {
             Some(("search", q)) => {
                 self.chars.open = true;
                 self.chars.query = q.to_string();
-                self.chars.search_due = Some(Instant::now());
+                self.chars.search_due = Some(std::time::Instant::now());
                 return;
             }
             Some(("starter", rest)) => {
@@ -484,7 +427,6 @@ impl Editor {
                 return self.character_action(rest);
             }
             _ if what == "me" => Some(Pick::Me),
-            _ if what == "builtin" || what == "block_rig" => Some(Pick::Builtin),
             _ => PRESETS.iter().find(|p| p.0 == what).map(|p| Pick::Preset {
                 key: p.0,
                 outfit: if self.chars.feminine { p.3 } else { p.2 },
@@ -505,23 +447,8 @@ impl Editor {
         if self.chars.target == Target::StarterCharacter {
             self.chars.target = Target::Workspace;
         }
-        if matches!(pick, Pick::Builtin) {
-            let look = offline_look(&pick, self.chars.feminine, opts.rig);
-            self.insert_built_character(&pick, &look, &opts);
-            return;
-        }
         if let Some(look) = self.chars.looks.get(&pick).cloned() {
             self.insert_built_character(&pick, &look, &opts);
-            return;
-        }
-        if matches!(pick, Pick::Preset { .. }) && self.game.account.shared_client().is_none() {
-            let look = offline_look(&pick, self.chars.feminine, opts.rig);
-            self.insert_built_character(&pick, &look, &opts);
-            let rig_label = if opts.rig == RigType::R15 { "R15" } else { "R6" };
-            self.chars.status = Some((
-                false,
-                format!("Inserted {} ({rig_label}, offline rig) · Sign in for Roblox outfits", pick.label()),
-            ));
             return;
         }
         self.chars.pending.push((pick.clone(), opts));
@@ -529,9 +456,6 @@ impl Editor {
     }
 
     fn build_character(&mut self, pick: Pick) {
-        if matches!(pick, Pick::Builtin) {
-            return;
-        }
         if !self.chars.building.insert(pick.clone()) {
             return;
         }
@@ -544,7 +468,6 @@ impl Editor {
         let me = self.game.account.user_id().unwrap_or(0);
         self.chars.status = Some((true, format!("Downloading {}…", pick.label())));
         let tx = self.chars.tx.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let txl = tx.clone();
             let mut log = |s: String| {
@@ -562,7 +485,7 @@ impl Editor {
                             (me, characters::outfit_details(&c.session, *outfit).map_err(|e| e.to_string())?)
                         }
                         Pick::User { id, .. } => (*id, characters::user_avatar(&c.session, *id).map_err(|e| e.to_string())?),
-                        Pick::Me | Pick::Builtin => unreachable!(),
+                        Pick::Me => unreachable!(),
                     }
                 };
                 let info = avatar::info_from_json(uid, &json);
@@ -570,43 +493,6 @@ impl Editor {
             })();
             let _ = tx.send(Msg::Built(pick, res));
         });
-        #[cfg(target_arch = "wasm32")]
-        {
-            let ctx = self.chars.repaint_ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let res = async {
-                    if pick == Pick::Me {
-                        let (look, logs) = avatar::load_async(client).await?;
-                        for s in logs {
-                            let _ = tx.send(Msg::Log(s));
-                        }
-                        return Ok(look);
-                    }
-                    let session = {
-                        let guard = client.lock().map_err(|_| "account busy".to_string())?;
-                        let c = guard.as_ref().ok_or("signed out")?;
-                        c.session.downloader()
-                    };
-                    let (uid, json) = match &pick {
-                        Pick::Preset { outfit, .. } | Pick::Outfit { id: outfit, .. } => {
-                            (me, characters::outfit_details(&session, *outfit).await?)
-                        }
-                        Pick::User { id, .. } => (*id, characters::user_avatar(&session, *id).await?),
-                        Pick::Me | Pick::Builtin => unreachable!(),
-                    };
-                    let info = avatar::info_from_json(uid, &json);
-                    let mut log = |s: String| {
-                        let _ = tx.send(Msg::Log(s));
-                    };
-                    web_characters::look_from_info_async(&session, uid, &info, &json, &mut log).await
-                }
-                .await;
-                let _ = tx.send(Msg::Built(pick, res));
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-            });
-        }
     }
 
     /// Takes finished downloads; inserts picks that were waiting on them.
@@ -679,7 +565,7 @@ impl Editor {
         };
         let mut look = look.clone();
         // Studio's presets: a grey 0.5 body (loadOutfitAsHumanoidDescription).
-        if matches!(pick, Pick::Builtin | Pick::Preset { .. }) && !opts.real_colors {
+        if matches!(pick, Pick::Preset { .. }) && !opts.real_colors {
             let g = [128, 128, 128];
             look.colors = rig::BodyColors { head: g, torso: g, left_arm: g, right_arm: g, left_leg: g, right_leg: g };
         }
@@ -812,35 +698,12 @@ impl Editor {
 
     /// The builder window.
     pub fn character_builder_window(&mut self, ctx: &egui::Context) {
-        #[cfg(target_arch = "wasm32")]
-        if self.chars.repaint_ctx.is_none() {
-            self.chars.repaint_ctx = Some(ctx.clone());
-        }
         self.poll_character_builder(ctx);
         if !self.chars.open {
             return;
         }
-        self.character_builder_ui_inner(ctx, None);
-    }
-
-    /// Renders the Rig / Character Builder embedded directly inside a panel or
-    /// mobile drawer (without a floating `egui::Window` wrapper).
-    pub fn character_builder_drawer_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        #[cfg(target_arch = "wasm32")]
-        if self.chars.repaint_ctx.is_none() {
-            self.chars.repaint_ctx = Some(ctx.clone());
-        }
-        self.poll_character_builder(ctx);
-        self.character_builder_ui_inner(ctx, Some(ui));
-    }
-
-    fn character_builder_ui_inner(
-        &mut self,
-        ctx: &egui::Context,
-        embedded_ui: Option<&mut egui::Ui>,
-    ) {
         if self.chars.building.len() + self.chars.pending.len() > 0 || self.chars.search_due.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let me = self.game.account.user_id();
         let signed_in = self.game.account.signed_in();
@@ -850,7 +713,6 @@ impl Editor {
                 self.chars.outfits = Some(Vec::new());
                 if let (Some(client), Some(uid)) = (self.game.account.shared_client(), me) {
                     let tx = self.chars.tx.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
                     std::thread::spawn(move || {
                         let r = client
                             .lock()
@@ -861,29 +723,12 @@ impl Editor {
                             });
                         let _ = tx.send(Msg::Outfits(r));
                     });
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let rctx = ctx.clone();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let sess = client
-                                .lock()
-                                .map_err(|_| "account busy".to_string())
-                                .and_then(|g| g.as_ref().map(|c| c.session.downloader()).ok_or("signed out".to_string()));
-                            let r = match sess {
-                                Ok(s) => characters::outfits(&s, uid).await,
-                                Err(e) => Err(e),
-                            };
-                            let _ = tx.send(Msg::Outfits(r));
-                            rctx.request_repaint();
-                        });
-                    }
                 }
             }
             if self.chars.tab == Tab::Friends && self.chars.friends.is_none() {
                 self.chars.friends = Some(Vec::new());
                 if let (Some(client), Some(uid)) = (self.game.account.shared_client(), me) {
                     let tx = self.chars.tx.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
                     std::thread::spawn(move || {
                         let r = client
                             .lock()
@@ -894,28 +739,12 @@ impl Editor {
                             });
                         let _ = tx.send(Msg::Friends(r));
                     });
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let rctx = ctx.clone();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let sess = client
-                                .lock()
-                                .map_err(|_| "account busy".to_string())
-                                .and_then(|g| g.as_ref().map(|c| c.session.downloader()).ok_or("signed out".to_string()));
-                            let r = match sess {
-                                Ok(s) => characters::friends(&s, uid).await,
-                                Err(e) => Err(e),
-                            };
-                            let _ = tx.send(Msg::Friends(r));
-                            rctx.request_repaint();
-                        });
-                    }
                 }
             }
         }
         // Search after a short pause in typing.
         if let Some(due) = self.chars.search_due {
-            if Instant::now() >= due {
+            if std::time::Instant::now() >= due {
                 self.chars.search_due = None;
                 let q = self.chars.query.trim().to_string();
                 self.chars.searched = q.clone();
@@ -924,7 +753,6 @@ impl Editor {
                 } else if let Some(client) = self.game.account.shared_client() {
                     self.chars.results = None;
                     let tx = self.chars.tx.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
                     std::thread::spawn(move || {
                         let r = client
                             .lock()
@@ -935,22 +763,6 @@ impl Editor {
                             });
                         let _ = tx.send(Msg::Search(q, r));
                     });
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let rctx = ctx.clone();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let sess = client
-                                .lock()
-                                .map_err(|_| "account busy".to_string())
-                                .and_then(|g| g.as_ref().map(|c| c.session.downloader()).ok_or("signed out".to_string()));
-                            let r = match sess {
-                                Ok(s) => characters::search(&s, &q).await,
-                                Err(e) => Err(e),
-                            };
-                            let _ = tx.send(Msg::Search(q, r));
-                            rctx.request_repaint();
-                        });
-                    }
                 }
             }
         }
@@ -979,7 +791,6 @@ impl Editor {
                     if signed_in {
                         v.push((Pick::Me, "Signed in".to_string()));
                     }
-                    v.push((Pick::Builtin, "Built-in".to_string()));
                     v.extend(presets.clone());
                     v
                 }
@@ -998,42 +809,50 @@ impl Editor {
 
         let mut open = true;
         let mut act: Option<CardDo> = None;
-        let embedded = embedded_ui.is_some();
-        let draw_body = |ui: &mut egui::Ui,
-                         chars: &mut CharBuilder,
-                         act: &mut Option<CardDo>,
-                         vis: &mut Vec<(Thumb, u64)>| {
-            if !embedded {
-                ui.set_min_height(560.0);
-            }
-            let cb = chars;
+        let anchor = self.ui_rects.get("avatar.character").or(self.ui_rects.get("home.character")).copied();
+        let mut win = egui::Window::new("Characters")
+            .id(egui::Id::new("character_builder"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .default_width(372.0)
+            .default_height(560.0)
+            .min_width(372.0)
+            .resizable(true)
+            .collapsible(false);
+        if let Some(a) = anchor {
+            win = win.default_pos(egui::pos2(a.min.x, a.max.y + 6.0));
+        }
+        win.show(ctx, |ui| {
+            let pal = crate::studio_ui::theme::current();
+            ui.set_min_height(560.0);
+            let cb = &mut self.chars;
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             // Rig and body.
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Rig").color(theme::text_dim()));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Rig").color(pal.text_muted));
                 segmented(ui, &mut cb.rig, &[(RigType::R15, "R15"), (RigType::R6, "R6")]);
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Body").color(theme::text_dim()));
+                ui.label(egui::RichText::new("Body").color(pal.text_muted));
                 segmented(ui, &mut cb.feminine, &[(false, "Masculine"), (true, "Feminine")]);
             });
             // Search.
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-                ui.painter().rect_filled(r, 5.0, theme::panel_dark());
-                ui.painter().rect_stroke(r, 5.0, egui::Stroke::new(1.0, theme::divider()), egui::StrokeKind::Inside);
-                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(egui::pos2(r.min.x + 15.0, r.center().y), Vec2::splat(15.0)), "search", theme::text_dim());
+                ui.painter().rect_filled(r, 6.0, pal.input_bg);
+                ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(egui::pos2(r.min.x + 15.0, r.center().y), Vec2::splat(15.0)), "search", pal.text_muted);
                 let edit = egui::TextEdit::singleline(&mut cb.query)
                     .hint_text("Find a player by name or id")
                     .frame(egui::Frame::NONE)
                     .desired_width(r.width() - 60.0);
                 let resp = ui.put(Rect::from_min_max(egui::pos2(r.min.x + 28.0, r.min.y + 4.0), egui::pos2(r.max.x - 28.0, r.max.y - 4.0)), edit);
                 if resp.changed() {
-                    cb.search_due = Some(Instant::now() + Duration::from_millis(450));
+                    cb.search_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(450));
                 }
                 if !cb.query.is_empty() {
                     let x = Rect::from_center_size(egui::pos2(r.max.x - 14.0, r.center().y), Vec2::splat(18.0));
                     let xr = ui.interact(x, ui.id().with("char-search-clear"), Sense::click());
-                    rustudio_engine::ti::paint(ui.painter(), x.shrink(2.0), "x", if xr.hovered() { theme::text() } else { theme::text_dim() });
+                    rustudio_engine::ti::paint(ui.painter(), x.shrink(2.0), "x", if xr.hovered() { pal.text } else { pal.text_muted });
                     if xr.clicked() {
                         cb.query.clear();
                         cb.searched.clear();
@@ -1056,17 +875,17 @@ impl Editor {
                     }
                 });
             } else {
-                ui.label(egui::RichText::new(format!("Players matching \"{}\"", cb.query.trim())).color(theme::text_dim()));
+                ui.label(egui::RichText::new(format!("Players matching \"{}\"", cb.query.trim())).color(pal.text_muted));
             }
             ui.separator();
-            let min_list_h = if embedded { 96.0 } else { 300.0 };
-            let list_h = (ui.available_height() - 165.0).max(min_list_h);
+            let cb = &self.chars;
+            let list_h = (ui.available_height() - 165.0).max(300.0);
             egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                 if !recent.is_empty() && !searching && cb.tab == Tab::Presets {
-                    ui.label(egui::RichText::new("Recent").color(theme::text_dim()).size(11.5));
-                    cb.grid(ui, &recent, me, act, vis);
+                    ui.label(egui::RichText::new("Recent").color(pal.text_muted).size(11.5));
+                    cb.grid(ui, &recent, me, &mut act, &mut vis);
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Presets").color(theme::text_dim()).size(11.5));
+                    ui.label(egui::RichText::new("Presets").color(pal.text_muted).size(11.5));
                 }
                 let loading = if searching {
                     cb.results.is_none()
@@ -1078,19 +897,20 @@ impl Editor {
                     }
                 };
                 if !signed_in && (searching || cb.tab != Tab::Presets) {
-                    ui.label(egui::RichText::new("Sign in (top right) to see outfits, friends and other players.").color(theme::text_dim()));
+                    ui.label(egui::RichText::new("Sign in (top right) to see outfits, friends and other players.").color(pal.text_muted));
                 } else if shown.is_empty() && loading {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(theme::text_dim()));
-                        ui.label(egui::RichText::new("Loading…").color(theme::text_dim()));
+                        ui.add(egui::Spinner::new().size(14.0).color(pal.text_muted));
+                        ui.label(egui::RichText::new("Loading…").color(pal.text_muted));
                     });
                 } else if shown.is_empty() {
-                    ui.label(egui::RichText::new(if searching { "No players found" } else { "Nothing here yet" }).color(theme::text_dim()));
+                    ui.label(egui::RichText::new(if searching { "No players found" } else { "Nothing here yet" }).color(pal.text_muted));
                 } else {
-                    cb.grid(ui, &shown, me, act, vis);
+                    cb.grid(ui, &shown, me, &mut act, &mut vis);
                 }
             });
             ui.separator();
+            let cb = &mut self.chars;
             // Options.
             egui::Grid::new("char-opts").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 ui.checkbox(&mut cb.anchored, "Anchored").on_hover_text("Anchor the HumanoidRootPart so the rig stays put (Studio's rigs)");
@@ -1101,18 +921,18 @@ impl Editor {
                 ui.end_row();
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Insert as").color(theme::text_dim()));
+                ui.label(egui::RichText::new("Insert as").color(pal.text_muted));
                 segmented(ui, &mut cb.target, &[(Target::Workspace, "Rig in Workspace"), (Target::StarterCharacter, "StarterCharacter")]);
             });
             if cb.target == Target::Workspace {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Name").color(theme::text_dim()));
+                    ui.label(egui::RichText::new("Name").color(pal.text_muted));
                     ui.add(egui::TextEdit::singleline(&mut cb.name).hint_text("Automatic").desired_width(ui.available_width()));
                 });
             } else {
                 ui.label(
                     egui::RichText::new("Replaces StarterPlayer.StarterCharacter; Play spawns it instead of the avatar.")
-                        .color(theme::text_dim())
+                        .color(pal.text_muted)
                         .size(11.5),
                 );
             }
@@ -1120,34 +940,14 @@ impl Editor {
                 let busy = !cb.building.is_empty();
                 ui.horizontal(|ui| {
                     if busy {
-                        ui.add(egui::Spinner::new().size(12.0).color(theme::text_dim()));
+                        ui.add(egui::Spinner::new().size(12.0).color(pal.text_muted));
                     }
-                    ui.label(egui::RichText::new(s).color(theme::text_dim()).size(11.5));
+                    ui.label(egui::RichText::new(s).color(pal.text_muted).size(11.5));
                 });
             }
-        };
-
-        if let Some(ui) = embedded_ui {
-            draw_body(ui, &mut self.chars, &mut act, &mut vis);
-        } else {
-            let anchor = self.ui_rects.get("avatar.character").or(self.ui_rects.get("home.character")).copied();
-            let mut win = egui::Window::new("Characters")
-                .id(egui::Id::new("character_builder"))
-                .open(&mut open)
-                .default_width(372.0)
-                .default_height(560.0)
-                .min_width(372.0)
-                .resizable(true)
-                .collapsible(false);
-            if let Some(a) = anchor {
-                win = win.default_pos(egui::pos2(a.min.x, a.max.y + 6.0));
-            }
-            win.show(ctx, |ui| {
-                draw_body(ui, &mut self.chars, &mut act, &mut vis);
-            });
-            if !open {
-                self.chars.open = false;
-            }
+        });
+        if !open {
+            self.chars.open = false;
         }
         self.chars.want_thumbs(vis);
         match act {
@@ -1288,518 +1088,5 @@ fn solve_rest_pose(d: &mut doc::Document, m: Ref) {
         if let Some(i) = d.dom.get_by_ref_mut(p) {
             i.properties.insert(ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
         }
-    }
-}
-
-/// Async browser (`wasm32`) Roblox character / outfit / thumbnail / avatar-asset
-/// loader using `rustudio_account`'s existing same-origin `/__rbx/` fetch bridge.
-#[cfg(target_arch = "wasm32")]
-mod web_characters {
-    use std::collections::HashSet;
-
-    use rbx_dom_weak::types::Variant;
-    use rbx_dom_weak::{ustr, WeakDom};
-    use rustudio_account::avatar::AvatarInfo;
-    use rustudio_account::session::Session;
-    use rustudio_account::web::web_http;
-    use rustudio_core::doc;
-    use rustudio_engine::avatar::{self, AvatarLook};
-    use rustudio_engine::rig::{BodyColors, Scales};
-
-    #[derive(Debug, Clone)]
-    pub struct Person {
-        pub id: u64,
-        pub name: String,
-        pub display: String,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct Outfit {
-        pub id: u64,
-        pub name: String,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub enum Thumb {
-        User,
-        Outfit,
-        #[allow(dead_code)]
-        Asset,
-    }
-
-    async fn get_json(s: &Session, url: &str) -> Result<serde_json::Value, String> {
-        let (status, text) = s.get_text_async(url).await.map_err(|e| e.0)?;
-        if status != 200 {
-            return Err(format!("{url} returned HTTP {status}"));
-        }
-        serde_json::from_str(&text).map_err(|e| e.to_string())
-    }
-
-    pub async fn outfit_details(s: &Session, id: u64) -> Result<serde_json::Value, String> {
-        let mut v = get_json(s, &format!("https://avatar.roblox.com/v1/outfits/{id}/details")).await?;
-        if let Some(scale) = v.get("scale").cloned() {
-            v["scales"] = scale;
-        }
-        Ok(v)
-    }
-
-    pub async fn user_avatar(s: &Session, user_id: u64) -> Result<serde_json::Value, String> {
-        get_json(s, &format!("https://avatar.roblox.com/v1/users/{user_id}/avatar")).await
-    }
-
-    pub async fn outfits(s: &Session, user_id: u64) -> Result<Vec<Outfit>, String> {
-        let v = get_json(
-            s,
-            &format!("https://avatar.roblox.com/v2/avatar/users/{user_id}/outfits?page=1&itemsPerPage=50&isEditable=true"),
-        )
-        .await?;
-        Ok(v.get("data")
-            .and_then(|d| d.as_array())
-            .into_iter()
-            .flatten()
-            .filter(|o| o.get("outfitType").and_then(|t| t.as_str()).is_none_or(|t| t == "Avatar"))
-            .filter_map(|o| {
-                Some(Outfit {
-                    id: o.get("id")?.as_u64()?,
-                    name: o.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                })
-            })
-            .collect())
-    }
-
-    fn people(v: &serde_json::Value) -> Vec<Person> {
-        v.get("data")
-            .and_then(|d| d.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                Some(Person {
-                    id: p.get("id")?.as_u64()?,
-                    name: p.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                    display: p.get("displayName").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                })
-            })
-            .collect()
-    }
-
-    pub async fn names(ids: &[u64]) -> Result<Vec<Person>, String> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for chunk in ids.chunks(100) {
-            let body = serde_json::json!({ "userIds": chunk, "excludeBannedUsers": true });
-            let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-            let resp = web_http::rbx_fetch(
-                "POST",
-                "https://users.roblox.com/v1/users",
-                None,
-                None,
-                Some("application/json"),
-                Some(&bytes),
-            )
-            .await
-            .map_err(|e| e.0)?;
-            if resp.status == 200 {
-                if let Ok(v) = resp.json() {
-                    out.extend(people(&v));
-                }
-            }
-        }
-        out.sort_by_key(|p| ids.iter().position(|i| *i == p.id).unwrap_or(usize::MAX));
-        Ok(out)
-    }
-
-    async fn user_id_for(username: &str) -> Option<u64> {
-        let body = serde_json::json!({ "usernames": [username], "excludeBannedUsers": true });
-        let bytes = serde_json::to_vec(&body).ok()?;
-        let resp = web_http::rbx_fetch(
-            "POST",
-            "https://users.roblox.com/v1/usernames/users",
-            None,
-            None,
-            Some("application/json"),
-            Some(&bytes),
-        )
-        .await
-        .ok()?;
-        if resp.status != 200 {
-            return None;
-        }
-        let v = resp.json().ok()?;
-        v.get("data")?.as_array()?.first()?.get("id")?.as_u64()
-    }
-
-    pub async fn search(s: &Session, query: &str) -> Result<Vec<Person>, String> {
-        let q = query.trim();
-        let mut out: Vec<Person> = Vec::new();
-        if let Ok(id) = q.parse::<u64>() {
-            out.extend(names(&[id]).await.unwrap_or_default());
-        }
-        if let Some(id) = user_id_for(q).await {
-            out.extend(names(&[id]).await.unwrap_or_default());
-        }
-        let enc: String = q
-            .bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect();
-        if q.len() >= 3 {
-            if let Ok(v) = get_json(s, &format!("https://users.roblox.com/v1/users/search?keyword={enc}&limit=25")).await {
-                out.extend(people(&v));
-            }
-        }
-        let mut seen = HashSet::new();
-        out.retain(|p| seen.insert(p.id));
-        Ok(out)
-    }
-
-    pub async fn friends(s: &Session, user_id: u64) -> Result<Vec<Person>, String> {
-        let v = get_json(s, &format!("https://friends.roblox.com/v1/users/{user_id}/friends")).await?;
-        let ids: Vec<u64> = people(&v).into_iter().map(|p| p.id).collect();
-        let mut list = names(&ids).await?;
-        list.sort_by_key(|p| p.display.to_lowercase());
-        Ok(list)
-    }
-
-    pub async fn thumbnails(kind: Thumb, ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, String> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for chunk in ids.chunks(100) {
-            let list: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
-            let url = match kind {
-                Thumb::User => format!(
-                    "https://thumbnails.roblox.com/v1/users/avatar?userIds={}&size=150x150&format=Png&isCircular=false",
-                    list.join(",")
-                ),
-                Thumb::Outfit => format!(
-                    "https://thumbnails.roblox.com/v1/users/outfits?userOutfitIds={}&size=150x150&format=Png&isCircular=false",
-                    list.join(",")
-                ),
-                Thumb::Asset => format!(
-                    "https://thumbnails.roblox.com/v1/assets?assetIds={}&size=150x150&format=Png&isCircular=false",
-                    list.join(",")
-                ),
-            };
-            let resp = web_http::rbx_fetch("GET", &url, None, None, None, None)
-                .await
-                .map_err(|e| e.0)?;
-            if resp.status != 200 {
-                continue;
-            }
-            let v = resp.json().map_err(|e| e.0)?;
-            let urls: Vec<(u64, String)> = v
-                .get("data")
-                .and_then(|d| d.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|t| {
-                    Some((
-                        t.get("targetId")?.as_u64()?,
-                        t.get("imageUrl")?.as_str().filter(|u| !u.is_empty())?.to_string(),
-                    ))
-                })
-                .collect();
-            let (tx, rx) = std::sync::mpsc::channel::<Option<(u64, Vec<u8>)>>();
-            let expected = urls.len();
-            for (id, img) in urls {
-                let tx = tx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let got = match web_http::rbx_fetch("GET", &img, None, None, None, None).await {
-                        Ok(r) if r.status == 200 && !r.bytes.is_empty() => Some((id, r.bytes)),
-                        _ => None,
-                    };
-                    let _ = tx.send(got);
-                });
-            }
-            drop(tx);
-            let mut got_n = 0;
-            while got_n < expected {
-                while let Ok(item) = rx.try_recv() {
-                    got_n += 1;
-                    if let Some(pair) = item {
-                        out.push(pair);
-                    }
-                }
-                if got_n < expected {
-                    web_http::sleep_ms(10).await;
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn asset_type_name(info_name: &str, id: u32) -> String {
-        if !info_name.is_empty() {
-            return info_name.to_string();
-        }
-        doc::db()
-            .enums
-            .get("AssetType")
-            .and_then(|e| e.items.iter().find(|(_, v)| **v == id).map(|(k, _)| k.to_string()))
-            .unwrap_or_default()
-    }
-
-    fn is_body_part(kind: &str) -> bool {
-        matches!(kind, "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg")
-    }
-
-    fn content_of(dom: &WeakDom, class: &str, prop: &str) -> Option<String> {
-        let i = dom.descendants().find(|i| i.class == class)?;
-        std::iter::once(prop)
-            .chain(doc::content_twin(prop))
-            .find_map(|name| match i.properties.get(&ustr(name)) {
-                Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
-                Some(Variant::Content(c)) => c.as_uri().map(str::to_string),
-                Some(Variant::String(s)) => Some(s.clone()),
-                _ => None,
-            })
-            .filter(|s| !s.is_empty())
-    }
-
-    async fn meshpart_head_async(session: &Session, id: u64) -> Option<Vec<u8>> {
-        let body = serde_json::json!([{
-            "assetId": id,
-            "requestId": "0",
-            "assetFormat": "avatar_meshpart_head"
-        }]);
-        let (200, text) = session
-            .post_json_async("https://assetdelivery.roblox.com/v1/assets/batch", &body)
-            .await
-            .ok()?
-        else {
-            return None;
-        };
-        let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-        let loc = v.pointer("/0/location")?.as_str()?;
-        let r = web_http::rbx_fetch("GET", loc, None, None, None, None).await.ok()?;
-        if r.status != 200 || r.bytes.is_empty() {
-            return None;
-        }
-        let bytes = web_http::maybe_gunzip(r.bytes).ok()?;
-        doc::Document::decode(&bytes).ok().map(|_| bytes)
-    }
-
-    pub async fn look_from_info_async(
-        session: &Session,
-        user_id: u64,
-        info: &AvatarInfo,
-        json: &serde_json::Value,
-        log: &mut dyn FnMut(String),
-    ) -> Result<AvatarLook, String> {
-        let c = info.colors;
-        let mut look = AvatarLook {
-            user_id,
-            r15: info.r15,
-            colors: BodyColors {
-                head: c[0],
-                torso: c[1],
-                left_arm: c[2],
-                right_arm: c[3],
-                left_leg: c[4],
-                right_leg: c[5],
-            },
-            scales: Scales {
-                height: info.height,
-                width: info.width,
-                depth: info.depth,
-                head: info.head,
-                body_type: info.body_type,
-                proportion: info.proportion,
-            },
-            proportion: info.proportion,
-            body_type: info.body_type,
-            emotes: avatar::emotes_of(json),
-            ..Default::default()
-        };
-
-        let mut wanted_items: Vec<(usize, u64, String, String)> = Vec::new();
-        for (idx, a) in info.assets.iter().enumerate() {
-            let kind = asset_type_name(&a.type_name, a.type_id);
-            let wanted = matches!(
-                kind.as_str(),
-                "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
-            ) || is_body_part(&kind)
-                || kind.ends_with("Accessory")
-                || avatar::is_animation_pack(&kind);
-            if !wanted {
-                look.skipped.push(format!("{} ({kind})", a.name));
-                continue;
-            }
-            wanted_items.push((idx, a.id, a.name.clone(), kind));
-        }
-
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, u64, String, String, Result<Vec<u8>, String>, Option<Vec<u8>>)>();
-        let expected = wanted_items.len();
-        for (idx, id, name, kind) in wanted_items {
-            let sess = session.downloader();
-            let tx = tx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let bytes = match sess.download_asset_async(id, None).await {
-                    Ok(b) => Ok(b),
-                    Err(_) => rustudio_account::api::public_asset_async(id)
-                        .await
-                        .map_err(|e| e.to_string()),
-                };
-                let head_mp = if bytes.is_ok() && matches!(kind.as_str(), "Head" | "DynamicHead") {
-                    meshpart_head_async(&sess, id).await
-                } else {
-                    None
-                };
-                let _ = tx.send((idx, id, name, kind, bytes, head_mp));
-            });
-        }
-        drop(tx);
-
-        let mut fetched = Vec::with_capacity(expected);
-        while fetched.len() < expected {
-            while let Ok(item) = rx.try_recv() {
-                fetched.push(item);
-            }
-            if fetched.len() < expected {
-                web_http::sleep_ms(10).await;
-            }
-        }
-        fetched.sort_by_key(|(idx, ..)| *idx);
-
-        let mut prefetch_ids: Vec<String> = Vec::new();
-        let collect_dom_assets = |dom: &WeakDom, out: &mut Vec<String>| {
-            for inst in dom.descendants() {
-                for prop in ["MeshId", "TextureID", "TextureId", "Texture", "ColorMap"] {
-                    if let Some(v) = inst.properties.get(&ustr(prop)) {
-                        let s = match v {
-                            Variant::ContentId(c) => Some(c.as_str()),
-                            Variant::Content(c) => c.as_uri(),
-                            Variant::String(s) => Some(s.as_str()),
-                            _ => None,
-                        };
-                        if let Some(uri) = s.filter(|s| !s.is_empty()) {
-                            out.push(uri.to_string());
-                        }
-                    }
-                }
-            }
-        };
-
-        for (idx, id, name, kind, bytes_res, head_mp) in fetched {
-            let bytes = match bytes_res {
-                Ok(b) => b,
-                Err(e) => {
-                    log(format!("Character item {name} ({kind}) not downloaded: {e}"));
-                    continue;
-                }
-            };
-            let dom = match doc::Document::decode(&bytes) {
-                Ok(d) => d,
-                Err(e) => {
-                    log(format!("Character item {name} ({kind}) could not be read: {e}"));
-                    continue;
-                }
-            };
-            match kind.as_str() {
-                "Shirt" => {
-                    look.shirt = content_of(&dom, "Shirt", "ShirtTemplate");
-                    if let Some(u) = &look.shirt {
-                        prefetch_ids.push(u.clone());
-                    }
-                    look.shirt_id = Some(id);
-                }
-                "Pants" => {
-                    look.pants = content_of(&dom, "Pants", "PantsTemplate");
-                    if let Some(u) = &look.pants {
-                        prefetch_ids.push(u.clone());
-                    }
-                    look.pants_id = Some(id);
-                }
-                "TShirt" => {
-                    look.tshirt = content_of(&dom, "ShirtGraphic", "Graphic");
-                    if let Some(u) = &look.tshirt {
-                        prefetch_ids.push(u.clone());
-                    }
-                    look.tshirt_id = Some(id);
-                }
-                "Face" => {
-                    look.face = content_of(&dom, "Decal", "Texture");
-                    if let Some(u) = &look.face {
-                        prefetch_ids.push(u.clone());
-                    }
-                    look.face_id = Some(id);
-                }
-                "Head" | "DynamicHead" => {
-                    if let Some(mp) = head_mp {
-                        if let Ok(mp_dom) = doc::Document::decode(&mp) {
-                            collect_dom_assets(&mp_dom, &mut prefetch_ids);
-                        }
-                        look.head.push(mp);
-                    }
-                    collect_dom_assets(&dom, &mut prefetch_ids);
-                    look.head.push(bytes);
-                    look.head_id = Some(id);
-                }
-                k if is_body_part(k) => {
-                    collect_dom_assets(&dom, &mut prefetch_ids);
-                    look.body_parts.push(bytes);
-                    look.body_part_ids.push((kind, id));
-                }
-                k if avatar::is_animation_pack(k) => look.animations.push((kind, id, bytes)),
-                _ => {
-                    collect_dom_assets(&dom, &mut prefetch_ids);
-                    look.accessories.push(bytes);
-                    look.accessory_ids.push((kind, id));
-                    look.accessory_meta
-                        .push(info.assets.get(idx).map(|a| a.meta.clone()).unwrap_or_default());
-                }
-            }
-        }
-
-        prefetch_ids.sort();
-        prefetch_ids.dedup();
-        for uri in prefetch_ids {
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = rustudio_core::assets::prefetch_content_async(&uri).await;
-            });
-        }
-        Ok(look)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offline_r6_and_r15_rigs_build_and_encode() {
-        for rig_type in [RigType::R6, RigType::R15] {
-            let look = offline_look(&Pick::Builtin, false, rig_type);
-            let mut tmp = doc::Document::empty();
-            let root = tmp.dom.root_ref();
-            let humanoid = InstanceBuilder::new("Humanoid")
-                .with_name("Humanoid")
-                .with_child(InstanceBuilder::new("Animator").with_name("Animator"));
-            let m = rig::insert_character(&mut tmp.dom, root, "Rig", rig_type, &look.colors, &look.scales, humanoid);
-            avatar::dress(&mut tmp, m, &look);
-            solve_rest_pose(&mut tmp, m);
-            place_model(&mut tmp, m, glam::Vec3::ZERO, 0.0);
-            fix_color_types(&mut tmp, m);
-            assert!(tmp.find_named(m, "HumanoidRootPart").is_some());
-            assert!(tmp.find_named(m, "Humanoid").is_some());
-            let bytes = tmp.encode(&[m], false).expect("offline rig should encode cleanly");
-            assert!(!bytes.is_empty());
-        }
-    }
-
-    #[test]
-    fn offline_look_respects_preset_and_body_shape() {
-        let rthro_f = offline_look(&Pick::Preset { key: "rthro", outfit: 1 }, true, RigType::R15);
-        assert!(rthro_f.r15);
-        assert_eq!(rthro_f.scales.body_type, 1.0);
-        assert!(rthro_f.scales.width < 1.0);
-        let block_m = offline_look(&Pick::Builtin, false, RigType::R6);
-        assert!(!block_m.r15);
-        assert_eq!(block_m.scales.width, 1.0);
     }
 }

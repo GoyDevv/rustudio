@@ -17,10 +17,6 @@ struct Session {
 }
 
 fn dir() -> PathBuf {
-    #[cfg(target_os = "android")]
-    if let Some(ext) = crate::android_ffi::logs_dir() {
-        return ext;
-    }
     crate::paths::cache().join("rustudio").join("logs")
 }
 
@@ -31,8 +27,15 @@ pub fn path() -> Option<&'static Path> {
 pub fn open_folder() -> io::Result<()> {
     let dir = dir();
     fs::create_dir_all(&dir)?;
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-        crate::platform::open_path(&dir)?;
+        std::process::Command::new(opener).arg(dir).spawn()?;
     }
     Ok(())
 }
@@ -104,12 +107,8 @@ impl ::log::Log for DiagnosticLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let text = record.args().to_string();
-        #[cfg(target_os = "android")]
-        write_android_logcat(record.level(), record.target(), &text);
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        crate::android_telemetry::record_log(record.level(), record.target(), &text);
         if let Some(session) = SESSION.get() {
+            let text = record.args().to_string();
             if let Ok(mut file) = session.file.lock() {
                 write_record(&mut file, record.level(), record.target(), &text);
             }
@@ -119,83 +118,23 @@ impl ::log::Log for DiagnosticLogger {
     fn flush(&self) {}
 }
 
-#[cfg(target_os = "android")]
-fn write_android_logcat(level: ::log::Level, target: &str, text: &str) {
-    use android_log_sys::{__android_log_write, LogPriority};
-    let prio = match level {
-        ::log::Level::Error => LogPriority::ERROR,
-        ::log::Level::Warn => LogPriority::WARN,
-        ::log::Level::Info => LogPriority::INFO,
-        ::log::Level::Debug => LogPriority::DEBUG,
-        ::log::Level::Trace => LogPriority::VERBOSE,
-    } as std::os::raw::c_int;
-    let sanitized = sanitize_log_text(text);
-    let msg = format!("{target}: {sanitized}");
-    if let Ok(c_msg) = std::ffi::CString::new(msg.replace('\0', " ")) {
-        // SAFETY: both pointers are valid NUL-terminated C strings.
-        unsafe {
-            __android_log_write(prio, c"Rustudio".as_ptr(), c_msg.as_ptr());
-        }
-    }
-}
-
-fn sanitize_log_text(text: &str) -> std::borrow::Cow<'_, str> {
-    // Omit messages that look like they carry raw session cookies or auth headers.
+fn write_record(file: &mut File, level: ::log::Level, target: &str, text: &str) {
+    // Omit credential-bearing messages and URLs (which can carry signed query parameters).
     let lower = text.to_ascii_lowercase();
-    if [
+    let text = if [
         "roblosecurity",
         "warning:-do-not-share",
         "authorization:",
-        "cookie:",
-        "x-csrf-token:",
-        "bearer ",
+        "://",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
     {
-        return std::borrow::Cow::Borrowed("[message omitted because it may contain credentials]");
-    }
-    let bounded = text.get(..text.floor_char_boundary(8192)).unwrap_or(text);
-    if !bounded.contains("://") {
-        return std::borrow::Cow::Borrowed(bounded);
-    }
-    // Keep URLs readable for diagnostics (e.g. rbxassetid://, https://host/path)
-    // while stripping any embedded userinfo (user:pass@) and signed query/fragment.
-    let mut out = String::with_capacity(bounded.len());
-    let mut rest = bounded;
-    while let Some(scheme_sep) = rest.find("://") {
-        let after_sep = scheme_sep + 3;
-        let url_end = rest[after_sep..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}'))
-            .map(|i| after_sep + i)
-            .unwrap_or(rest.len());
-        out.push_str(&rest[..after_sep]);
-        let body = &rest[after_sep..url_end];
-        let (path_part, has_query) = match body.find(['?', '#']) {
-            Some(q) => (&body[..q], body.as_bytes()[q] == b'?'),
-            None => (body, false),
-        };
-        let authority_end = path_part.find('/').unwrap_or(path_part.len());
-        let authority = &path_part[..authority_end];
-        let clean_body = match authority.rfind('@') {
-            Some(at) => {
-                out.push_str("[redacted]@");
-                &path_part[at + 1..]
-            }
-            None => path_part,
-        };
-        out.push_str(clean_body);
-        if has_query {
-            out.push_str("?[redacted]");
-        }
-        rest = &rest[url_end..];
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
-fn write_record(file: &mut File, level: ::log::Level, target: &str, text: &str) {
-    let text = sanitize_log_text(text);
+        "[message omitted because it may contain credentials]"
+    } else {
+        // Bound the size of a single record and quote it to keep one event per line.
+        text.get(..text.floor_char_boundary(8192)).unwrap_or(text)
+    };
 
     if file
         .stream_position()
@@ -207,7 +146,7 @@ fn write_record(file: &mut File, level: ::log::Level, target: &str, text: &str) 
         let _ = writeln!(file, "Diagnostic log restarted after reaching 4 MiB");
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let _ = writeln!(file, "{now} {level:5} {target} {:?}", text.as_ref());
+    let _ = writeln!(file, "{now} {level:5} {target} {text:?}");
 }
 
 /// The panic hook can run while the logging lock is already held.
@@ -221,30 +160,5 @@ pub(crate) fn panic_at(location: &str) {
                 &format!("Panic at {location}; see crash report"),
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::sanitize_log_text;
-
-    #[test]
-    fn redacts_secrets_but_keeps_sanitized_urls() {
-        assert_eq!(
-            sanitize_log_text("Cookie: .ROBLOSECURITY=secret"),
-            "[message omitted because it may contain credentials]"
-        );
-        assert_eq!(
-            sanitize_log_text("Authorization: Bearer abc123"),
-            "[message omitted because it may contain credentials]"
-        );
-        assert_eq!(
-            sanitize_log_text("failed to load rbxassetid://12345"),
-            "failed to load rbxassetid://12345"
-        );
-        assert_eq!(
-            sanitize_log_text("GET https://user:pw@cdn.example.com/asset/1?sig=secret&exp=9 failed"),
-            "GET https://[redacted]@cdn.example.com/asset/1?[redacted] failed"
-        );
     }
 }

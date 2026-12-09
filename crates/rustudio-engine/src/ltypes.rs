@@ -170,7 +170,6 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
     method!("Lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
-    // (lowercase too: Studio answers Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5) with 2, 3, 4)
     method!("lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
@@ -178,9 +177,20 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Sign", (), |a, ()| {
         Ok(LVector3(a.map(|c| if c == 0.0 { 0.0 } else { c.signum() })).into_value())
     });
-    method!("Min", LVector3, |a, o| Ok(LVector3(a.min(o.0)).into_value()));
-    method!("Max", LVector3, |a, o| Ok(LVector3(a.max(o.0)).into_value()));
-    method!("Angle", LVector3, |a, o| Ok(Value::Number(a.angle_between(o.0) as f64)));
+    method!("Min", mlua::Variadic<LVector3>, |a, rest| {
+        Ok(LVector3(rest.into_iter().fold(a, |acc, o| acc.min(o.0))).into_value())
+    });
+    method!("Max", mlua::Variadic<LVector3>, |a, rest| {
+        Ok(LVector3(rest.into_iter().fold(a, |acc, o| acc.max(o.0))).into_value())
+    });
+    method!("Angle", (LVector3, Option<LVector3>), |a, (o, axis)| {
+        let ang = a.angle_between(o.0);
+        let signed = match axis {
+            Some(ax) if a.cross(o.0).dot(ax.0) < 0.0 => -ang,
+            _ => ang,
+        };
+        Ok(Value::Number(signed as f64))
+    });
     method!("FuzzyEq", (LVector3, Option<f32>), |a, (o, eps)| {
         Ok(Value::Boolean((a - o.0).abs().max_element() <= eps.unwrap_or(1e-5)))
     });
@@ -218,11 +228,12 @@ impl UserData for LVector2 {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Dot", |_, this, o: LVector2| Ok(this.0.dot(o.0) as f64));
-        // (lowercase too: Studio answers Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)
-        // with 2, 3; a game's lens flare calls it every frame)
-        for name in ["Lerp", "lerp"] {
-            m.add_method(name, |_, this, (o, a): (LVector2, f32)| Ok(LVector2(this.0.lerp(o.0, a))));
-        }
+        m.add_method("Lerp", |_, this, (o, a): (LVector2, f32)| {
+            Ok(LVector2(this.0.lerp(o.0, a)))
+        });
+        m.add_method("lerp", |_, this, (o, a): (LVector2, f32)| {
+            Ok(LVector2(this.0.lerp(o.0, a)))
+        });
         // Roblox's Vector2 component-wise helpers (Min / Max take any
         // number of vectors).
         m.add_method("Min", |_, this, o: mlua::Variadic<LVector2>| {
@@ -358,7 +369,8 @@ pub(crate) unsafe fn probe_cframe_header(l: *mut mlua::ffi::lua_State) {
     use std::sync::atomic::Ordering;
     unsafe {
         let p = mlua::ffi::lua_touserdata(l, -1) as *const u8;
-        let ok = !p.is_null()
+        let ok = cfg!(not(target_arch = "x86"))
+            && !p.is_null()
             && *p.sub(13) == CFRAME_TAG as u8
             && (p.sub(12) as *const i32).read_unaligned() == CFRAME_LEN as i32
             && mlua::ffi::lua_userdatatag(l, -1) == CFRAME_TAG
@@ -539,58 +551,121 @@ impl LCFrame {
         m.add_method("Inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("Lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
             Ok(LCFrame(Xform {
                 pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
+                rot: cframe_slerp(&this.0.rot, &o.0.rot, a),
             }))
         });
         m.add_method("lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
             Ok(LCFrame(Xform {
                 pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
+                rot: cframe_slerp(&this.0.rot, &o.0.rot, a),
             }))
         });
-        m.add_method("ToWorldSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&this.0, &o.0)))
-        });
-        m.add_method("ToObjectSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
-        });
-        m.add_method("PointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
-        });
-        m.add_method("PointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
-        });
-        m.add_method("VectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
-        });
-        m.add_method("VectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
-        });
-        // Deprecated spellings still used by Roblox's own scripts (round 19:
-        // Studio also answers lerp, toAxisAngle, toEulerAngles(XYZ / YXZ)
-        // and toOrientation; Place B's Poppercam calls toAxisAngle).
-        m.add_method("toWorldSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&this.0, &o.0)))
-        });
-        m.add_method("toObjectSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
-        });
-        m.add_method("pointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
-        });
-        m.add_method("pointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
-        });
-        m.add_method("vectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
-        });
-        m.add_method("vectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
-        });
+        fn luau_got_name(v: &Value) -> &'static str {
+            match v {
+                Value::Nil => "nil",
+                Value::Boolean(_) => "boolean",
+                Value::Integer(_) | Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Table(_) => "table",
+                Value::Function(_) => "function",
+                Value::Thread(_) => "thread",
+                Value::UserData(_) | Value::LightUserData(_) => "userdata",
+                _ => "value",
+            }
+        }
+        fn arg_err(i: usize, expected: &str, v: &Value) -> mlua::Error {
+            mlua::Error::external(format!(
+                "invalid argument #{} ({expected} expected, got {})",
+                i + 2,
+                luau_got_name(v),
+            ))
+        }
+        for name in ["ToWorldSpace", "toWorldSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LCFrame(this.0)]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let o = ud::<LCFrame>(v).ok_or_else(|| arg_err(i, "CFrame", v))?;
+                    out.push(LCFrame(cf_mul(&this.0, &o.0)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
+        for name in ["ToObjectSpace", "toObjectSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                let inv = cf_inv(&this.0);
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LCFrame(Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    })]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let o = ud::<LCFrame>(v).ok_or_else(|| arg_err(i, "CFrame", v))?;
+                    out.push(LCFrame(cf_mul(&inv, &o.0)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
+        for name in ["PointToWorldSpace", "pointToWorldSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LVector3(this.0.pos)]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(this.0.pos + this.0.rot * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
+        for name in ["PointToObjectSpace", "pointToObjectSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                let rt = this.0.rot.transpose();
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LVector3(rt * (-this.0.pos))]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(rt * (p.0 - this.0.pos)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
+        for name in ["VectorToWorldSpace", "vectorToWorldSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LVector3(Vec3::ZERO)]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(this.0.rot * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
+        for name in ["VectorToObjectSpace", "vectorToObjectSpace"] {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
+                let rt = this.0.rot.transpose();
+                if args.is_empty() {
+                    return Ok(mlua::Variadic::from_iter([LVector3(Vec3::ZERO)]));
+                }
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(rt * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
+            });
+        }
         m.add_method("GetComponents", |_, this, ()| {
             Ok(mlua::Variadic::from_iter(components(&this.0)))
         });
@@ -777,13 +852,8 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 }
 
 fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
-    // C++ std::max / std::min semantics: `(a < b) ? b : a` / `(b < a) ? b : a`.
-    // When R is NaN, both stay NaN → (NaN, NaN, NaN); when G/B are NaN and R
-    // is finite, R is kept → finite (H, S, V), matching Roblox.
-    let cmax = |a: f32, b: f32| if a < b { b } else { a };
-    let cmin = |a: f32, b: f32| if b < a { b } else { a };
-    let max = cmax(cmax(c[0], c[1]), c[2]);
-    let min = cmin(cmin(c[0], c[1]), c[2]);
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
     let d = max - min;
     let h = if d == 0.0 {
         0.0
@@ -798,59 +868,24 @@ fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     (h, s, max)
 }
 
-/// WCAG relative luminance of an sRGB colour, in f32 as the engine computes
-/// it: each channel clamped to 0..1, linearised (c ≤ 0.04045: c / 12.92,
-/// else ((c + 0.055) / 1.055)^2.4), then 0.2126 R + 0.7152 G + 0.0722 B
-/// [verified: RobloxPlayer 0.747 @0x1030a0966, constants at
-/// 0x10652c758..0x10652c794].
-fn relative_luminance(c: [f32; 3]) -> f32 {
-    let lin = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    lin(c[0]) * 0.2126 + lin(c[1]) * 0.7152 + lin(c[2]) * 0.0722
-}
-
-/// (lighter + 0.05) / (darker + 0.05) [verified: RobloxPlayer 0.747
-/// @0x1030a0a88].
-fn contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let (la, lb) = (relative_luminance(a), relative_luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// The candidate with the highest contrast against `base`; the first wins a
-/// tie, and with no candidates the choice is black or white (black first)
-/// [verified: RobloxPlayer 0.747 @0x1030a0ad2; defaults @0x1030a0be6:
-/// Color3 black (zeroed) and white (1, 1, 1)].
-fn contrasting_color(base: [f32; 3], candidates: &[LColor3]) -> LColor3 {
-    let defaults = [LColor3([0.0; 3]), LColor3([1.0; 3])];
-    let list = if candidates.is_empty() { &defaults[..] } else { candidates };
-    let mut best = list[0];
-    let mut best_ratio = contrast_ratio(base, best.0);
-    for c in &list[1..] {
-        let r = contrast_ratio(base, c.0);
-        if r > best_ratio {
-            best = *c;
-            best_ratio = r;
+/// WCAG 2.1 relative luminance for sRGB Color3 (HDR values clamped to [0, 1]).
+fn color3_luminance(rgb: [f32; 3]) -> f64 {
+    let lin = |v: f32| -> f64 {
+        let c = (v as f64).clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
         }
-    }
-    best
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
 }
 
-/// Color3:GetContrastRatio / GetContrastingColor exist behind
-/// FFlagColor3ContrastMethods: off in the player's compiled-in defaults
-/// (byte 0 at 0x1073cc358), true in Roblox's served client flags
-/// (PCDesktopClient); with it off both raise "Color3:<name> is not yet
-/// enabled" [verified: RobloxPlayer 0.747 @0x1014a7b22 / @0x1014a7b7e].
-/// (A place-filtered value is not looked up: no place id here.)
-fn contrast_methods_enabled(name: &str) -> LResult<()> {
-    let on = rustudio_core::client_flags::current()
-        .and_then(|f| f.flag("Color3ContrastMethods", 0))
-        .unwrap_or_else(|| {
-            rustudio_core::engine_flags::engine_variable("Color3ContrastMethods")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        });
-    if on { Ok(()) } else { Err(rt_err(format!("Color3:{name} is not yet enabled"))) }
+/// WCAG 2.1 contrast ratio in [1, 21], symmetric in its arguments.
+fn color3_contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let l1 = color3_luminance(a);
+    let l2 = color3_luminance(b);
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
 }
 
 impl UserData for LColor3 {
@@ -877,20 +912,29 @@ impl UserData for LColor3 {
             Ok((h as f64, s as f64, v as f64))
         });
         m.add_method("ToHex", |_, this, ()| {
-            if !this.0.iter().all(|v| v.is_finite()) {
-                return Err(rt_err("Unable to convert color to valid hex code"));
-            }
             let c = this.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
             // Lower case, as Studio's (0.747: MainBackground:ToHex() "191a1f").
             Ok(format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
         });
-        m.add_method("GetContrastRatio", |_, this, o: LColor3| {
-            contrast_methods_enabled("GetContrastRatio")?;
-            Ok(contrast_ratio(this.0, o.0) as f64)
+        m.add_method("GetLuminance", |_, this, ()| {
+            Ok(color3_luminance(this.0))
         });
-        m.add_method("GetContrastingColor", |_, this, candidates: mlua::Variadic<LColor3>| {
-            contrast_methods_enabled("GetContrastingColor")?;
-            Ok(contrasting_color(this.0, &candidates))
+        m.add_method("GetContrastRatio", |_, this, other: LColor3| {
+            Ok(color3_contrast_ratio(this.0, other.0))
+        });
+        m.add_method("GetContrastingColor", |_, this, args: mlua::Variadic<LColor3>| {
+            let defaults = [LColor3([0.0, 0.0, 0.0]), LColor3([1.0, 1.0, 1.0])];
+            let candidates: &[LColor3] = if args.is_empty() { &defaults } else { &args };
+            let mut best = candidates[0];
+            let mut best_ratio = color3_contrast_ratio(this.0, best.0);
+            for &cand in &candidates[1..] {
+                let ratio = color3_contrast_ratio(this.0, cand.0);
+                if ratio > best_ratio {
+                    best = cand;
+                    best_ratio = ratio;
+                }
+            }
+            Ok(best)
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
@@ -1108,14 +1152,19 @@ impl LEnumItem {
         rustudio_core::api::get()?.enums.get(enum_type)
     }
 
-    /// Whether `Enum.<name>` exists (reflection database or API dump).
+    /// Whether `Enum.<name>` exists (reflection database, API dump, or built-in fallback).
     pub fn enum_exists(name: &str) -> bool {
-        doc::db().enums.contains_key(name) || Self::dump_items(name).is_some()
+        doc::db().enums.contains_key(name)
+            || Self::dump_items(name).is_some()
+            || doc::builtin_enum_items(name).is_some()
     }
 
     /// Whether a script sees `Enum.<name>`: Studio's API dump when loaded
-    /// (the reflection database is another version).
+    /// (the reflection database is another version), plus built-in fallback enums.
     pub fn script_enum_exists(name: &str) -> bool {
+        if doc::builtin_enum_items(name).is_some() {
+            return true;
+        }
         match rustudio_core::api::get() {
             Some(api) => api.enums.contains_key(name),
             None => Self::enum_exists(name),
@@ -1126,7 +1175,13 @@ impl LEnumItem {
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
             Some(e) => e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-            None => Self::dump_items(enum_type)?.clone(),
+            None => match Self::dump_items(enum_type) {
+                Some(items) => items.clone(),
+                None => doc::builtin_enum_items(enum_type)?
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), *v))
+                    .collect(),
+            },
         };
         v.sort_by_key(|(_, v)| *v);
         Some(v)
@@ -1256,11 +1311,10 @@ impl UserData for LEnum {
 
 impl LEnum {
     fn index(lua: &Lua, this: &LEnum, key: String) -> mlua::Result<Value> {
-        let key = key.split('\0').next().unwrap_or(&key);
-        if let Some(item) = LEnumItem::from_name(&this.0, key) {
+        if let Some(item) = LEnumItem::from_name(&this.0, &key) {
             return enum_value(lua, item);
         }
-        match key {
+        match key.as_str() {
             "GetEnumItems" => enum_method(lua, "GetEnumItems", "Enum", |lua, this: LEnum, _| {
                 let items = LEnumItem::items(&this.0).ok_or_else(|| rt_err("unknown enum"))?;
                 let t = lua.create_table_with_capacity(items.len(), 0)?;
@@ -1326,6 +1380,9 @@ pub fn enum_names() -> Vec<String> {
         Some(api) => api.enums.keys().cloned().collect(),
         None => doc::db().enums.keys().map(|k| k.to_string()).collect(),
     };
+    for (name, _) in doc::BUILTIN_ENUMS {
+        v.push((*name).to_string());
+    }
     v.sort();
     v.dedup();
     v
@@ -1340,9 +1397,8 @@ impl UserData for LEnums {
         f.add_meta_field("__type", "Enums");
         f.add_meta_field_with("__index", |lua| {
             enum_meta(lua, "rs_enums_index", &ENUMS, |lua, _, key| {
-                let key = key.split('\0').next().unwrap_or(&key);
-                if LEnumItem::script_enum_exists(key) {
-                    return enum_type_value(lua, key);
+                if LEnumItem::script_enum_exists(&key) {
+                    return enum_type_value(lua, &key);
                 }
                 if key == "GetEnums" {
                     return enum_method(lua, "GetEnums", "Enums", |lua, _: LEnums, _| {
@@ -1607,32 +1663,6 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         })?,
     )?;
     cf.set(
-        "fromRotationBetweenVectors",
-        lua.create_function(|_, (from, to): (LVector3, LVector3)| {
-            let a = from.0;
-            let b = to.0;
-            let rot = if a.length_squared() <= 1e-12 || b.length_squared() <= 1e-12 {
-                Mat3::IDENTITY
-            } else {
-                let a = a.normalize();
-                let b = b.normalize();
-                let dot = a.dot(b);
-                if dot >= 1.0 - 1e-6 {
-                    Mat3::IDENTITY
-                } else if dot <= -1.0 + 1e-6 {
-                    let mut axis = Vec3::X.cross(a);
-                    if axis.length_squared() <= 1e-6 {
-                        axis = Vec3::Y.cross(a);
-                    }
-                    Mat3::from_axis_angle(axis.normalize(), std::f32::consts::PI)
-                } else {
-                    Mat3::from_quat(glam::Quat::from_rotation_arc(a, b))
-                }
-            };
-            Ok(LCFrame(Xform { pos: Vec3::ZERO, rot }))
-        })?,
-    )?;
-    cf.set(
         "lookAt",
         lua.create_function(|_, (p, t, up): (LVector3, LVector3, Option<LVector3>)| {
             Ok(LCFrame(look_at(
@@ -1680,9 +1710,8 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     c3.set(
         "fromHex",
         lua.create_function(|_, hex: String| {
-            let hex = hex.split('\0').next().unwrap_or(&hex);
-            let h = hex.trim_start_matches('#');
-            if h.len() != 3 && h.len() != 6 {
+            let h = hex.strip_prefix('#').unwrap_or(&hex);
+            if !(h.len() == 3 || h.len() == 6) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(rt_err("Unable to convert characters to hex value"));
             }
             let h = if h.len() == 3 {
@@ -1733,16 +1762,28 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     )?;
     bc.set(
         "palette",
-        lua.create_function(|_, i: u16| {
-            Ok(LBrickColor(
-                BrickColor::from_number(i.max(1))
-                    .unwrap_or_else(|| BrickColor::from_number(194).expect("default")),
-            ))
+        lua.create_function(|_, i: i64| {
+            const PALETTE: [u16; 128] = [
+                141, 301, 107, 26, 1012, 303, 1011, 304, 28, 1018, 302, 305, 306, 307, 308, 1021,
+                309, 310, 1019, 135, 102, 23, 1010, 312, 313, 37, 1022, 1020, 1027, 311, 315, 1023,
+                1031, 316, 151, 317, 318, 319, 1024, 314, 1013, 1006, 321, 322, 104, 1008, 119, 323,
+                324, 325, 320, 11, 1026, 1016, 1032, 1015, 327, 1005, 1009, 29, 328, 1028, 208, 45,
+                329, 330, 331, 1004, 21, 332, 333, 24, 334, 226, 1029, 335, 336, 342, 343, 338,
+                1007, 339, 133, 106, 340, 341, 1001, 1, 9, 1025, 337, 344, 345, 1014, 105, 346,
+                347, 348, 349, 1030, 125, 101, 350, 192, 351, 352, 353, 354, 1002, 5, 18, 217,
+                355, 356, 153, 357, 358, 359, 360, 38, 361, 362, 199, 194, 363, 364, 365, 1003,
+            ];
+            let bc = usize::try_from(i)
+                .ok()
+                .and_then(|idx| PALETTE.get(idx).copied())
+                .and_then(BrickColor::from_number)
+                .unwrap_or_else(|| BrickColor::from_number(194).expect("default"));
+            Ok(LBrickColor(bc))
         })?,
     )?;
     let random_brick = lua.create_function(|lua, ()| {
-        let nanos = rustudio_core::time::SystemTime::now()
-            .duration_since(rustudio_core::time::UNIX_EPOCH)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let n = (crate::lua_bridge::seed(lua, nanos as u64) % 200) as u16 + 1;
@@ -1791,11 +1832,11 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, a: mlua::Variadic<Value>| {
             if a.len() == 2 {
                 return Ok(LUDim2 {
-                    x: ud::<LUDim>(&a[0]).unwrap_or(LUDim {
+                    x: a.first().and_then(ud::<LUDim>).unwrap_or(LUDim {
                         scale: 0.0,
                         offset: 0,
                     }),
-                    y: ud::<LUDim>(&a[1]).unwrap_or(LUDim {
+                    y: a.get(1).and_then(ud::<LUDim>).unwrap_or(LUDim {
                         scale: 0.0,
                         offset: 0,
                     }),
@@ -2235,59 +2276,9 @@ impl UserData for LNumberSequenceKeypoint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LDockWidgetPluginGuiInfo {
-    pub initial_dock_state: LEnumItem,
-    pub initial_enabled: bool,
-    pub initial_enabled_should_override_restore: bool,
-    pub floating_x_size: f32,
-    pub floating_y_size: f32,
-    pub min_width: f32,
-    pub min_height: f32,
-}
-from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
-
-impl UserData for LDockWidgetPluginGuiInfo {
-    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
-        f.add_meta_field("__type", "DockWidgetPluginGuiInfo");
-        f.add_field_method_get("InitialEnabled", |_, this| Ok(this.initial_enabled));
-        f.add_field_method_get("InitialEnabledShouldOverrideRestore", |_, this| {
-            Ok(this.initial_enabled_should_override_restore)
-        });
-        f.add_field_method_get("FloatingXSize", |_, this| Ok(this.floating_x_size as f64));
-        f.add_field_method_get("FloatingYSize", |_, this| Ok(this.floating_y_size as f64));
-        f.add_field_method_get("MinWidth", |_, this| Ok(this.min_width as f64));
-        f.add_field_method_get("MinHeight", |_, this| Ok(this.min_height as f64));
-    }
-
-    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
-            let b01 = |v: bool| if v { 1 } else { 0 };
-            Ok(format!(
-                "InitialDockState:{} InitialEnabled:{} InitialEnabledShouldOverrideRestore:{} FloatingXSize:{} FloatingYSize:{} MinWidth:{} MinHeight:{}",
-                this.initial_dock_state.name,
-                b01(this.initial_enabled),
-                b01(this.initial_enabled_should_override_restore),
-                this.floating_x_size,
-                this.floating_y_size,
-                this.min_width,
-                this.min_height,
-            ))
-        });
-        m.add_meta_method(MetaMethod::Eq, |_, this, o: LDockWidgetPluginGuiInfo| {
-            Ok(*this == o)
-        });
-    }
-}
-
-/// FloatCurveKey (FloatCurve keys, HapticEffect waveforms): every field
-/// writable after creation, the tangents nil until set [verified:
-/// RobloxPlayer 0.747 has a setter for Time, Value, LeftTangent,
-/// RightTangent and Interpolation next to their getters (0x1014b5964 …
-/// 0x1014b5af0); Time and Value read argument 3 with lua_tonumberx and
-/// store NaN when it isn't a number]. Place D's second admin script builds
-/// its haptics from them as its client loads; a game's anti-tamper
-/// script writes `key.Value` as it starts.
+/// FloatCurveKey (FloatCurve keys, HapticEffect waveforms): Time, Value and
+/// Interpolation fixed at creation; the tangents (nil until set) writable.
+/// Place D's second admin script builds its haptics from them as its client loads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LFloatCurveKey {
     pub time: f32,
@@ -2308,23 +2299,6 @@ impl UserData for LFloatCurveKey {
         });
         f.add_field_method_get("LeftTangent", |_, this| Ok(this.left_tangent.map(|v| v as f64)));
         f.add_field_method_get("RightTangent", |_, this| Ok(this.right_tangent.map(|v| v as f64)));
-        f.add_field_method_set("Time", |lua, this, v: Value| {
-            this.time = key_number(lua, v)?;
-            Ok(())
-        });
-        f.add_field_method_set("Value", |lua, this, v: Value| {
-            this.value = key_number(lua, v)?;
-            Ok(())
-        });
-        f.add_field_method_set("Interpolation", |_, this, v: Value| {
-            const ENUM: &str = "KeyInterpolationMode";
-            this.interpolation = match ud::<LEnumItem>(&v) {
-                Some(e) if e.enum_type == ENUM => e,
-                Some(e) => return Err(rt_err(format!("Invalid type '{}' for enum '{ENUM}'", e.enum_type))),
-                None => return Err(rt_err(format!("Invalid value for enum '{ENUM}'"))),
-            };
-            Ok(())
-        });
         f.add_field_method_set("LeftTangent", |_, this, v: Option<f32>| {
             this.left_tangent = v;
             Ok(())
@@ -2339,12 +2313,6 @@ impl UserData for LFloatCurveKey {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("FloatCurveKey"));
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LFloatCurveKey| Ok(*this == o));
     }
-}
-
-/// A curve key's number field as Roblox's setters read it: lua_tonumberx
-/// (numeric strings too), NaN for anything else (see [`LFloatCurveKey`]).
-fn key_number(lua: &Lua, v: Value) -> LResult<f32> {
-    Ok(lua.coerce_number(v)?.map_or(f32::NAN, |n| n as f32))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2626,8 +2594,8 @@ impl LRandom {
         let t = if rbx_dom_weak::deterministic() {
             0
         } else {
-            rustudio_core::time::SystemTime::now()
-                .duration_since(rustudio_core::time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0)
         };
@@ -2713,10 +2681,14 @@ impl UserData for LRandom {
             Ok(this.next_int(lo, hi) as f64)
         });
         m.add_method_mut("NextUnitVector", |_, this, ()| {
-            let phi = (this.next_u32() as f32) * (-32f32).exp2() * std::f32::consts::TAU;
-            let z = (this.next_u32() as f32) * (-32f32).exp2() * 2.0 - 1.0;
+            let z = this.next_unit() * 2.0 - 1.0;
+            let phi = this.next_unit() * std::f64::consts::TAU;
             let r = (1.0 - z * z).max(0.0).sqrt();
-            Ok(LVector3(Vec3::new(r * phi.cos(), r * phi.sin(), z)))
+            Ok(LVector3(Vec3::new(
+                (r * phi.cos()) as f32,
+                (r * phi.sin()) as f32,
+                z as f32,
+            )))
         });
         m.add_method_mut("Shuffle", |_, this, t: Table| {
             let mut i = t.raw_len() as i64;
@@ -2804,7 +2776,7 @@ impl LDateTime {
         let ms = if rustudio_core::sim_clock::on() {
             (rustudio_core::sim_clock::epoch_secs() * 1000.0).floor() as i64
         } else {
-            match rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH) {
+            match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                 Ok(d) => d.as_millis() as i64,
                 Err(e) => -(e.duration().as_millis() as i64),
             }
@@ -2822,53 +2794,13 @@ impl LDateTime {
         s: i64,
         ms: i64,
     ) -> Option<Self> {
-        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+        if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
             return None;
         }
-        let days = days_from_civil(y, mo, d) as i128;
-        let total = days * 86_400_000
-            + (h as i128) * 3_600_000
-            + (mi as i128) * 60_000
-            + (s as i128) * 1000
-            + (ms as i128);
-        if !(Self::MIN_MILLIS as i128..=Self::MAX_MILLIS as i128).contains(&total) {
-            return None;
-        }
-        Some(LDateTime { millis: total as i64 })
-    }
-
-    pub const MIN_SECS: i64 = -17_987_443_200;
-    pub const MAX_SECS: i64 = 253_402_300_799;
-    pub const MIN_MILLIS: i64 = -17_987_443_200_000;
-    pub const MAX_MILLIS: i64 = 253_402_300_799_999;
-
-    pub fn from_universal_checked(
-        y: i64,
-        mo: i64,
-        d: i64,
-        h: i64,
-        mi: i64,
-        s: i64,
-        ms: i64,
-    ) -> LResult<Self> {
-        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
-            return Err(rt_err(
-                "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.",
-            ));
-        }
-        let days = days_from_civil(y, mo, d) as i128;
-        let total = days * 86_400_000
-            + (h as i128) * 3_600_000
-            + (mi as i128) * 60_000
-            + (s as i128) * 1000
-            + (ms as i128);
-        if total > Self::MAX_MILLIS as i128 {
-            return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
-        }
-        if total < Self::MIN_MILLIS as i128 {
-            return Err(rt_err("Below the min DateTime supported: 1400-01-01T00:00:00Z"));
-        }
-        Ok(LDateTime { millis: total as i64 })
+        let days = days_from_civil(y, mo, d);
+        Some(LDateTime {
+            millis: days * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000 + ms,
+        })
     }
 
     /// The same wall-clock reading in the machine's time zone (offset at
@@ -3107,22 +3039,7 @@ impl UserData for LDateTime {
         // Local time: the machine's zone offset at that instant (as the
         // Roblox client does; Argon's waypoint names show the local clock).
         m.add_method("ToUniversalTime", |lua, this, ()| this.table(lua));
-        m.add_method("ToLocalTime", |lua, this, ()| {
-            let is_server = lua
-                .app_data_ref::<crate::runtime::World>()
-                .is_some_and(|w| w.side == crate::runtime::Side::Server);
-            if is_server {
-                return this.table(lua);
-            }
-            let loc = this.local();
-            if loc.millis > LDateTime::MAX_MILLIS {
-                return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
-            }
-            if loc.millis < LDateTime::MIN_MILLIS {
-                return Err(rt_err("Below the min DateTime supported: 1400-01-01T00:00:00Z"));
-            }
-            loc.table(lua)
-        });
+        m.add_method("ToLocalTime", |lua, this, ()| this.local().table(lua));
         m.add_method("ToIsoDate", |_, this, ()| Ok(this.iso()));
         m.add_method(
             "FormatUniversalTime",
@@ -3228,6 +3145,8 @@ pub struct QueryParams {
     pub brute_force_all_slow: bool,
     /// OverlapParams only; 0 = unlimited.
     pub max_parts: i32,
+    /// OverlapParams only; margin expansion in studs (default 0.0).
+    pub tolerance: f32,
 }
 
 impl Default for QueryParams {
@@ -3240,6 +3159,7 @@ impl Default for QueryParams {
             respect_can_collide: false,
             brute_force_all_slow: false,
             max_parts: 0,
+            tolerance: 0.0,
         }
     }
 }
@@ -3313,11 +3233,13 @@ fn query_fields<T: HasQuery, F: UserDataFields<T>>(f: &mut F) {
         this.q_mut().filter_type = enum_arg(Some(&v), "RaycastFilterType", "Exclude")?;
         Ok(())
     });
-    f.add_field_method_get("IgnoreWater", |_, this| Ok(this.q().ignore_water));
-    f.add_field_method_set("IgnoreWater", |_, this, v: bool| {
-        this.q_mut().ignore_water = v;
-        Ok(())
-    });
+    if !T::OVERLAP {
+        f.add_field_method_get("IgnoreWater", |_, this| Ok(this.q().ignore_water));
+        f.add_field_method_set("IgnoreWater", |_, this, v: bool| {
+            this.q_mut().ignore_water = v;
+            Ok(())
+        });
+    }
     f.add_field_method_get("CollisionGroup", |_, this| {
         Ok(this.q().collision_group.clone())
     });
@@ -3364,6 +3286,11 @@ fn query_fields<T: HasQuery, F: UserDataFields<T>>(f: &mut F) {
             this.q_mut().max_parts = v.max(0.0) as i32;
             Ok(())
         });
+        f.add_field_method_get("Tolerance", |_, this| Ok(this.q().tolerance as f64));
+        f.add_field_method_set("Tolerance", |_, this, v: f64| {
+            this.q_mut().tolerance = if v.is_finite() { v as f32 } else { 0.0 };
+            Ok(())
+        });
     }
 }
 
@@ -3392,8 +3319,8 @@ fn query_methods<T: HasQuery, M: UserDataMethods<T>>(m: &mut M) {
         let group = if q.collision_group.is_empty() { "Default" } else { q.collision_group.as_str() };
         Ok(if T::OVERLAP {
             format!(
-                "OverlapParams{{MaxParts={}, Tolerance=0, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={group}, FilterDescendantsInstances={{{filter}}}}}",
-                q.max_parts, q.brute_force_all_slow, q.respect_can_collide
+                "OverlapParams{{MaxParts={}, Tolerance={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={group}, FilterDescendantsInstances={{{filter}}}}}",
+                q.max_parts, q.tolerance, q.brute_force_all_slow, q.respect_can_collide
             )
         } else {
             format!(
@@ -3412,7 +3339,8 @@ fn query_methods<T: HasQuery, M: UserDataMethods<T>>(m: &mut M) {
             && a.collision_group == b.collision_group
             && a.respect_can_collide == b.respect_can_collide
             && a.brute_force_all_slow == b.brute_force_all_slow
-            && a.max_parts == b.max_parts)
+            && a.max_parts == b.max_parts
+            && a.tolerance == b.tolerance)
     });
 }
 
@@ -4037,22 +3965,20 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     rect.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if !matches!(a.len(), 0 | 2 | 4) {
-                return Err(rt_err(format!("Invalid number of arguments: {}", a.len())));
-            }
-            match a.first().and_then(ud::<LVector2>) {
-                Some(lo) => Ok(LRect {
-                    min: lo.0,
-                    max: a
-                        .get(1)
-                        .and_then(ud::<LVector2>)
-                        .map(|v| v.0)
-                        .unwrap_or(Vec2::ZERO),
-                }),
-                None => Ok(LRect {
+            match a.len() {
+                0 => Ok(LRect { min: Vec2::ZERO, max: Vec2::ZERO }),
+                2 => {
+                    let lo = ud::<LVector2>(&a[0])
+                        .ok_or_else(|| rt_err("invalid argument #1 to 'new' (Vector2 expected)"))?;
+                    let hi = ud::<LVector2>(&a[1])
+                        .ok_or_else(|| rt_err("invalid argument #2 to 'new' (Vector2 expected)"))?;
+                    Ok(LRect { min: lo.0, max: hi.0 })
+                }
+                4 => Ok(LRect {
                     min: Vec2::new(arg_f32(&a, 0), arg_f32(&a, 1)),
                     max: Vec2::new(arg_f32(&a, 2), arg_f32(&a, 3)),
                 }),
+                n => Err(rt_err(format!("Invalid number of arguments: {n}"))),
             }
         })?,
     )?;
@@ -4136,49 +4062,22 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dt.set(
         "fromUnixTimestamp",
         lua.create_function(|_, s: f64| {
-            let sec = s.trunc();
-            if !sec.is_finite()
-                || sec < LDateTime::MIN_SECS as f64
-                || sec > LDateTime::MAX_SECS as f64
-            {
-                return Err(rt_err(
-                    "Error interpreting timestamp as a precise point in time. Fields out of range. UnixTimestamp should be between -17987443200 and 253402300799.",
-                ));
-            }
             Ok(LDateTime {
-                millis: (sec as i64) * 1000,
+                millis: (s * 1000.0).floor() as i64,
             })
         })?,
     )?;
     dt.set(
         "fromUnixTimestampMillis",
         lua.create_function(|_, ms: f64| {
-            let m = ms.trunc();
-            if !m.is_finite()
-                || m < LDateTime::MIN_MILLIS as f64
-                || m > LDateTime::MAX_MILLIS as f64
-            {
-                return Err(rt_err(
-                    "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.",
-                ));
-            }
-            Ok(LDateTime { millis: m as i64 })
+            Ok(LDateTime {
+                millis: ms.floor() as i64,
+            })
         })?,
     )?;
     let from_parts = lua.create_function(|_, a: mlua::Variadic<Value>| {
-        let p = |i: usize, d: f64| -> i64 {
-            let v = a.get(i).and_then(num).unwrap_or(d);
-            if v.is_nan() {
-                0
-            } else if v >= i64::MAX as f64 {
-                i64::MAX
-            } else if v <= i64::MIN as f64 {
-                i64::MIN
-            } else {
-                v.trunc() as i64
-            }
-        };
-        LDateTime::from_universal_checked(
+        let p = |i: usize, d: f64| a.get(i).and_then(num).unwrap_or(d).floor() as i64;
+        LDateTime::from_universal(
             p(0, 1970.0),
             p(1, 1.0),
             p(2, 1.0),
@@ -4187,6 +4086,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
             p(5, 0.0),
             p(6, 0.0),
         )
+        .ok_or_else(|| rt_err("DateTime: invalid date"))
     })?;
     dt.set("fromUniversalTime", from_parts.clone())?;
     dt.set("fromLocalTime", from_parts)?;
@@ -4286,48 +4186,6 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         })?,
     )?;
     g.set("SecurityCapabilities", sc)?;
-    let dwpgi = lua.create_table()?;
-    dwpgi.set(
-        "new",
-        lua.create_function(|_, a: mlua::Variadic<Value>| {
-            let dock_state = match a.first() {
-                None | Some(Value::Nil) => LEnumItem {
-                    enum_type: "InitialDockState".into(),
-                    name: "Right".into(),
-                    value: 0,
-                },
-                Some(Value::Integer(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
-                Some(Value::Number(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
-                Some(v) => match ud::<LEnumItem>(v) {
-                    Some(e) if e.enum_type == "InitialDockState" => e,
-                    _ => {
-                        return Err(rt_err(
-                            "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input",
-                        ))
-                    }
-                },
-            };
-            let n = |i: usize| a.get(i).and_then(num).unwrap_or(0.0) as f32;
-            Ok(LDockWidgetPluginGuiInfo {
-                initial_dock_state: dock_state,
-                initial_enabled: matches!(a.get(1), Some(Value::Boolean(true))),
-                initial_enabled_should_override_restore: matches!(a.get(2), Some(Value::Boolean(true))),
-                floating_x_size: n(3),
-                floating_y_size: n(4),
-                min_width: n(5),
-                min_height: n(6),
-            })
-        })?,
-    )?;
-    g.set("DockWidgetPluginGuiInfo", dwpgi)?;
     Ok(())
 }
 
@@ -4345,27 +4203,6 @@ mod tests {
         lua.load(src)
             .eval()
             .unwrap_or_else(|e| panic!("{src}\n=> {e}"))
-    }
-
-    /// WCAG contrast as the player computes it: black on white is 21:1, a
-    /// colour against itself 1:1; the most contrasting candidate wins (the
-    /// first on a tie), black or white when none is given.
-    #[test]
-    fn color3_contrast_ratio_and_contrasting_color() {
-        assert!((contrast_ratio([0.0; 3], [1.0; 3]) - 21.0).abs() < 1e-4);
-        assert!((contrast_ratio([0.3, 0.6, 0.9], [0.3, 0.6, 0.9]) - 1.0).abs() < 1e-6);
-        // #767676 is the classic 4.54:1 grey on white.
-        let g = 0x76 as f32 / 255.0;
-        assert!((contrast_ratio([g; 3], [1.0; 3]) - 4.54).abs() < 0.01);
-        assert_eq!(contrasting_color([0.1; 3], &[]).0, [1.0; 3]);
-        assert_eq!(contrasting_color([0.9; 3], &[]).0, [0.0; 3]);
-        let red = LColor3([1.0, 0.0, 0.0]);
-        let navy = LColor3([0.0, 0.0, 0.5]);
-        assert_eq!(contrasting_color([1.0; 3], &[red, navy]).0, navy.0);
-        assert_eq!(contrasting_color([1.0; 3], &[red, red]).0, red.0);
-        let lua = lua();
-        let err = lua.load("return Color3.new(1, 1, 1):GetContrastingColor()").exec().unwrap_err().to_string();
-        assert!(err.contains("Color3:GetContrastingColor is not yet enabled"), "{err}");
     }
 
     /// Studio's answers (offline Studio, round 19), as GetComponents' 9 rotation numbers.
@@ -4600,6 +4437,35 @@ mod tests {
         assert_eq!(s, "SetIncrementAsync true");
     }
 
+    #[test]
+    fn ltypes_authority_mode_builtin_enum() {
+        let lua = lua();
+        let s: String = eval(
+            &lua,
+            r#"
+            local am = Enum.AuthorityMode
+            local items = am:GetEnumItems()
+            assert(#items == 2, "expected 2 AuthorityMode items")
+            assert(items[1] == am.Server and items[1].Name == "Server" and items[1].Value == 0)
+            assert(items[2] == am.Automatic and items[2].Name == "Automatic" and items[2].Value == 1)
+            assert(am:FromName("Server") == am.Server)
+            assert(am:FromName("Automatic") == am.Automatic)
+            assert(am:FromName("Missing") == nil)
+            assert(am:FromValue(0) == am.Server)
+            assert(am:FromValue(1) == am.Automatic)
+            assert(am:FromValue(99) == nil)
+            assert(tostring(am.Server) == "Enum.AuthorityMode.Server")
+            local found = false
+            for _, e in Enum:GetEnums() do
+                if e == am then found = true break end
+            end
+            assert(found, "AuthorityMode missing from Enum:GetEnums()")
+            return "OK"
+            "#,
+        );
+        assert_eq!(s, "OK");
+    }
+
     /// FloatCurveKey.new (round 26: Place D's second admin script haptics).
     #[test]
     fn ltypes_float_curve_key() {
@@ -4615,33 +4481,6 @@ mod tests {
             "#,
         );
         assert_eq!(s, "FloatCurveKey 1 0.5 Constant nil Cubic 3");
-    }
-
-    /// FloatCurveKey's Time, Value and Interpolation are writable, as in
-    /// RobloxPlayer 0.747 (a game's anti-tamper script writes
-    /// `key.Value` as it starts): numbers and numeric strings, NaN for
-    /// anything else; Interpolation takes only a KeyInterpolationMode item.
-    #[test]
-    fn ltypes_float_curve_key_fields_are_writable() {
-        let lua = lua();
-        let s: String = eval(
-            &lua,
-            r#"
-            local k = FloatCurveKey.new(1, 0.5)
-            k.Value = 8
-            k.Time = "2.5"
-            k.Interpolation = Enum.KeyInterpolationMode.Linear
-            local bad = FloatCurveKey.new(0, 1)
-            bad.Value = {}
-            local okType, eType = pcall(function() k.Interpolation = Enum.KeyCode.A end)
-            local okNil, eNil = pcall(function() k.Interpolation = nil end)
-            local function has(e, text) return tostring(string.find(tostring(e), text, 1, true) ~= nil) end
-            return table.concat({k.Value, k.Time, k.Interpolation.Name, tostring(bad.Value ~= bad.Value),
-                tostring(okType), has(eType, "Invalid type 'KeyCode' for enum 'KeyInterpolationMode'"),
-                tostring(okNil), has(eNil, "Invalid value for enum 'KeyInterpolationMode'")}, " | ")
-            "#,
-        );
-        assert_eq!(s, "8 | 2.5 | Linear | true | false | true | false | true");
     }
 
     #[test]
@@ -4883,6 +4722,65 @@ impl UserData for LFont {
 }
 
 /// Installs the `Font` global.
+/// Roblox's InputObject: a userdata (typeof gives "InputObject") whose
+/// fields live in a Lua table and whose methods come from the library.
+pub struct LInputObject {
+    data: Table,
+    methods: Table,
+    /// Called with (object, field) when a write changes a field (the
+    /// library's GetPropertyChangedSignal signals).
+    on_change: Option<mlua::Function>,
+}
+
+impl UserData for LInputObject {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "InputObject");
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(mlua::MetaMethod::Index, |lua, (ud, key): (mlua::AnyUserData, Value)| {
+            // InputObject.Changed (the library's per-object signal)
+            if matches!(&key, Value::String(s) if s.as_bytes() == b"Changed") {
+                if let Ok(sig) = lua.globals().get::<mlua::Function>("__rs_input_changed_signal") {
+                    return sig.call(ud);
+                }
+            }
+            let this = ud.borrow::<LInputObject>()?;
+            let v: Value = this.data.raw_get(key.clone())?;
+            if !v.is_nil() {
+                return Ok(v);
+            }
+            let f: Value = this.methods.raw_get(key.clone())?;
+            if !f.is_nil() {
+                return Ok(f);
+            }
+            Err(mlua::Error::RuntimeError(format!(
+                "{} is not a valid member of InputObject \"InputObject\"",
+                key.to_string().unwrap_or_default()
+            )))
+        });
+        m.add_meta_function(
+            mlua::MetaMethod::NewIndex,
+            |_, (me, k, v): (mlua::AnyUserData, Value, Value)| {
+                let (old, hook) = {
+                    let this = me.borrow::<LInputObject>()?;
+                    let old: Value = this.data.raw_get(k.clone())?;
+                    this.data.raw_set(k.clone(), v.clone())?;
+                    (old, this.on_change.clone())
+                };
+                // Changed / GetPropertyChangedSignal (library.luau's io_changed)
+                if let Some(f) = hook {
+                    if !old.equals(&v)? {
+                        f.call::<()>((me, k))?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        m.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("InputObject"));
+    }
+}
+
 /// Roblox's RBXScriptSignal: a userdata (type "userdata", typeof
 /// "RBXScriptSignal") over the prelude's signal table, its methods from the
 /// prelude's Signal. Round 26: as tables, libraries took signals for plain
@@ -4909,6 +4807,24 @@ impl LSignal {
 const SIGNAL: crate::cmeta::Spec =
     crate::cmeta::Spec { self_types: &[c"RBXScriptSignal"], key_first: true };
 
+fn is_internal_signal_caller(lua: &Lua) -> bool {
+    for level in 0..16 {
+        let Some((what, src)) = lua.inspect_stack(level, |d| {
+            let s = d.source();
+            (s.what, s.source.map(|x| x.into_owned()))
+        }) else {
+            break;
+        };
+        if what != "C" {
+            return matches!(
+                src.as_deref(),
+                Some("=rustudio.prelude" | "=rustudio.library")
+            );
+        }
+    }
+    false
+}
+
 impl UserData for LSignal {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "RBXScriptSignal");
@@ -4918,17 +4834,19 @@ impl UserData for LSignal {
         f.add_meta_field_with("__index", |lua| {
             crate::cmeta::cached(lua, "rs_signal_index", |lua| {
                 let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
-                    let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LSignal>()?;
-                    let v: Value = this.data.raw_get(key)?;
-                    if !v.is_nil() {
-                        return Ok(v);
+                    let internal_key = key.starts_with("__") || key == "handlers";
+                    if !internal_key || is_internal_signal_caller(lua) {
+                        let v: Value = this.data.raw_get(key.as_str())?;
+                        if !v.is_nil() {
+                            return Ok(v);
+                        }
                     }
-                    if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
+                    if let Value::Function(f) = this.methods.raw_get::<Value>(key.as_str())? {
                         // ConnectParallel checks its Actor rule before self
                         //.
-                        let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
-                        return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                        let self_type = (key != "ConnectParallel").then_some("RBXScriptSignal");
+                        return crate::cmeta::method(lua, &key, None, Some(f), self_type)
                             .map(Value::Function);
                     }
                     Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
@@ -4969,6 +4887,12 @@ impl UserData for LSignal {
 
 pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     g.set(
+        "__rs_make_input_object",
+        lua.create_function(|_, (data, methods, on_change): (Table, Table, Option<mlua::Function>)| {
+            Ok(LInputObject { data, methods, on_change })
+        })?,
+    )?;
+    g.set(
         "__rs_make_signal",
         lua.create_function(|_, (data, methods): (Table, Table)| Ok(LSignal { data, methods }))?,
     )?;
@@ -5008,15 +4932,27 @@ pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     t.set(
         "fromEnum",
         lua.create_function(|_, e: Value| {
-            // Studio's face for the item (font_enum.rs): Arial.json and
-            // GothamSSm.json, as a TextLabel's FontFace gets them.
-            let item = ud::<LEnumItem>(&e)
-                .filter(|i| i.enum_type == "Font")
-                .unwrap_or_else(|| LEnumItem::from_name("Font", "SourceSans").expect("Enum.Font.SourceSans"));
-            let Some(face) = crate::font_enum::face_of_enum(item.value) else {
-                return Err(rt_err(format!("Enum.Font.{} can't be passed to Font.fromEnum", item.name)));
+            let name = ud::<LEnumItem>(&e)
+                .map(|i| i.name)
+                .unwrap_or_else(|| "SourceSans".into());
+            let (family, weight_num, italic) = crate::gui::legacy_face_key(&name);
+            let mut f = font_from_parts(family, None, None)?;
+            f.0.weight = match weight_num {
+                100 => rbx_types::FontWeight::Thin,
+                200 => rbx_types::FontWeight::ExtraLight,
+                300 => rbx_types::FontWeight::Light,
+                500 => rbx_types::FontWeight::Medium,
+                600 => rbx_types::FontWeight::SemiBold,
+                700 => rbx_types::FontWeight::Bold,
+                800 => rbx_types::FontWeight::ExtraBold,
+                900 => rbx_types::FontWeight::Heavy,
+                _ => rbx_types::FontWeight::Regular,
             };
-            let f = LFont(face);
+            f.0.style = if italic {
+                rbx_types::FontStyle::Italic
+            } else {
+                rbx_types::FontStyle::Normal
+            };
             Ok(f)
         })?,
     )?;
@@ -5052,32 +4988,6 @@ pub fn enum_value(lua: &Lua, item: LEnumItem) -> LResult<Value> {
     let u = lua.create_userdata(item)?;
     cache.raw_set(key, u.clone())?;
     Ok(Value::UserData(u))
-}
-
-/// The EnumItem userdata `enum_value` hands out, by enum type and value,
-/// so a property read of an enum (Material, …) finds it without making the
-/// item's names or the registry table's text key first.
-#[derive(Default)]
-struct EnumItems(rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), mlua::AnyUserData>);
-
-/// `enum_value(LEnumItem::from_value(enum_type, value))`, the same userdata
-/// (None: no such item).
-pub fn enum_value_of(lua: &Lua, enum_type: &str, value: u32) -> LResult<Option<Value>> {
-    let k = (rustudio_core::doc::key(enum_type), value);
-    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.0.get(&k).cloned()) {
-        return Ok(Some(Value::UserData(u)));
-    }
-    let Some(item) = LEnumItem::from_value(enum_type, value) else { return Ok(None) };
-    let v = enum_value(lua, item)?;
-    if let Value::UserData(u) = &v {
-        if lua.app_data_ref::<EnumItems>().is_none() {
-            lua.set_app_data(EnumItems::default());
-        }
-        if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
-            c.0.insert(k, u.clone());
-        }
-    }
-    Ok(Some(v))
 }
 
 #[cfg(test)]
@@ -5143,6 +5053,79 @@ mod direct_call_tests {
             .unwrap();
         assert!(n > 100, "{n} raisers captured");
     }
+
+    #[test]
+    fn color3_contrast_methods() {
+        let lua = mlua::Lua::new();
+        super::install(&lua, &lua.globals()).unwrap();
+        lua.load(
+            r#"
+            local black = Color3.new(0, 0, 0)
+            local white = Color3.new(1, 1, 1)
+            local red = Color3.new(1, 0, 0)
+            local green = Color3.new(0, 1, 0)
+            local blue = Color3.new(0, 0, 1)
+
+            local function approx(a, b, eps)
+                assert(math.abs(a - b) < (eps or 1e-5), string.format("%g ~= %g", a, b))
+            end
+
+            -- Luminance basics
+            approx(black:GetLuminance(), 0)
+            approx(white:GetLuminance(), 1)
+            approx(red:GetLuminance(), 0.2126)
+            approx(green:GetLuminance(), 0.7152)
+            approx(blue:GetLuminance(), 0.0722)
+            -- sRGB linear segment (<= 0.04045)
+            local dark = Color3.new(0.04045, 0.04045, 0.04045)
+            approx(dark:GetLuminance(), 0.04045 / 12.92, 1e-6)
+            -- HDR clamping to [0, 1]
+            local hdr = Color3.new(2.5, -0.5, 1.2)
+            approx(hdr:GetLuminance(), Color3.new(1, 0, 1):GetLuminance(), 1e-6)
+
+            -- Contrast ratio
+            approx(black:GetContrastRatio(white), 21)
+            approx(white:GetContrastRatio(black), 21)
+            approx(red:GetContrastRatio(red), 1)
+            approx(red:GetContrastRatio(blue), blue:GetContrastRatio(red), 1e-9)
+
+            -- GetContrastingColor defaults (black vs white)
+            assert(black:GetContrastingColor() == white)
+            assert(white:GetContrastingColor() == black)
+            assert(Color3.new(0.9, 0.9, 0.9):GetContrastingColor() == black)
+            assert(Color3.new(0.1, 0.1, 0.1):GetContrastingColor() == white)
+
+            -- Custom candidates
+            local mid = Color3.new(0.5, 0.5, 0.5)
+            local c1 = Color3.new(0.4, 0.4, 0.4)
+            local c2 = Color3.new(0.0, 0.0, 0.0)
+            assert(mid:GetContrastingColor(c1, c2) == c2)
+
+            -- Tie-breaking returns the first candidate
+            local grayA = Color3.new(0.2, 0.2, 0.2)
+            local grayB = Color3.new(0.2, 0.2, 0.2)
+            assert(white:GetContrastingColor(grayA, grayB) == grayA)
+            -- Two distinct colors with identical luminance: tie returns first
+            local t1 = Color3.new(0.5, 0.5, 0.5)
+            local t2 = Color3.new(0.5, 0.5, 0.5)
+            assert(black:GetContrastingColor(t1, t2) == t1)
+            local tie1 = Color3.new(0, 0, 0)
+            local tie2 = Color3.new(1, 1, 1)
+            -- Exact luminance where contrast(L, 0) == contrast(1, L): (L+0.05)/0.05 == 1.05/(L+0.05) => L = sqrt(0.0525) - 0.05 ~= 0.1791287847
+            local midL = Color3.new(0.4603133, 0.4603133, 0.4603133)
+            local r1 = midL:GetContrastRatio(tie1)
+            local r2 = midL:GetContrastRatio(tie2)
+            assert(math.abs(r1 - r2) < 1e-3)
+            -- Exact tie using identical candidates with different RGB but same luminance (HDR clamped)
+            local hdrWhite1 = Color3.new(1, 1, 1)
+            local hdrWhite2 = Color3.new(2, 2, 2)
+            assert(black:GetContrastingColor(hdrWhite1, hdrWhite2) == hdrWhite1)
+            assert(black:GetContrastingColor(hdrWhite2, hdrWhite1) == hdrWhite2)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
 }
 
 /// An enum argument as Roblox reads one: the EnumItem, its name, or its value.
@@ -5160,4 +5143,42 @@ fn enum_arg_named(v: &Value, en: &str, func: &str) -> mlua::Result<LEnumItem> {
         }
         _ => Err(bad()),
     }
+}
+
+pub fn cframe_slerp(a: &Mat3, b: &Mat3, t: f32) -> Mat3 {
+    if t == 0.0 {
+        return *a;
+    }
+    if t == 1.0 {
+        return *b;
+    }
+    let qa = Quat::from_mat3(a).normalize();
+    let mut qb = Quat::from_mat3(b).normalize();
+    let mut dot = qa.dot(qb);
+    if dot < 0.0 {
+        qb = -qb;
+        dot = -dot;
+    }
+    let q = if dot > 0.999995 {
+        Quat::from_xyzw(
+            qa.x + (qb.x - qa.x) * t,
+            qa.y + (qb.y - qa.y) * t,
+            qa.z + (qb.z - qa.z) * t,
+            qa.w + (qb.w - qa.w) * t,
+        )
+        .normalize()
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin();
+        let w0 = ((1.0 - t) * theta).sin() / sin_theta;
+        let w1 = (t * theta).sin() / sin_theta;
+        Quat::from_xyzw(
+            qa.x * w0 + qb.x * w1,
+            qa.y * w0 + qb.y * w1,
+            qa.z * w0 + qb.z * w1,
+            qa.w * w0 + qb.w * w1,
+        )
+        .normalize()
+    };
+    Mat3::from_quat(q)
 }

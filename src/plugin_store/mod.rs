@@ -25,17 +25,13 @@
 //! rustudio's root is `<data>/rustudio` (crates/rustudio-core/src/paths.rs): `Plugins/` (unless
 //! Studio Settings > Plugins Dir points elsewhere) and `<userId>/InstalledPlugins/`.
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod import;
 pub mod manager;
 pub mod permissions;
 pub mod runtime;
 pub mod ui;
 pub mod watcher;
-#[cfg(target_arch = "wasm32")]
-pub mod web_fs;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// File types Studio loads from the Plugins folder (measured in Studio:
 /// `.lua` in any case at any depth; `.rbxmx` / `.rbxm` at the top level
 /// only; `.luau` is not loaded).
-pub const PLUGIN_EXTS: &[&str] = &["lua", "rbxmx", "rbxm"];
+pub const PLUGIN_EXTS: &[&str] = &["lua", "luau", "rbxmx", "rbxm"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginKind {
@@ -176,11 +172,6 @@ pub struct Store {
 
 /// rustudio's data root (`<data>/rustudio`), or `RUSTUDIO_PLUGIN_ROOT`.
 pub fn default_root() -> PathBuf {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return PathBuf::from("/web-plugins");
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     std::env::var_os("RUSTUDIO_PLUGIN_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| rustudio_core::paths::data().join("rustudio"))
@@ -189,19 +180,12 @@ pub fn default_root() -> PathBuf {
 /// The local Plugins folder: Studio Settings > Plugins Dir (default
 /// `<root>/Plugins`), or `<RUSTUDIO_PLUGIN_ROOT>/Plugins`.
 pub fn default_plugins_dir() -> PathBuf {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return PathBuf::from("/web-plugins/Plugins");
+    if let Some(r) = std::env::var_os("RUSTUDIO_PLUGIN_ROOT") {
+        return PathBuf::from(r).join("Plugins");
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if let Some(r) = std::env::var_os("RUSTUDIO_PLUGIN_ROOT") {
-            return PathBuf::from(r).join("Plugins");
-        }
-        match crate::studio_settings::get("Studio", "PluginsDir") {
-            Some(crate::studio_settings::Val::Str(s)) if !s.is_empty() => PathBuf::from(s),
-            _ => default_root().join("Plugins"),
-        }
+    match crate::studio_settings::get("Studio", "PluginsDir") {
+        Some(crate::studio_settings::Val::Str(s)) if !s.is_empty() => PathBuf::from(s),
+        _ => default_root().join("Plugins"),
     }
 }
 
@@ -209,7 +193,6 @@ pub fn default_plugins_dir() -> PathBuf {
 /// the cached profile of the keyring's session, else 0 (signed out).
 /// `RUSTUDIO_PLUGIN_USER` overrides.
 pub fn current_user_id() -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(u) = std::env::var("RUSTUDIO_PLUGIN_USER").ok().and_then(|v| v.parse().ok()) {
         return u;
     }
@@ -220,41 +203,13 @@ fn ext_of(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
-fn bytes_are_roblox_model(bytes: &[u8]) -> bool {
-    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let trimmed = trimmed
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map_or(&[][..], |i| &trimmed[i..]);
-    trimmed.starts_with(b"<roblox!") || trimmed.starts_with(b"<roblox")
-}
-
-fn has_roblox_model_magic(p: &Path) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        web_fs::read(p).is_some_and(|b| bytes_are_roblox_model(&b))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::io::Read;
-        let Ok(mut f) = std::fs::File::open(p) else { return false };
-        let mut buf = [0u8; 32];
-        let Ok(n) = f.read(&mut buf) else { return false };
-        bytes_are_roblox_model(&buf[..n])
-    }
-}
-
 /// A file Studio would load as a plugin, `top` = directly in the Plugins
 /// folder (model files load only from there).
 pub fn is_plugin_file_at(p: &Path, top: bool) -> bool {
     let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
-    if hidden {
-        return false;
-    }
-    match ext_of(p).as_str() {
-        "lua" | "luau" => true,
+    !hidden && match ext_of(p).as_str() {
+        "lua" => true,
         "rbxm" | "rbxmx" => top,
-        _ if top => has_roblox_model_magic(p),
         _ => false,
     }
 }
@@ -267,35 +222,22 @@ pub fn is_plugin_file(p: &Path) -> bool {
 /// (measured in Studio, run 2): every `.lua` at any depth sorted by path
 /// case-insensitively, then the top-level `.rbxmx`, then the top-level `.rbxm`.
 pub fn scan_local(dir: &Path) -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_dir() && !hidden && depth < 16 => walk(&p, out, depth + 1),
+                Ok(m) if m.is_file() && is_plugin_file_at(&p, depth == 0) => out.push(p),
+                _ => {}
+            }
+        }
+    }
     let mut out = Vec::new();
-    #[cfg(target_arch = "wasm32")]
-    {
-        for p in web_fs::list_under(dir) {
-            let rel = p.strip_prefix(dir).unwrap_or(&p);
-            let top = rel.components().count() <= 1;
-            if is_plugin_file_at(&p, top) {
-                out.push(p);
-            }
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        fn walk(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-            let Ok(rd) = std::fs::read_dir(d) else { return };
-            for e in rd.flatten() {
-                let p = e.path();
-                let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
-                match std::fs::metadata(&p) {
-                    Ok(m) if m.is_dir() && !hidden && depth < 16 => walk(&p, out, depth + 1),
-                    Ok(m) if m.is_file() && is_plugin_file_at(&p, depth == 0) => out.push(p),
-                    _ => {}
-                }
-            }
-        }
-        walk(dir, &mut out, 0);
-    }
+    walk(dir, &mut out, 0);
     let rank = |p: &PathBuf| match ext_of(p).as_str() {
-        "lua" | "luau" => 0,
+        "lua" => 0,
         "rbxmx" => 1,
         _ => 2,
     };
@@ -327,19 +269,23 @@ impl Store {
 
     pub fn open(root: PathBuf, plugins_dir: PathBuf, user_id: u64) -> Store {
         let mut s = Store { root, plugins_dir, user_id, meta: Metadata::default() };
-        #[cfg(target_arch = "wasm32")]
+        let meta_path = s.metadata_path();
+        let bak_path = s.metadata_backup_path();
+        let mut needs_save = false;
+        if let Some(m) = std::fs::read(&meta_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Metadata>(&b).ok())
         {
-            let key = format!("rustudio.plugin_meta.v1.{user_id}");
-            s.meta = web_fs::local_storage_get(&key)
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default();
+            s.meta = m;
+        } else if let Some(m) = std::fs::read(&bak_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Metadata>(&b).ok())
+        {
+            s.meta = m;
+            needs_save = true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            s.meta = std::fs::read(s.metadata_path())
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
+        if s.repair_disk_state() || needs_save {
+            let _ = s.save();
         }
         s
     }
@@ -352,27 +298,114 @@ impl Store {
         self.installed_dir().join("PluginMetadata.json")
     }
 
+    pub fn metadata_backup_path(&self) -> PathBuf {
+        self.installed_dir().join("PluginMetadata.json.bak")
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let key = format!("rustudio.plugin_meta.v1.{}", self.user_id);
-            let json = serde_json::to_string(&self.meta).map_err(std::io::Error::other)?;
-            web_fs::local_storage_set(&key, &json).map_err(std::io::Error::other)?;
-            return Ok(());
+        let p = self.metadata_path();
+        let bytes = serde_json::to_vec_pretty(&self.meta).map_err(std::io::Error::other)?;
+        atomic_write(&p, &bytes)?;
+        let _ = atomic_write(&self.metadata_backup_path(), &bytes);
+        Ok(())
+    }
+
+    /// Cleans up leftover temporary files from prior crashes, removes any
+    /// 0-byte or corrupt `Plugin.rbxm` payloads so they are never mistaken for
+    /// healthy installs, and re-indexes valid orphaned `.rbxm` payloads on disk
+    /// when `PluginMetadata.json` was truncated or lost.
+    ///
+    /// Returns `true` if `self.meta` was updated and should be persisted.
+    pub fn repair_disk_state(&mut self) -> bool {
+        let dir = self.installed_dir();
+        if !dir.is_dir() {
+            return false;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let p = self.metadata_path();
-            std::fs::create_dir_all(p.parent().unwrap())?;
-            let tmp = p.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&self.meta).map_err(std::io::Error::other)?)?;
-            std::fs::rename(tmp, p)
+        // Remove stray top-level temp files in InstalledPlugins/.
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(".tmp") || name.ends_with(".part") {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
         }
+        // Validate currently referenced installed payloads; delete corrupt/0-byte ones
+        // so `present` becomes false and PluginManager can automatically re-download.
+        for m in &self.meta.plugin_metadata {
+            if m.asset_version_id != 0 {
+                let f = self.version_file(m.plugin_asset_id, m.asset_version_id);
+                if f.exists() && !is_valid_model_file(&f) {
+                    let _ = std::fs::remove_file(&f);
+                }
+            }
+        }
+        // Re-index any valid orphaned `<asset_id>/<version_id>/Plugin.rbxm` on disk
+        // not present in metadata (e.g., when PluginMetadata.json was lost/truncated).
+        let mut seen: std::collections::HashSet<u64> =
+            self.meta.plugin_metadata.iter().map(|m| m.plugin_asset_id).collect();
+        let mut asset_dirs: Vec<u64> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+            .filter(|id| *id != 0)
+            .collect();
+        asset_dirs.sort_unstable();
+        let mut changed = false;
+        for asset_id in asset_dirs {
+            let adir = dir.join(asset_id.to_string());
+            let mut valid_versions = Vec::new();
+            for ventry in std::fs::read_dir(&adir).into_iter().flatten().flatten() {
+                let vp = ventry.path();
+                if !vp.is_dir() {
+                    continue;
+                }
+                // Clean stray temp files inside version directories.
+                for fe in std::fs::read_dir(&vp).into_iter().flatten().flatten() {
+                    let fp = fe.path();
+                    if fp.is_file() {
+                        if let Some(name) = fp.file_name().and_then(|n| n.to_str()) {
+                            if name.ends_with(".tmp") || name.ends_with(".part") {
+                                let _ = std::fs::remove_file(&fp);
+                            }
+                        }
+                    }
+                }
+                let Some(vid) = ventry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let rbxm = vp.join("Plugin.rbxm");
+                if rbxm.exists() {
+                    if is_valid_model_file(&rbxm) {
+                        valid_versions.push(vid);
+                    } else {
+                        let _ = std::fs::remove_file(&rbxm);
+                    }
+                }
+            }
+            if !seen.contains(&asset_id) && !self.meta.uninstalled.contains(&asset_id) {
+                if let Some(best_vid) = valid_versions.into_iter().max() {
+                    self.meta.plugin_metadata.push(InstalledMeta {
+                        plugin_asset_id: asset_id,
+                        asset_version_id: best_vid,
+                        enabled: true,
+                        plugin_name: format!("Plugin {asset_id}"),
+                        local_only: true,
+                        ..Default::default()
+                    });
+                    seen.insert(asset_id);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Creates the local Plugins folder (Plugins Folder button).
     pub fn ensure_plugins_dir(&self) -> std::io::Result<PathBuf> {
-        #[cfg(not(target_arch = "wasm32"))]
         std::fs::create_dir_all(&self.plugins_dir)?;
         Ok(self.plugins_dir.clone())
     }
@@ -382,49 +415,32 @@ impl Store {
         self.installed_dir().join(asset_id.to_string()).join(version_id.to_string()).join("Plugin.rbxm")
     }
 
-    /// The installed file to load: the metadata's version if present, else
-    /// the highest version folder holding a Plugin.rbxm.
+    /// The installed file to load: the metadata's version if present and valid,
+    /// else (when `version_id == 0`) the highest version folder holding a valid
+    /// `Plugin.rbxm`.
     pub fn installed_file(&self, asset_id: u64, version_id: u64) -> (PathBuf, Option<u64>, bool) {
         let want = self.version_file(asset_id, version_id);
-        #[cfg(target_arch = "wasm32")]
-        {
-            if version_id != 0 && web_fs::exists(&want) {
-                return (want, Some(version_id), true);
-            }
-            let dir = self.installed_dir().join(asset_id.to_string());
-            let best = web_fs::list_under(&dir)
-                .into_iter()
-                .filter_map(|p| {
-                    let rel = p.strip_prefix(&dir).ok()?;
-                    let mut comps = rel.components();
-                    let ver = comps.next()?.as_os_str().to_str()?.parse::<u64>().ok()?;
-                    let file = comps.next()?.as_os_str().to_str()?;
-                    (file == "Plugin.rbxm" && comps.next().is_none()).then_some(ver)
-                })
-                .max();
-            return match best {
-                Some(v) if version_id == 0 => (self.version_file(asset_id, v), Some(v), true),
-                _ => (want, (version_id != 0).then_some(version_id), false),
-            };
+        if version_id != 0 && is_valid_model_file(&want) {
+            return (want, Some(version_id), true);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if version_id != 0 && want.is_file() {
-                return (want, Some(version_id), true);
-            }
-            let dir = self.installed_dir().join(asset_id.to_string());
-            let best = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
-                .filter(|v| self.version_file(asset_id, *v).is_file())
-                .max();
-            match best {
-                Some(v) if version_id == 0 => (self.version_file(asset_id, v), Some(v), true),
-                _ => (want, (version_id != 0).then_some(version_id), false),
-            }
+        let dir = self.installed_dir().join(asset_id.to_string());
+        let best = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+            .filter(|v| is_valid_model_file(&self.version_file(asset_id, *v)))
+            .max();
+        match best {
+            Some(v) if version_id == 0 => (self.version_file(asset_id, v), Some(v), true),
+            _ => (want, (version_id != 0).then_some(version_id), false),
         }
+    }
+
+    /// True only when `asset_id` is installed AND its `.rbxm` payload exists on
+    /// disk and is non-empty with a valid Roblox model header.
+    pub fn is_installed(&self, asset_id: u64) -> bool {
+        self.get(&cloud_id(asset_id)).is_some_and(|p| p.present)
     }
 
     /// All plugins in Studio's load order: local, then installed.
@@ -459,22 +475,19 @@ impl Store {
             out.push(self.installed_source(m));
         }
         // Folders with no metadata row (copied in by hand): listed, enabled.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut extra: Vec<u64> = std::fs::read_dir(self.installed_dir())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
-                .filter(|id| *id != 0 && !seen.contains(id))
-                .collect();
-            extra.sort();
-            for id in extra {
-                let m = InstalledMeta { plugin_asset_id: id, enabled: true, plugin_name: format!("Plugin {id}"), ..Default::default() };
-                let s = self.installed_source(&m);
-                if s.present {
-                    out.push(s);
-                }
+        let mut extra: Vec<u64> = std::fs::read_dir(self.installed_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+            .filter(|id| *id != 0 && !seen.contains(id))
+            .collect();
+        extra.sort();
+        for id in extra {
+            let m = InstalledMeta { plugin_asset_id: id, enabled: true, plugin_name: format!("Plugin {id}"), ..Default::default() };
+            let s = self.installed_source(&m);
+            if s.present {
+                out.push(s);
             }
         }
         out
@@ -523,6 +536,23 @@ impl Store {
     }
 
     /// Enables / disables a plugin and saves. Err when there is no such plugin.
+    pub fn cloud_row(&self, asset_id: u64) -> Option<rustudio_account::plugins::CloudPlugin> {
+        self.meta
+            .plugin_metadata
+            .iter()
+            .find(|m| m.plugin_asset_id == asset_id)
+            .map(InstalledMeta::to_cloud)
+    }
+
+    pub fn mark_cloud_synced(&mut self, asset_id: u64) {
+        if let Some(m) = self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == asset_id) {
+            if m.local_only {
+                m.local_only = false;
+                let _ = self.save();
+            }
+        }
+    }
+
     pub fn set_enabled(&mut self, id: &str, on: bool) -> Result<PluginSource, String> {
         let p = self.resolve(id).ok_or_else(|| format!("no plugin {id:?}"))?;
         match p.kind {
@@ -558,53 +588,6 @@ impl Store {
         self.save().map_err(|e| e.to_string())
     }
 
-    pub fn cloud_row(&self, asset_id: u64) -> Option<rustudio_account::plugins::CloudPlugin> {
-        self.meta
-            .plugin_metadata
-            .iter()
-            .find(|m| m.plugin_asset_id == asset_id)
-            .map(InstalledMeta::to_cloud)
-    }
-
-    pub fn mark_cloud_synced(&mut self, asset_id: u64) {
-        if let Some(m) = self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == asset_id) {
-            if m.local_only {
-                m.local_only = false;
-                let _ = self.save();
-            }
-        }
-    }
-
-    pub fn mark_cloud_deleted(&mut self, asset_id: u64) {
-        if self.meta.uninstalled.remove(&asset_id) {
-            let _ = self.save();
-        }
-    }
-
-    /// Installed rows where our local store already has the current Creator Store
-    /// version (`asset_version_id == latest_version`) while Roblox's cloud
-    /// metadata still records an older `asset_version_id`.
-    pub fn stale_cloud_rows(
-        &self,
-        cloud: &[rustudio_account::plugins::CloudPlugin],
-    ) -> Vec<rustudio_account::plugins::CloudPlugin> {
-        let by_id: std::collections::HashMap<u64, &rustudio_account::plugins::CloudPlugin> =
-            cloud.iter().map(|r| (r.plugin_asset_id, r)).collect();
-        self.meta
-            .plugin_metadata
-            .iter()
-            .filter(|m| {
-                m.asset_version_id != 0
-                    && m.latest_version != 0
-                    && m.asset_version_id == m.latest_version
-                    && by_id
-                        .get(&m.plugin_asset_id)
-                        .is_some_and(|c| c.asset_version_id != m.asset_version_id)
-            })
-            .map(InstalledMeta::to_cloud)
-            .collect()
-    }
-
     /// Stores a downloaded plugin version and records it (installs, or
     /// updates to that version). Keeps the account's flags when the row
     /// exists; a new row is enabled.
@@ -614,18 +597,8 @@ impl Store {
         }
         check_model_bytes(bytes)?;
         let f = self.version_file(meta.plugin_asset_id, meta.asset_version_id);
+        atomic_write(&f, bytes).map_err(|e| e.to_string())?;
         self.meta.uninstalled.remove(&meta.plugin_asset_id);
-        #[cfg(target_arch = "wasm32")]
-        {
-            web_fs::write(&f, bytes.to_vec(), true);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
-            let tmp = f.with_extension("rbxm.part");
-            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &f).map_err(|e| e.to_string())?;
-        }
         match self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == meta.plugin_asset_id) {
             Some(m) => {
                 m.asset_version_id = meta.asset_version_id;
@@ -650,19 +623,10 @@ impl Store {
         let before = self.meta.plugin_metadata.len();
         self.meta.plugin_metadata.retain(|m| m.plugin_asset_id != asset_id);
         let dir = self.installed_dir().join(asset_id.to_string());
-        #[cfg(target_arch = "wasm32")]
-        let had_dir = {
-            web_fs::local_storage_remove(&format!("rustudio.plugin_settings.v1.{}.{asset_id}", self.user_id));
-            web_fs::remove_prefix(&dir)
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let had_dir = {
-            let h = dir.is_dir();
-            if h {
-                std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-            }
-            h
-        };
+        let had_dir = dir.is_dir();
+        if had_dir {
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
         if before == self.meta.plugin_metadata.len() && !had_dir {
             return Err(format!("plugin {asset_id} isn't installed"));
         }
@@ -670,17 +634,17 @@ impl Store {
         self.save().map_err(|e| e.to_string())
     }
 
-    /// Removes a local plugin file and its metadata entry (used on Web where
-    /// there is no native OS Plugins folder to delete files from).
+    /// Deletes a local plugin file from the Plugins folder and removes its
+    /// metadata entry.
     pub fn remove_local(&mut self, id: &str) -> Result<(), String> {
-        let p = self.get(id).filter(|p| p.kind == PluginKind::Local).ok_or_else(|| format!("no local plugin {id:?}"))?;
-        #[cfg(target_arch = "wasm32")]
-        {
-            web_fs::remove(&p.path);
+        let p = self.resolve(id).ok_or_else(|| format!("no plugin {id:?}"))?;
+        if p.kind != PluginKind::Local {
+            return Err(format!("plugin {} is not a local plugin", p.id));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            std::fs::remove_file(&p.path).map_err(|e| format!("{}: {e}", p.path.display()))?;
+        if let Err(e) = std::fs::remove_file(&p.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("{}: {e}", p.path.display()));
+            }
         }
         self.meta.local.remove(&p.id);
         self.save().map_err(|e| e.to_string())
@@ -761,24 +725,112 @@ impl Store {
     }
 }
 
-/// Checks bytes are a Roblox model (binary or XML) that decodes.
-pub fn check_model_bytes(bytes: &[u8]) -> Result<usize, String> {
-    let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).map_err(|e| format!("not a readable binary model: {e}"))?
-    } else if bytes.starts_with(b"<roblox") {
-        rbx_xml::from_reader_default(bytes).map_err(|e| format!("not a readable XML model: {e}"))?
-    } else {
-        return Err("not a Roblox model file".into());
+/// Crash-safe atomic write: writes to a hidden sibling temp file, calls
+/// `sync_all()` on the file, renames it over `path`, and best-effort syncs the
+/// parent directory so sudden app kills or power loss cannot leave 0-byte or
+/// half-written files.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Fast integrity check for an installed `.rbxm` payload on disk: verifies it
+/// is a regular file of non-trivial size starting with a Roblox model magic
+/// header (`<roblox!` or `<roblox`). Safe to call during UI/list scans.
+pub fn is_valid_model_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
     };
+    if !meta.is_file() || meta.len() < 16 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 256];
+    let n = f.read(&mut hdr).unwrap_or(0);
+    if n < 8 {
+        return false;
+    }
+    let mut s = &hdr[..n];
+    if let Some(rest) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        s = rest;
+    }
+    while let Some((&b, rest)) = s.split_first() {
+        if b.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.starts_with(b"<roblox!")
+        || s.starts_with(b"<roblox")
+        || s.starts_with(b"<?xml")
+        || s.starts_with(b"<!--")
+}
+
+pub fn verify_model_file(path: &Path) -> Result<usize, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("{}: empty plugin file", path.display()));
+    }
+    check_model_bytes(&bytes)
+}
+
+pub fn check_model_bytes(bytes: &[u8]) -> Result<usize, String> {
+    let mut trimmed = bytes;
+    if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = rest;
+    }
+    while let Some((&b, rest)) = trimmed.split_first() {
+        if b.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    let looks_roblox = trimmed.starts_with(b"<roblox!")
+        || trimmed.starts_with(b"<roblox")
+        || trimmed.starts_with(b"<?xml")
+        || trimmed.starts_with(b"<!--");
+    if !looks_roblox {
+        return Err("not a Roblox model file".into());
+    }
+    let dom = rustudio_core::doc::Document::decode(bytes)
+        .map_err(|e| format!("not a readable model: {e}"))?;
     Ok(dom.descendants().count().saturating_sub(1))
 }
 
-/// Parses a plugin file into a model (a `.lua` becomes one Script named
-/// `Script`, the way Studio wraps a script plugin: ).
 pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
-    #[cfg(target_arch = "wasm32")]
-    let bytes = web_fs::read(path).ok_or_else(|| format!("{}: not found in browser plugin storage", path.display()))?;
-    #[cfg(not(target_arch = "wasm32"))]
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -794,20 +846,7 @@ pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
             );
             Ok(dom)
         }
-        "rbxmx" => rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string()),
-        "rbxm" => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
-        _ => {
-            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            let trimmed = trimmed
-                .iter()
-                .position(|b| !b.is_ascii_whitespace())
-                .map_or(&[][..], |i| &trimmed[i..]);
-            if trimmed.starts_with(b"<roblox") && !trimmed.starts_with(b"<roblox!") {
-                rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string())
-            } else {
-                rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string())
-            }
-        }
+        _ => rustudio_core::doc::Document::decode(&bytes[..]),
     }
 }
 
@@ -846,9 +885,9 @@ pub(crate) mod tests {
         }
         let mut s = Store::open(root.clone(), dir.clone(), 42);
         let ids: Vec<String> = s.list().iter().map(|p| p.id.clone()).collect();
-        // .lua/.luau anywhere by path, then top-level .rbxmx, then top-level .rbxm;
-        // no model files in subfolders, nothing hidden.
-        assert_eq!(ids, ["user_b.lua", "user_c.luau", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
+        // .lua anywhere by path, then top-level .rbxmx, then top-level .rbxm;
+        // no .luau, no model files in subfolders, nothing hidden.
+        assert_eq!(ids, ["user_b.lua", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
         assert_eq!(s.list()[0].name, "b");
         assert!(s.list().iter().all(|p| p.enabled && p.kind == PluginKind::Local));
         // Installed after local, keyed by asset id + version.
@@ -925,70 +964,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stale_cloud_rows_only_reports_local_up_to_date_ahead_of_cloud() {
-        use rustudio_account::plugins::{CloudPlugin, PluginInfo};
-        let root = tmp("stale-cloud");
-        let mut s = Store::open(root.clone(), root.join("Plugins"), 1);
-        // Plugin 1: locally already at latest v20, cloud still at v10 -> stale (should push).
-        s.install_bytes(
-            InstalledMeta {
-                plugin_asset_id: 1,
-                asset_version_id: 20,
-                latest_version: 20,
-                enabled: true,
-                plugin_name: "P1".into(),
-                ..Default::default()
-            },
-            &tiny_rbxm(),
-        )
-        .unwrap();
-        // Plugin 2: locally at v10, cloud already at latest v20 -> do NOT push (would regress).
-        s.install_bytes(
-            InstalledMeta {
-                plugin_asset_id: 2,
-                asset_version_id: 10,
-                latest_version: 20,
-                enabled: true,
-                plugin_name: "P2".into(),
-                ..Default::default()
-            },
-            &tiny_rbxm(),
-        )
-        .unwrap();
-        // Plugin 3: both local and cloud at v30 -> already in sync.
-        s.install_bytes(
-            InstalledMeta {
-                plugin_asset_id: 3,
-                asset_version_id: 30,
-                latest_version: 30,
-                enabled: true,
-                plugin_name: "P3".into(),
-                ..Default::default()
-            },
-            &tiny_rbxm(),
-        )
-        .unwrap();
-
-        let cloud = vec![
-            CloudPlugin { plugin_asset_id: 1, asset_version_id: 10, latest_version: 10, enabled: true, moderated: false, plugin_name: "P1".into(), auto_update_enabled: false },
-            CloudPlugin { plugin_asset_id: 2, asset_version_id: 20, latest_version: 20, enabled: true, moderated: false, plugin_name: "P2".into(), auto_update_enabled: false },
-            CloudPlugin { plugin_asset_id: 3, asset_version_id: 30, latest_version: 30, enabled: true, moderated: false, plugin_name: "P3".into(), auto_update_enabled: false },
-        ];
-        let mut info = std::collections::HashMap::new();
-        info.insert(1, PluginInfo { id: 1, version_id: 20, ..Default::default() });
-        info.insert(2, PluginInfo { id: 2, version_id: 20, ..Default::default() });
-        info.insert(3, PluginInfo { id: 3, version_id: 30, ..Default::default() });
-        s.merge_cloud(&cloud);
-        s.merge_details(&info, &std::collections::HashMap::new());
-
-        let stale = s.stale_cloud_rows(&cloud);
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].plugin_asset_id, 1);
-        assert_eq!(stale[0].asset_version_id, 20);
-        assert_eq!(stale[0].latest_version, 20);
-    }
-
-    #[test]
     fn plugin_files_parse() {
         let root = tmp("parse");
         let f = root.join("x.lua");
@@ -1001,5 +976,141 @@ pub(crate) mod tests {
         std::fs::write(&m, tiny_rbxm()).unwrap();
         assert_eq!(read_plugin_file(&m).unwrap().root().children().len(), 1);
         assert_eq!(check_model_bytes(&tiny_rbxm()).unwrap(), 1);
+    }
+
+    #[test]
+    fn remove_local_deletes_file_and_metadata() {
+        let root = tmp("remove-local");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my_tool.lua");
+        std::fs::write(&file, "print('tool')").unwrap();
+        let mut s = Store::open(root.clone(), dir.clone(), 0);
+        s.set_enabled("user_my_tool.lua", false).unwrap();
+        s.install_bytes(
+            InstalledMeta { plugin_asset_id: 77, asset_version_id: 770, enabled: true, ..Default::default() },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+        assert!(s.meta.local.contains_key("user_my_tool.lua"));
+        // Refuses installed or missing plugins.
+        assert!(s.remove_local("cloud_77").is_err());
+        assert!(s.remove_local("user_missing.lua").is_err());
+        // Deletes local file and clears metadata entry.
+        s.remove_local("user_my_tool.lua").unwrap();
+        assert!(!file.exists());
+        assert!(!s.meta.local.contains_key("user_my_tool.lua"));
+        assert!(s.get("user_my_tool.lua").is_none());
+        let reopened = Store::open(root, dir, 0);
+        assert!(!reopened.meta.local.contains_key("user_my_tool.lua"));
+        assert!(reopened.get("user_my_tool.lua").is_none());
+    }
+
+    #[test]
+    fn atomic_save_and_backup_recovery_survive_manifest_truncation() {
+        let root = tmp("atomic-backup");
+        let dir = root.join("Plugins");
+        let mut s = Store::open(root.clone(), dir.clone(), 77);
+        s.install_bytes(
+            InstalledMeta {
+                plugin_asset_id: 501,
+                asset_version_id: 5010,
+                plugin_name: "Emitter2D".into(),
+                enabled: true,
+                local_only: true,
+                ..Default::default()
+            },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+        assert!(s.is_installed(501));
+        assert!(s.metadata_path().is_file());
+        assert!(s.metadata_backup_path().is_file());
+        // No stray .tmp files left behind in InstalledPlugins/.
+        let tmp_count = std::fs::read_dir(s.installed_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // Simulate sudden shutdown truncating PluginMetadata.json to 0 bytes.
+        std::fs::write(s.metadata_path(), b"").unwrap();
+        let recovered = Store::open(root.clone(), dir, 77);
+        assert!(recovered.is_installed(501));
+        assert_eq!(recovered.get("cloud_501").unwrap().name, "Emitter2D");
+        // Recovery persisted a valid PluginMetadata.json again.
+        let disk: Metadata = serde_json::from_slice(&std::fs::read(recovered.metadata_path()).unwrap()).unwrap();
+        assert_eq!(disk.plugin_metadata.len(), 1);
+        assert_eq!(disk.plugin_metadata[0].plugin_name, "Emitter2D");
+    }
+
+    #[test]
+    fn zero_byte_and_corrupt_rbxm_are_not_installed_and_get_cleaned() {
+        let root = tmp("corrupt-rbxm");
+        let dir = root.join("Plugins");
+        let mut s = Store::open(root.clone(), dir.clone(), 88);
+        let p = s
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 601,
+                    asset_version_id: 6010,
+                    plugin_name: "Emitter2D".into(),
+                    enabled: true,
+                    local_only: true,
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+        assert!(s.is_installed(601));
+
+        // 0-byte payload (simulating unsynced write lost on sudden shutoff).
+        std::fs::write(&p.path, b"").unwrap();
+        assert!(!s.is_installed(601), "0-byte rbxm must not report installed");
+        assert!(!s.get("cloud_601").unwrap().present);
+        assert!(s.enabled().is_empty());
+
+        // Reopen cleans up the 0-byte payload so repair knows it's missing.
+        let s2 = Store::open(root.clone(), dir.clone(), 88);
+        assert!(!p.path.exists());
+        assert!(!s2.is_installed(601));
+
+        // Truncated file with valid-looking magic header but broken body.
+        std::fs::write(&p.path, b"<roblox!truncated-corrupt-body").unwrap();
+        assert!(verify_model_file(&p.path).is_err());
+        let s3 = Store::open(root, dir, 88);
+        assert!(!p.path.exists(), "corrupt rbxm should be purged on open");
+        assert!(!s3.is_installed(601));
+    }
+
+    #[test]
+    fn orphaned_rbxm_recovered_when_manifest_and_backup_are_lost() {
+        let root = tmp("orphan-recover");
+        let dir = root.join("Plugins");
+        let s = Store::open(root.clone(), dir.clone(), 99);
+        let rbxm = s.version_file(707, 7070);
+        std::fs::create_dir_all(rbxm.parent().unwrap()).unwrap();
+        std::fs::write(&rbxm, tiny_rbxm()).unwrap();
+        // Also drop a corrupt newer version and a stray .part file.
+        let bad_rbxm = s.version_file(707, 7071);
+        std::fs::create_dir_all(bad_rbxm.parent().unwrap()).unwrap();
+        std::fs::write(&bad_rbxm, b"").unwrap();
+        let stray_part = rbxm.with_extension("rbxm.part");
+        std::fs::write(&stray_part, b"partial").unwrap();
+        // Corrupt primary manifest and ensure no backup exists.
+        std::fs::write(s.metadata_path(), b"{truncated").unwrap();
+        let _ = std::fs::remove_file(s.metadata_backup_path());
+
+        let recovered = Store::open(root, dir, 99);
+        assert!(recovered.is_installed(707));
+        let p = recovered.get("cloud_707").unwrap();
+        assert_eq!(p.version, Some(7070), "must pick highest valid version");
+        assert!(p.enabled);
+        assert!(!bad_rbxm.exists(), "corrupt version file should be removed");
+        assert!(!stray_part.exists(), "stray .part file should be cleaned");
+        // Manifest was re-persisted cleanly.
+        let disk: Metadata = serde_json::from_slice(&std::fs::read(recovered.metadata_path()).unwrap()).unwrap();
+        assert!(disk.plugin_metadata.iter().any(|m| m.plugin_asset_id == 707 && m.asset_version_id == 7070));
     }
 }

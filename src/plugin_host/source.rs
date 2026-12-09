@@ -193,8 +193,19 @@ pub fn builtin_dir_order(dir: &Path, filter: Option<&[String]>) -> Result<Vec<Pl
 /// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks and
 /// preserving any `ProtectedString` Luau bytecode in binary `.rbxm` files.
 fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
-    if bytes.starts_with(b"<roblox!") {
-        if let Ok(patch) = rustudio_core::core_scripts::decode(bytes) {
+    let mut trimmed = bytes;
+    if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = rest;
+    }
+    while let Some((&b, rest)) = trimmed.split_first() {
+        if b.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    if trimmed.starts_with(b"<roblox!") {
+        if let Ok(patch) = rustudio_core::core_scripts::decode(trimmed) {
             return Ok((patch.dom, patch.bytecode));
         }
     }
@@ -204,10 +215,6 @@ fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>),
 
 fn read_file_parts(path: &Path) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    #[cfg(target_arch = "wasm32")]
-    let bytes = crate::plugin_store::web_fs::read(path)
-        .ok_or_else(|| format!("{}: not found in browser plugin storage", path.display()))?;
-    #[cfg(not(target_arch = "wasm32"))]
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     match ext.as_str() {
         "lua" | "luau" => {
@@ -261,7 +268,11 @@ pub fn dir_order(dir: &Path) -> Result<Vec<PluginSource>, String> {
                 if depth < 32 {
                     walk(&p, &r, depth + 1, out);
                 }
-            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lua")) {
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"))
+            {
                 out.push((r, p));
             }
         }
@@ -560,7 +571,9 @@ fn populate_luau_dir(dom: &mut WeakDom, parent: Ref, dir: &Path, is_plugin_root:
 
 fn strip_luau_suffix(name: &str) -> String {
     for suffix in [".server.luau", ".server.lua", ".client.luau", ".client.lua", ".luau", ".lua"] {
-        if name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        if name.len() > suffix.len()
+            && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        {
             return name[..name.len() - suffix.len()].to_string();
         }
     }

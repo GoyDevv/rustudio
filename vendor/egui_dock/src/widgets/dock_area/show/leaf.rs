@@ -24,6 +24,27 @@ fn tab_body_id(dock_area_id: Id, path: NodePath, tab_id: Id) -> Id {
     dock_area_id.with((path.surface, "surface")).with(tab_id)
 }
 
+#[cfg(target_os = "android")]
+fn clean_tab_button_click(ui: &Ui, res: &Response) -> bool {
+    if !res.clicked() {
+        return false;
+    }
+    ui.input(|i| {
+        let origin_in = i.pointer.press_origin().map_or(true, |p| res.rect.expand(8.0).contains(p));
+        let pos_in = i.pointer.interact_pos().map_or(true, |p| res.rect.expand(8.0).contains(p));
+        let clean_tap = match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+            (Some(a), Some(b)) => a.distance(b) <= 14.0,
+            _ => true,
+        };
+        origin_in && pos_in && clean_tap && !i.pointer.is_decidedly_dragging()
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn clean_tab_button_click(_ui: &Ui, res: &Response) -> bool {
+    res.clicked()
+}
+
 impl<Tab> DockArea<'_, Tab> {
     pub(super) fn show_leaf(
         &mut self,
@@ -166,12 +187,7 @@ impl<Tab> DockArea<'_, Tab> {
                 .tab_bar_hidden = false;
         }
 
-        let on_button = btn_response.hovered()
-            || btn_response.clicked()
-            || btn_response.is_pointer_button_down_on()
-            || ui
-                .input(|i| i.pointer.press_origin())
-                .is_some_and(|o| btn_rect.contains(o));
+        let on_button = btn_response.hovered() || btn_response.clicked();
 
         // right-click context menu to show the tab bar
         if self.tab_context_menus && !on_button {
@@ -200,38 +216,19 @@ impl<Tab> DockArea<'_, Tab> {
             .tab_body
             .hidden_tab_bar_drag_height
             .is_none_or(|h| h > 0.0);
-        if drag_enabled && !on_button {
-            if !path.surface.is_main() {
-                if drag_response.dragged_by(egui::PointerButton::Primary) {
-                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
-                    self.begin_floating_window_drag(ui, state, path.surface, tabbar_rect.min);
-                    if self.draggable_tabs
-                        && self.dock_state[path.surface].num_tabs() == 1
-                        && ui.input(|i| i.pointer.is_decidedly_dragging())
-                    {
-                        let active = self.dock_state[path]
-                            .get_leaf()
-                            .expect("This node must be a leaf")
-                            .active;
-                        self.try_initiate_tab_drag(ui, state, path, active);
-                    }
-                } else if drag_response.hovered() {
-                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
-                }
-            } else if self.draggable_tabs {
-                if drag_response.hovered() {
-                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
-                }
-                let is_being_dragged = ui.ctx().is_being_dragged(drag_id)
-                    && ui.input(|i| i.pointer.is_decidedly_dragging());
-                if is_being_dragged {
-                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
-                    let active = self.dock_state[path]
-                        .get_leaf()
-                        .expect("This node must be a leaf")
-                        .active;
-                    self.try_initiate_tab_drag(ui, state, path, active);
-                }
+        if self.draggable_tabs && drag_enabled && !on_button {
+            if drag_response.hovered() {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
+            }
+            let is_being_dragged = ui.ctx().is_being_dragged(drag_id)
+                && ui.input(|i| i.pointer.is_decidedly_dragging());
+            if is_being_dragged {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
+                let active = self.dock_state[path]
+                    .get_leaf()
+                    .expect("This node must be a leaf")
+                    .active;
+                self.try_initiate_tab_drag(ui, state, path, active);
             }
         }
     }
@@ -258,38 +255,12 @@ impl<Tab> DockArea<'_, Tab> {
             style.tab_bar.bg_fill,
         );
 
-        let full_tabbar_rect = tabbar_outer_rect;
-        let fill_tab_bar = {
-            let leaf = self
-                .dock_state
-                .leaf_mut(path)
-                .expect("This node must be a leaf");
-            tab_viewer
-                .fill_tab_bar(&leaf.tabs)
-                .unwrap_or(style.tab_bar.fill_tab_bar)
-        };
-        let mut tabbar_outer_rect = tabbar_outer_rect - style.tab_bar.inner_margin;
-        let bar_return_rect = tabbar_outer_rect;
-        if !fill_tab_bar {
-            let px = ui.ctx().pixels_per_point().recip();
-            ui.painter().hline(
-                tabbar_outer_rect.x_range(),
-                tabbar_outer_rect.bottom() - px,
-                (px, style.tab_bar.hline_color),
-            );
-            tabbar_outer_rect = tabbar_outer_rect
-                - egui::Margin {
-                    left: 4,
-                    right: 0,
-                    top: 2,
-                    bottom: 0,
-                };
-        }
+        let tabbar_outer_rect = tabbar_outer_rect - style.tab_bar.inner_margin;
 
         let mut available_width = tabbar_outer_rect.width();
         let scroll_bar_width = available_width;
         if available_width == 0.0 {
-            return bar_return_rect;
+            return tabbar_outer_rect;
         }
 
         // Reserve space for the buttons at the ends of the tab bar.
@@ -341,7 +312,10 @@ impl<Tab> DockArea<'_, Tab> {
             tabs_ui.set_clip_rect(clip_rect);
 
             // Desired size for tabs in "expanded" mode.
-            let prefered_width = fill_tab_bar.then_some(available_width / (leaf.tabs.len() as f32));
+            let prefered_width = style
+                .tab_bar
+                .fill_tab_bar
+                .then_some(available_width / (leaf.tabs.len() as f32));
 
             let tab_hovered = self.tabs(
                 tabs_ui,
@@ -357,11 +331,8 @@ impl<Tab> DockArea<'_, Tab> {
             let px = ui.ctx().pixels_per_point().recip();
             let style = fade_style.unwrap_or_else(|| self.style.as_ref().unwrap());
 
-            let add_tab_align = style.buttons.add_tab_align;
-            let tabs_right = tabs_ui.min_rect().right().min(clip_rect.right());
-
             ui.painter().hline(
-                tabs_right..=tabbar_outer_rect.right(),
+                tabs_ui.min_rect().right().min(clip_rect.right())..=tabbar_outer_rect.right(),
                 tabbar_outer_rect.bottom() - px,
                 (px, style.tab_bar.hline_color),
             );
@@ -411,53 +382,6 @@ impl<Tab> DockArea<'_, Tab> {
                 self.tab_collapse(ui, path, tabbar_outer_rect, fade_style, collapsed)
             }
 
-            // Allow dragging a floating window from the empty portion of its top tab bar.
-            if !path.surface.is_main() {
-                let empty_left = tabs_right
-                    + if self.show_add_buttons && matches!(add_tab_align, TabAddAlign::Left) {
-                        Style::TAB_ADD_BUTTON_SIZE
-                    } else {
-                        0.0
-                    };
-                let right_buttons_width = if self.show_leaf_close_all_buttons {
-                    Style::TAB_CLOSE_ALL_BUTTON_SIZE
-                } else {
-                    0.0
-                } + if self.show_add_buttons
-                    && matches!(add_tab_align, TabAddAlign::Right)
-                {
-                    Style::TAB_ADD_BUTTON_SIZE
-                } else {
-                    0.0
-                };
-                let empty_right = tabbar_outer_rect.right() - right_buttons_width;
-                if empty_right > empty_left {
-                    let drag_rect = Rect::from_min_max(
-                        pos2(empty_left, full_tabbar_rect.top()),
-                        pos2(empty_right, full_tabbar_rect.bottom()),
-                    );
-                    let drag_resp = ui.interact(
-                        drag_rect,
-                        self.id
-                            .with((path.surface, "surface"))
-                            .with((path.node, "node"))
-                            .with("window_drag_bar"),
-                        Sense::drag(),
-                    );
-                    if drag_resp.dragged_by(egui::PointerButton::Primary) {
-                        ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
-                        self.begin_floating_window_drag(
-                            ui,
-                            state,
-                            path.surface,
-                            full_tabbar_rect.min,
-                        );
-                    } else if drag_resp.hovered() {
-                        ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
-                    }
-                }
-            }
-
             (tabs_ui.min_rect().width(), tab_hovered)
         };
 
@@ -473,7 +397,7 @@ impl<Tab> DockArea<'_, Tab> {
             fade_style,
         );
 
-        bar_return_rect
+        tabbar_outer_rect
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -514,20 +438,15 @@ impl<Tab> DockArea<'_, Tab> {
                 tabs_ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
             }
 
-            let (is_active, label, icon_size, tab_style, closeable, pop_out) = {
+            let (is_active, label, tab_style, closeable, pop_out, show_minimize_button) = {
                 let leaf = self.dock_state[path]
                     .get_leaf_mut()
                     .expect("This node must be a leaf");
                 let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
-                let tab_style = tab_viewer.leaf_tab_style_override(
-                    &leaf.tabs,
-                    &leaf.tabs[tab_index.0],
-                    &style.tab,
-                );
+                let tab_style = tab_viewer.tab_style_override(&leaf.tabs[tab_index.0], &style.tab);
                 (
                     leaf.active == tab_index || is_being_dragged,
                     tab_viewer.title(&mut leaf.tabs[tab_index.0]),
-                    tab_viewer.tab_icon(&mut leaf.tabs[tab_index.0]),
                     tab_style.unwrap_or(style.tab.clone()),
                     tab_viewer.is_closeable(&leaf.tabs[tab_index.0]),
                     tab_viewer
@@ -538,6 +457,7 @@ impl<Tab> DockArea<'_, Tab> {
                                 tab_viewer.pop_out_docks_back(&leaf.tabs[tab_index.0]),
                             )
                         }),
+                    tab_viewer.show_minimize_button(&leaf.tabs[tab_index.0]),
                 )
             };
 
@@ -552,27 +472,20 @@ impl<Tab> DockArea<'_, Tab> {
                 let layer_id = LayerId::new(Order::Tooltip, id);
                 let response = tabs_ui
                     .scope_builder(UiBuilder::new().layer_id(layer_id), |ui| {
-                        let (resp, close_resp, pop_resp, icon_rect) = self.tab_title(
+                        self.tab_title(
                             ui,
                             &tab_style,
                             id,
                             label,
-                            icon_size,
                             is_active && Some(path) == focused,
                             is_active,
                             is_being_dragged,
                             preferred_width,
                             show_close_button,
                             pop_out.clone(),
+                            show_minimize_button,
                             fade,
-                        );
-                        if let Some(ir) = icon_rect {
-                            let leaf = self.dock_state[path]
-                                .get_leaf_mut()
-                                .expect("This node must be a leaf");
-                            tab_viewer.paint_tab_icon(ui, &mut leaf.tabs[tab_index.0], ir);
-                        }
-                        (resp, close_resp, pop_resp)
+                        )
                     })
                     .response;
                 let title_id = response.id;
@@ -591,29 +504,50 @@ impl<Tab> DockArea<'_, Tab> {
                 if tab_index.0 != 0 {
                     tabs_ui.allocate_space(vec2(tab_style.spacing, 0.0));
                 }
-                let (mut response, close_response, pop_response, icon_rect) = self.tab_title(
+                let (mut response, close_response, pop_response, min_response) = self.tab_title(
                     tabs_ui,
                     &tab_style,
                     id,
                     label,
-                    icon_size,
                     is_active && Some(path) == focused,
                     is_active,
                     is_being_dragged,
                     preferred_width,
                     show_close_button,
                     pop_out.clone(),
+                    show_minimize_button,
                     fade,
                 );
-                if let Some(ir) = icon_rect {
+                let title_id = response.id;
+                let allow_action_click = !cfg!(target_os = "android") || is_active;
+                let close_clicked = allow_action_click
+                    && close_response
+                        .as_ref()
+                        .is_some_and(|res| clean_tab_button_click(tabs_ui, res));
+                if allow_action_click
+                    && min_response
+                        .as_ref()
+                        .is_some_and(|res| clean_tab_button_click(tabs_ui, res))
+                {
                     let leaf = self.dock_state[path]
                         .get_leaf_mut()
                         .expect("This node must be a leaf");
-                    tab_viewer.paint_tab_icon(tabs_ui, &mut leaf.tabs[tab_index.0], ir);
+                    tab_viewer.on_minimize(&mut leaf.tabs[tab_index.0]);
                 }
-                let title_id = response.id;
-                let close_clicked = close_response.is_some_and(|res| res.clicked());
-                if pop_response.is_some_and(|res| res.clicked()) {
+                if !allow_action_click
+                    && (close_response.as_ref().is_some_and(|res| res.clicked())
+                        || min_response.as_ref().is_some_and(|res| res.clicked()))
+                {
+                    let leaf = self.dock_state[path]
+                        .get_leaf_mut()
+                        .expect("This node must be a leaf");
+                    leaf.active = tab_index;
+                    self.new_focused = Some(path);
+                }
+                if pop_response
+                    .as_ref()
+                    .is_some_and(|res| clean_tab_button_click(tabs_ui, res))
+                {
                     let leaf = self.dock_state[path]
                         .get_leaf_mut()
                         .expect("This node must be a leaf");
@@ -704,13 +638,9 @@ impl<Tab> DockArea<'_, Tab> {
 
             // Paint hline below each tab unless its active (or option says otherwise).
             let leaf = self.dock_state.leaf_mut(path).unwrap();
-            let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
-            let tab_style = tab_viewer.leaf_tab_style_override(
-                &leaf.tabs,
-                &leaf.tabs[tab_index.0],
-                &style.tab,
-            );
             let tab = &mut leaf.tabs[tab_index.0];
+            let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
+            let tab_style = tab_viewer.tab_style_override(tab, &style.tab);
             let tab_style = tab_style.as_ref().unwrap_or(&style.tab);
 
             if !is_active || tab_style.hline_below_active_tab_name {
@@ -921,7 +851,7 @@ impl<Tab> DockArea<'_, Tab> {
                     );
             }
 
-            if response.clicked() {
+            if clean_tab_button_click(ui, &response) {
                 if on_secondary_button {
                     if !close_window_disabled {
                         self.to_remove.push(TabRemoval::Window(path.surface));
@@ -1121,12 +1051,12 @@ impl<Tab> DockArea<'_, Tab> {
     ) -> Option<Vec2> {
         let pointer_pos = ui.ctx().pointer_interact_pos()?;
         if !path.surface.is_main() && self.dock_state[path.surface].num_tabs() == 1 {
-            self.begin_floating_window_drag(
-                ui,
-                state,
+            state.floating_drag.get_or_insert((
                 path.surface,
-                self.dock_state[path].rect().unwrap().min,
-            );
+                ui.ctx().memory(|mem| mem.area_rect(ui.layer_id().id))
+                    .unwrap_or(self.dock_state[path].rect().unwrap()).min,
+                ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer_pos),
+            ));
         }
         let start = *state.drag_start.get_or_insert(pointer_pos);
         let delta = pointer_pos - start;
@@ -1236,62 +1166,63 @@ impl<Tab> DockArea<'_, Tab> {
         tab_style: &TabStyle,
         id: Id,
         label: WidgetText,
-        icon_size: Option<f32>,
         focused: bool,
         active: bool,
         is_being_dragged: bool,
         preferred_width: Option<f32>,
         show_close_button: bool,
         pop_out: Option<(String, bool)>,
+        show_minimize_button: bool,
         fade: Option<&Style>,
-    ) -> (Response, Option<Response>, Option<Response>, Option<Rect>) {
+    ) -> (Response, Option<Response>, Option<Response>, Option<Response>) {
         let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
-        let x_spacing = 8.0;
-        let icon_gap = 5.0;
-        let icon_extra = icon_size.map_or(0.0, |s| s + icon_gap);
-        let tab_h = ui.available_height();
-        let close_button_size = if show_close_button {
-            Style::TAB_CLOSE_BUTTON_SIZE.min(tab_h)
+        // rustudio: smooth zero-lag active/inactive tab transition (0.14s lerp; 0 idle repaints).
+        // Inactive sibling tabs fade & compact with no action buttons; when selected or when the
+        // active tab closes, the newly active tab smoothly pops up to full height, opacity, and width.
+        let is_selected = active || is_being_dragged;
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(id.with("rustudio_tab_active_anim"), is_selected, 0.14);
+        let show_actions = is_selected;
+
+        let galley = label.into_galley(ui, None, f32::INFINITY, TextStyle::Button);
+        let x_spacing = 5.0 + 3.0 * active_t;
+        let text_width = galley.size().x + 2.0 * x_spacing;
+        let base_btn = if cfg!(target_os = "android") {
+            24.0_f32.min(style.tab_bar.height)
         } else {
-            0.0
+            Style::TAB_CLOSE_BUTTON_SIZE.min(style.tab_bar.height)
+        };
+        let side_btn = if cfg!(target_os = "android") {
+            22.0_f32.min(style.tab_bar.height)
+        } else {
+            base_btn * 0.85
+        };
+        let close_button_size = if show_close_button { base_btn * active_t } else { 0.0 };
+
+        // rustudio: minimize & pop-out buttons sit just left of the close button.
+        let min_button_size = if show_minimize_button { side_btn * active_t } else { 0.0 };
+        let pop_button_size = if pop_out.is_some() { side_btn * active_t } else { 0.0 };
+
+        // Compute total width of the tab bar (inactive tabs shrink cleanly to compact label width).
+        let base_min_w = tab_style.minimum_width.unwrap_or(0.0) * (0.65 + 0.35 * active_t);
+        let minimum_width = base_min_w
+            .at_least(text_width + close_button_size + pop_button_size + min_button_size);
+        let tab_width = if is_selected {
+            preferred_width.unwrap_or(0.0).at_least(minimum_width)
+        } else {
+            minimum_width
         };
 
-        // rustudio: the pop-out button sits just left of the close button.
-        let pop_button_size = if pop_out.is_some() {
-            Style::TAB_CLOSE_BUTTON_SIZE.min(tab_h) * 0.85
-        } else {
-            0.0
-        };
-
-        let full_label = label.text().to_owned();
-        let max_text_width = match preferred_width {
-            Some(pw) => (pw - icon_extra - 2.0 * x_spacing - close_button_size - pop_button_size)
-                .at_least(32.0),
-            None => 180.0,
-        };
-        let galley = label.into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            max_text_width,
-            TextStyle::Button,
+        let (_, full_tab_rect) = ui.allocate_space(vec2(tab_width, ui.available_height()));
+        let top_inset = (1.0 - active_t) * 3.0;
+        let tab_rect = Rect::from_min_max(
+            pos2(full_tab_rect.min.x, full_tab_rect.min.y + top_inset),
+            full_tab_rect.max,
         );
-        let elided = galley.elided;
-        let text_width = galley.size().x + icon_extra + 2.0 * x_spacing;
-
-        // Compute total width of the tab bar.
-        let minimum_width = tab_style
-            .minimum_width
-            .unwrap_or(0.0)
-            .at_least(text_width + close_button_size + pop_button_size);
-        let tab_width = preferred_width.unwrap_or(0.0).at_least(minimum_width);
-
-        let (_, tab_rect) = ui.allocate_space(vec2(tab_width, tab_h));
-        let mut response = ui.interact(tab_rect, id, Sense::click_and_drag());
+        let mut response = ui.interact(full_tab_rect, id, Sense::click_and_drag());
         if ui.ctx().dragged_id().is_none() && self.draggable_tabs {
             response = response.on_hover_cursor(CursorIcon::Grab);
-        }
-        if elided && !self.show_tab_name_on_hover {
-            response = response.on_hover_text(full_label);
         }
 
         let tab_style = if focused || is_being_dragged {
@@ -1314,22 +1245,27 @@ impl<Tab> DockArea<'_, Tab> {
             &tab_style.inactive
         };
 
+        let alpha_factor = if response.hovered() {
+            0.80 + 0.20 * active_t
+        } else {
+            0.46 + 0.54 * active_t
+        };
+        let bg_fill = tab_style.bg_fill.linear_multiply(alpha_factor);
+        let outline_color = tab_style.outline_color.linear_multiply(alpha_factor);
+        let text_color = tab_style.text_color.linear_multiply(alpha_factor);
+
         // Draw the full tab first and then the stroke on top to avoid the stroke
         // mixing with the background color.
-        if tab_style.bg_fill != Color32::TRANSPARENT {
-            ui.painter()
-                .rect_filled(tab_rect, tab_style.corner_radius, tab_style.bg_fill);
-        }
+        ui.painter()
+            .rect_filled(tab_rect, tab_style.corner_radius, bg_fill);
         let stroke_rect = rect_stroke_box(tab_rect, 1.0);
-        if tab_style.outline_color != Color32::TRANSPARENT {
-            ui.painter().rect_stroke(
-                stroke_rect,
-                tab_style.corner_radius,
-                Stroke::new(1.0_f32, tab_style.outline_color),
-                StrokeKind::Inside,
-            );
-        }
-        if active && !is_being_dragged && tab_style.bg_fill != Color32::TRANSPARENT {
+        ui.painter().rect_stroke(
+            stroke_rect,
+            tab_style.corner_radius,
+            Stroke::new(1.0_f32, outline_color),
+            StrokeKind::Inside,
+        );
+        if !is_being_dragged && active_t > 0.05 {
             // Make the tab name area connect with the tab ui area.
             ui.painter().hline(
                 RangeInclusive::new(
@@ -1337,28 +1273,53 @@ impl<Tab> DockArea<'_, Tab> {
                     stroke_rect.max.x - f32::max(tab_style.corner_radius.se.into(), 1.5),
                 ),
                 stroke_rect.bottom(),
-                Stroke::new(2.0_f32, tab_style.bg_fill),
+                Stroke::new(2.0_f32, bg_fill),
             );
         }
 
         let mut text_rect = tab_rect;
-        text_rect.set_width(text_rect.width() - close_button_size - pop_button_size);
-        let content_w = galley.size().x + icon_extra;
-        let center = Align2::CENTER_CENTER.pos_in_rect(&text_rect.shrink2(vec2(x_spacing, 0.0)));
-        let start_x = center.x - content_w / 2.0;
-        let icon_rect = icon_size.map(|s| {
-            Rect::from_center_size(pos2(start_x + s * 0.5, center.y), Vec2::splat(s))
-        });
-        let text_pos = pos2(start_x + icon_extra, center.y - galley.size().y / 2.0);
+        text_rect.set_width((text_rect.width() - close_button_size - pop_button_size - min_button_size).max(1.0));
+        let text_pos = {
+            let pos = Align2::CENTER_CENTER.pos_in_rect(&text_rect.shrink2(vec2(x_spacing, 0.0)));
+            pos - galley.size() / 2.0
+        };
 
         ui.painter()
-            .add(TextShape::new(text_pos, galley, tab_style.text_color));
+            .add(TextShape::new(text_pos, galley, text_color));
+
+        // rustudio: minimize button (horizontal bar) left of pop-out (hidden on inactive tabs).
+        let min_response = (show_minimize_button && show_actions && min_button_size >= 6.0).then(|| {
+            let mut min_rect = tab_rect;
+            min_rect.set_left(text_rect.right());
+            min_rect.set_right(text_rect.right() + min_button_size);
+            min_rect = Rect::from_center_size(min_rect.center(), Vec2::splat(min_button_size));
+            let min_response = ui
+                .interact(min_rect, id.with("minimize-button"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Minimize panel");
+            let hot = min_response.hovered() || min_response.has_focus();
+            let color = if hot {
+                style.buttons.close_tab_active_color
+            } else {
+                style.buttons.close_tab_color
+            };
+            if hot {
+                ui.painter().rect_filled(min_rect, 2.0, style.buttons.close_tab_bg_fill);
+            }
+            let half_w = (Style::TAB_CLOSE_X_SIZE * 0.5).max(3.5);
+            let y = min_rect.center().y + 2.0;
+            ui.painter().line_segment(
+                [pos2(min_rect.center().x - half_w, y), pos2(min_rect.center().x + half_w, y)],
+                Stroke::new(1.5, color),
+            );
+            min_response
+        });
 
         // rustudio: the pop-out button (a box with an arrow leaving it).
-        let pop_response = pop_out.map(|(tip, back)| {
+        let pop_response = pop_out.filter(|_| show_actions && pop_button_size >= 6.0).map(|(tip, back)| {
             let mut pop_rect = tab_rect;
-            pop_rect.set_left(text_rect.right());
-            pop_rect.set_right(text_rect.right() + pop_button_size);
+            pop_rect.set_left(text_rect.right() + min_button_size);
+            pop_rect.set_right(text_rect.right() + min_button_size + pop_button_size);
             pop_rect = Rect::from_center_size(pop_rect.center(), Vec2::splat(pop_button_size));
             let pop_response = ui
                 .interact(pop_rect, id.with("pop-out-button"), Sense::click())
@@ -1399,9 +1360,9 @@ impl<Tab> DockArea<'_, Tab> {
             pop_response
         });
 
-        let close_response = show_close_button.then(|| {
+        let close_response = (show_close_button && show_actions && close_button_size >= 6.0).then(|| {
             let mut close_button_rect = tab_rect;
-            close_button_rect.set_left(text_rect.right() + pop_button_size);
+            close_button_rect.set_left(text_rect.right() + min_button_size + pop_button_size);
             close_button_rect =
                 Rect::from_center_size(close_button_rect.center(), Vec2::splat(close_button_size));
 
@@ -1441,7 +1402,7 @@ impl<Tab> DockArea<'_, Tab> {
             close_response
         });
 
-        (response, close_response, pop_response, icon_rect)
+        (response, close_response, pop_response, min_response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1561,9 +1522,6 @@ impl<Tab> DockArea<'_, Tab> {
             active,
             ..
         } = leaf;
-        if !tabs.is_empty() && active.0 >= tabs.len() {
-            active.0 = tabs.len() - 1;
-        }
         if !collapsed && let Some(tab) = tabs.get_mut(active.0) {
             if *viewport != body_rect {
                 *viewport = body_rect;

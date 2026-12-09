@@ -19,7 +19,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{Rect, TextureId};
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
+#[cfg(test)]
+use glam::Mat3;
 use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::camera::Camera;
@@ -27,25 +29,12 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::math::Xform;
 use rustudio_core::mech;
 use crate::scene::{content_string, enum_u32, f32_of, vec3_of, xform_of};
-use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
+use crate::world_gui::{FX_FALLBACK_PUFF, FX_FALLBACK_SPARKLES, FxFrame, FxKind, FxLook, FxParticle, FxVertex};
 
 #[path = "effects_constraints.rs"]
 mod constraints;
 
-const CLASSES: [&str; 12] = [
-    "ParticleEmitter",
-    "Fire",
-    "Smoke",
-    "Sparkles",
-    "ForceField",
-    "Explosion",
-    "Beam",
-    "Trail",
-    "RopeConstraint",
-    "RodConstraint",
-    "SpringConstraint",
-    "TorsionSpringConstraint",
-];
+const CLASSES: [&str; 9] = ["ParticleEmitter", "Sparkles", "Fire", "Smoke", "Beam", "Trail", "RopeConstraint", "RodConstraint", "SpringConstraint"];
 
 // ------------------------------------------------------------ script calls
 
@@ -53,8 +42,6 @@ const CLASSES: [&str; 12] = [
 enum Req {
     Emit(u32),
     Clear,
-    /// `ParticleEmitter` / `Fire` / `Smoke` / `Sparkles:FastForward(numFrames)`.
-    FastForward(u32),
     /// Beam:SetTextureOffset (domains/world_misc.rs).
     Offset(f32),
 }
@@ -110,19 +97,6 @@ pub fn clear(doc_id: u64, emitter: Ref) {
     if let Ok(mut q) = REQUESTS.lock() {
         if q.len() < 4096 {
             q.push((doc_id, emitter, Req::Clear));
-        }
-    }
-}
-
-/// `emitter:FastForward(numFrames)`: advances the emitter by `numFrames`
-/// fixed steps of `mech::FX_FAST_FORWARD_DT`.
-pub fn fast_forward(doc_id: u64, emitter: Ref, frames: u32) {
-    if frames == 0 {
-        return;
-    }
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::FastForward(frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES))));
         }
     }
 }
@@ -237,7 +211,7 @@ impl SceneLight {
         if kind > 0.5 {
             let c = (-dir).dot(axis);
             let cone = ((c - cos_cut) / (1.0 - cos_cut).max(1e-3)).clamp(0.0, 1.0);
-            k *= if self.soft { cone } else { cone * cone };
+            k *= cone * cone;
             if kind > 1.5 && c < 0.0 {
                 k = 0.0;
             }
@@ -329,17 +303,16 @@ fn glass_in_front(glass: &[Glass], cam: Vec3, c: Vec3, r: f32, host: Option<Ref>
     let seg = c - cam;
     let len = seg.length();
     let d = seg / len.max(1e-6);
-    // (`glass` is nearest first: what lies past the effect can stop)
     glass
         .iter()
         .enumerate()
-        .take_while(move |(_, g)| g.dist < len)
+        .filter(move |(_, g)| g.dist - g.radius < len + r)
         .filter(move |(_, g)| {
             if Some(g.part) == host {
                 return false;
             }
             // The glass's sphere against the capsule from the camera to the effect.
-            let t = (g.centre - cam).dot(d).clamp(0.0, len);
+            let t = (g.centre - cam).dot(d).clamp(0.0, len + r);
             (cam + d * t - g.centre).length() < g.radius + r
         })
         .map(|(i, _)| i)
@@ -543,13 +516,11 @@ fn texture_of(d: &Document, r: Ref) -> Option<String> {
     content_string(d.prop(r, "TextureContent")).or_else(|| content_string(d.prop(r, "Texture")))
 }
 
-/// What an effect hangs off: a part (its box), an attachment (a point),
-/// or a model (e.g. a character rig hosting a `ForceField`).
+/// What an effect hangs off: a part (its box) or an attachment (a point).
 #[derive(Clone, Copy, PartialEq)]
 enum Host {
     Part(Ref),
     Attachment(Ref),
-    Model(Ref),
     None,
 }
 
@@ -559,7 +530,7 @@ pub fn is_emitter_host(d: &Document, part: Ref) -> bool {
     fn contains(d: &Document, r: Ref) -> bool {
         d.dom.get_by_ref(r).is_some_and(|i| i.children().iter().any(|&child| {
             match d.class_of(child).as_deref() {
-                Some("ParticleEmitter") => true,
+                Some("ParticleEmitter" | "Fire" | "Smoke") => true,
                 Some("Attachment" | "Bone") => contains(d, child),
                 _ => false,
             }
@@ -577,37 +548,6 @@ fn host_of(d: &Document, r: Ref) -> Host {
         Some(c) if doc::is_a(&c, "BasePart") => Host::Part(p),
         _ => Host::None,
     }
-}
-
-fn forcefield_host_of(d: &Document, r: Ref) -> Host {
-    let Some(p) = d.dom.get_by_ref(r).map(|i| i.parent()) else {
-        return Host::None;
-    };
-    if p.is_none() || d.workspace() == Some(p) {
-        return Host::None;
-    }
-    match d.class_of(p) {
-        Some(c) if doc::is_a(&c, "BasePart") => Host::Part(p),
-        Some(c) if c == "Model" => Host::Model(p),
-        _ => Host::None,
-    }
-}
-
-/// Preferred anchor part for a `ForceField` parented to a `Model`:
-/// character rigs anchor on `Torso` (R6), `UpperTorso` (R15), or
-/// `HumanoidRootPart`, falling back to `Model.PrimaryPart`.
-fn model_anchor_part(d: &Document, model: Ref) -> Option<Ref> {
-    let children = d.dom.get_by_ref(model)?.children();
-    for target in ["Torso", "UpperTorso", "HumanoidRootPart"] {
-        for &c in children {
-            if let Some(inst) = d.dom.get_by_ref(c) {
-                if inst.name == target && doc::is_a(&inst.class, "BasePart") {
-                    return Some(c);
-                }
-            }
-        }
-    }
-    reference(d, model, "PrimaryPart").filter(|&p| d.class_of(p).is_some_and(|c| doc::is_a(&c, "BasePart")))
 }
 
 /// An attachment's world transform: its parent part's CFrame × its own
@@ -674,14 +614,6 @@ fn host_xform(d: &Document, h: Host) -> Option<(Xform, Vec3)> {
     match h {
         Host::Part(p) => Some((xform_of(d, p)?, vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE))),
         Host::Attachment(a) => Some((attachment_world(d, a)?, Vec3::ZERO)),
-        Host::Model(m) => {
-            if let Some(anchor) = model_anchor_part(d, m) {
-                let xf = xform_of(d, anchor)?;
-                return Some((xf, Vec3::splat(crate::forcefield::DEFAULT_CHARACTER_RADIUS * 2.0)));
-            }
-            let (center, radius) = crate::forcefield::forcefield_bounds(d, m)?;
-            Some((Xform { pos: center, rot: glam::Mat3::IDENTITY }, Vec3::splat(radius * 2.0)))
-        }
         Host::None => None,
     }
 }
@@ -729,22 +661,6 @@ fn look(d: &Document, r: Ref) -> Look {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum ParticleShader {
-    #[default]
-    Custom,
-    /// Legacy Sparkles (`ParticleCurveCrazySparklesFS`, no soft fade).
-    Sparkles,
-    /// Legacy additive curve (`ParticleCurveAddFS`, BlendMode 5 `SrcAlpha, One`: ForceField).
-    CurveAdd,
-    /// Legacy additive curve (`ParticleCurveAddFS`, BlendMode 1 `One, One`: Fire sparks).
-    CurveAddOne,
-    /// Legacy premultiplied curve (`ParticleCurveCrazyFS`, BlendMode 4: Fire flames & ForceField glow).
-    CurveGlow,
-    /// Legacy lit modulated curve (`ParticleCurveModulateFS`, BlendMode 3: Smoke).
-    CurveModulate,
-}
-
 #[derive(Clone)]
 struct EmitterCfg {
     host: Host,
@@ -759,12 +675,6 @@ struct EmitterCfg {
     inout: u32,
     partial: f32,
     accel: Vec3,
-    /// Host-local acceleration (Studio `emitter + 0x11c`, rotated into world
-    /// space by the host CFrame when `!locked`; used by Fire & Sparkles).
-    local_accel: Vec3,
-    /// Optional world-space acceleration combined with `accel` (rotated into
-    /// local space when `locked` is true; used by Smoke & ForceField).
-    world_accel: Vec3,
     drag: f32,
     inherit: f32,
     locked: bool,
@@ -772,12 +682,6 @@ struct EmitterCfg {
     wind: bool,
     time_scale: f32,
     size: Seq,
-    /// Optional linear per-second size growth in `age` (Studio `emitter + 0x15c`:
-    /// `size(age) = base_size + growth * age`; exact for ranged lifetimes like Fire).
-    size_growth: Option<f32>,
-    /// Optional independent Y-axis screen-space size curve (non-square
-    /// particles such as the ForceField vortex ring).
-    size_y: Option<Seq>,
     transparency: Seq,
     color: CSeq,
     squash: Seq,
@@ -792,17 +696,10 @@ struct EmitterCfg {
     orientation: u32,
     zoffset: f32,
     look: Look,
-    /// Shader / blend path for this emitter.
-    shader: ParticleShader,
-    /// Legacy ModulateColor (`Sparkles.SparkleColor`, `Fire.Color * 4`,
-    /// `Fire.SecondaryColor`, `Smoke.Color`, or white for ForceField).
+    /// Legacy Sparkles emitter (ParticleCurveCrazySparklesFS + ParticleCurveVS).
+    sparkles: bool,
+    /// Legacy Sparkles ModulateColor (CB1[0].xyz = Sparkles.SparkleColor).
     modulate: Vec3,
-    /// Whether camera-facing soft-particle depth fade is active.
-    soft: bool,
-    /// Fixed spawn-box half-extents for legacy emitters (overrides host part Size).
-    spawn_box: Option<Vec3>,
-    /// Local position offset relative to the host transform.
-    local_offset: Vec3,
 }
 
 fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
@@ -835,16 +732,12 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         inout: enum_u32(d.prop(r, "ShapeInOut")).unwrap_or(0),
         partial: num(d, r, "ShapePartial", 1.0).clamp(0.0, 1.0),
         accel: vec3_of(d.prop(r, "Acceleration")).unwrap_or(Vec3::ZERO),
-        local_accel: Vec3::ZERO,
-        world_accel: Vec3::ZERO,
         drag: num(d, r, "Drag", 0.0),
         inherit: num(d, r, "VelocityInheritance", 0.0),
         locked: flag(d, r, "LockedToPart", false),
         wind: flag(d, r, "WindAffectsDrag", false),
         time_scale: num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0),
         size: Seq::read(d.prop(r, "Size"), 1.0),
-        size_growth: None,
-        size_y: None,
         transparency: Seq::read(d.prop(r, "Transparency"), 0.0),
         color: CSeq::read(d.prop(r, "Color")),
         squash: Seq::read(d.prop(r, "Squash"), 0.0),
@@ -859,28 +752,9 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         orientation: enum_u32(d.prop(r, "Orientation")).unwrap_or(0),
         zoffset: num(d, r, "ZOffset", 0.0),
         look: look(d, r),
-        shader: ParticleShader::Custom,
+        sparkles: false,
         modulate: Vec3::ONE,
-        soft: true,
-        spawn_box: None,
-        local_offset: Vec3::ZERO,
     }
-}
-
-/// Shared 16-keypoint fade-in/fade-out transparency curve used by legacy
-/// Sparkles and ForceField vortex/sparkle particle layers.
-fn legacy_fade_transparency() -> Seq {
-    Seq(vec![
-        (0.0 / 15.0, 0.776471, 0.0),
-        (1.0 / 15.0, 0.160784, 0.0),
-        (2.0 / 15.0, 0.0, 0.0),
-        (10.0 / 15.0, 0.0, 0.0),
-        (11.0 / 15.0, 0.160784, 0.0),
-        (12.0 / 15.0, 0.337255, 0.015686),
-        (13.0 / 15.0, 0.533333, 0.015686),
-        (14.0 / 15.0, 0.694118, 0.015686),
-        (15.0 / 15.0, 0.888235, 0.017647),
-    ])
 }
 
 /// Legacy Sparkles, as Studio draws them:
@@ -925,13 +799,21 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
         (14.0 / 15.0, Vec3::new(0.756863, 0.729412, 0.729412)),
         (15.0 / 15.0, Vec3::new(0.905882, 0.886275, 0.886275)),
     ]);
-    let transparency = legacy_fade_transparency();
+    // Exact 16-keypoint transparency curve.
+    let transparency = Seq(vec![
+        (0.0 / 15.0, 0.776471, 0.0),
+        (1.0 / 15.0, 0.160784, 0.0),
+        (2.0 / 15.0, 0.0, 0.0),
+        (10.0 / 15.0, 0.0, 0.0),
+        (11.0 / 15.0, 0.160784, 0.0),
+        (12.0 / 15.0, 0.337255, 0.015686),
+        (13.0 / 15.0, 0.533333, 0.015686),
+        (14.0 / 15.0, 0.694118, 0.015686),
+        (15.0 / 15.0, 0.888235, 0.017647),
+    ]);
     let mut e1 = base.clone();
-    e1.shader = ParticleShader::Sparkles;
+    e1.sparkles = true;
     e1.modulate = color;
-    e1.soft = false;
-    e1.spawn_box = Some(Vec3::splat(0.2));
-    e1.local_offset = Vec3::ZERO;
     e1.color = color_curve;
     e1.rate = 30.0;
     e1.life = (1.3, 1.3);
@@ -940,13 +822,9 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     e1.dir = 1;
     e1.shape = 0;
     e1.drag = 0.2;
-    e1.accel = Vec3::ZERO;
-    e1.local_accel = Vec3::new(0.0, 1.0, 0.0);
-    e1.world_accel = Vec3::ZERO;
+    e1.accel = Vec3::new(0.0, 1.0, 0.0);
     // Size grows linearly: 0.37 + 0.50 * age over 1.3 s lifetime.
     e1.size = Seq(vec![(0.0, 0.37, 0.0), (1.0, 0.37 + 0.50 * 1.3, 0.0)]);
-    e1.size_growth = None;
-    e1.size_y = None;
     e1.transparency = transparency;
     e1.squash = Seq(vec![(0.0, 0.0, 0.0)]);
     e1.rotation = (-90.0, 90.0);
@@ -954,7 +832,6 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     e1.texture = Some("rbxasset://textures/particles/sparkles_main.dds".into());
     e1.grid = (1, 1);
     e1.locked = false;
-    e1.wind = false;
     e1.inherit = 0.0;
     e1.look = Look { influence: 0.0, brightness: 1.0, emission: 0.4, alpha: base.look.alpha };
 
@@ -965,7 +842,6 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     e2.spread = Vec2::new(150.0, 150.0);
     e2.drag = 2.0;
     e2.accel = Vec3::ZERO;
-    e2.local_accel = Vec3::ZERO;
     // Size grows linearly: 0.10 + 0.20 * age over 1.7 s lifetime.
     e2.size = Seq(vec![(0.0, 0.10, 0.0), (1.0, 0.10 + 0.20 * 1.7, 0.0)]);
     e2.rot_speed = (-500.0, 500.0);
@@ -973,444 +849,64 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     [e1, e2]
 }
 
-fn color3_prop(d: &Document, r: Ref, name: &str, default: Vec3) -> Vec3 {
-    match d.prop(r, name) {
-        Some(Variant::Color3(k)) => Vec3::new(k.r, k.g, k.b),
-        Some(Variant::Color3uint8(k)) => Vec3::new(k.r as f32, k.g as f32, k.b as f32) / 255.0,
-        _ => default,
+fn color3(d: &Document, r: Ref, k: &str, dflt: Vec3) -> Vec3 {
+    match d.prop(r, k) {
+        Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+        Some(Variant::Color3uint8(c)) => Vec3::new(c.r as f32, c.g as f32, c.b as f32) / 255.0,
+        _ => dflt,
     }
 }
 
-/// Studio's `Fire` object:
-/// builds TWO emitters on the parent `BasePart` or `Attachment`:
-/// 1. Flames (`fire_main.dds`, `ParticleCurveCrazyFS_Soft`, BlendMode 4):
-///    Rate 65, Lifetime (1, 2) s, Speed `(0.2*s² + 0.2*heat)*0.4`, Spread 10°,
-///    LocalAccel `(0, (0.25*s² + 0.7*heat)*0.5, 0)`, Drag 0.4, WindAffectsDrag true,
-///    SpawnBox half `s * 0.125`, Size `1.1*s` growing `-0.8*s/s`, Rotation `(-90, 90)°`,
-///    RotSpeed `(-75, 75)°/s`, `ModulateColor = Color * 4.0`, `Params.y = 0.4`.
-/// 2. Sparks (`fire_sparks_main.dds`, `ParticleCurveAddFS_Soft`, BlendMode 1 `One, One`):
-///    Rate 65, Lifetime (1.5, 3.0) s, Speed `(0.1*s² + 0.2*heat)*0.4`, Spread 10°,
-///    same LocalAccel / Drag / WindAffectsDrag, SpawnBox half `s * 0.25`,
-///    Size `0.3*s` growing `-0.1*s/s`, `ModulateColor = SecondaryColor`.
-fn fire_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
-    let base = emitter_cfg(d, r);
-    let size = num(d, r, "Size", 5.0).clamp(mech::FIRE_SIZE_MIN, mech::FIRE_SIZE_MAX);
-    let s = size / 3.5;
-    let heat = num(d, r, "Heat", 9.0).clamp(mech::FIRE_HEAT_MIN, mech::FIRE_HEAT_MAX);
-    let box_h = s * 0.125;
-    let color = color3_prop(d, r, "Color", Vec3::new(236.0, 139.0, 70.0) / 255.0);
-    let secondary = color3_prop(d, r, "SecondaryColor", Vec3::new(139.0, 80.0, 55.0) / 255.0);
-    let local_accel = Vec3::new(0.0, (0.25 * s * s + 0.7 * heat) * 0.5, 0.0);
-
-    // Exact 16-keypoint fire flame transparency curve.
-    let flame_transparency = Seq(vec![
-        (0.0 / 15.0, 0.870588, 0.129412),
-        (1.0 / 15.0, 0.352941, 0.129412),
-        (2.0 / 15.0, 0.0, 0.0),
-        (10.0 / 15.0, 0.0, 0.0),
-        (11.0 / 15.0, 0.027451, 0.003922),
-        (12.0 / 15.0, 0.207843, 0.015686),
-        (13.0 / 15.0, 0.629412, 0.017647),
-        (14.0 / 15.0, 0.905882, 0.0),
-        (15.0 / 15.0, 0.992157, 0.0),
-    ]);
-
-    // Exact 16-keypoint fire sparks color curve.
-    let sparks_color = CSeq(vec![
-        (0.0 / 15.0, Vec3::new(1.000000, 1.000000, 1.000000)),
-        (1.0 / 15.0, Vec3::new(0.994118, 1.000000, 1.000000)),
-        (2.0 / 15.0, Vec3::new(0.978431, 0.998039, 0.998039)),
-        (3.0 / 15.0, Vec3::new(0.927451, 0.996078, 0.996078)),
-        (4.0 / 15.0, Vec3::new(0.890196, 0.982353, 0.996078)),
-        (5.0 / 15.0, Vec3::new(0.835294, 0.941176, 0.998039)),
-        (6.0 / 15.0, Vec3::new(0.792157, 0.882353, 0.996078)),
-        (7.0 / 15.0, Vec3::new(0.758824, 0.821569, 0.996078)),
-        (8.0 / 15.0, Vec3::new(0.701961, 0.754902, 0.996078)),
-        (9.0 / 15.0, Vec3::new(0.733333, 0.762745, 0.996078)),
-        (10.0 / 15.0, Vec3::new(0.733333, 0.750980, 0.984314)),
-        (11.0 / 15.0, Vec3::new(0.641176, 0.654902, 0.856863)),
-        (12.0 / 15.0, Vec3::new(0.666667, 0.676471, 0.794118)),
-        (13.0 / 15.0, Vec3::new(0.737255, 0.743137, 0.801961)),
-        (14.0 / 15.0, Vec3::new(0.666667, 0.674510, 0.713726)),
-        (15.0 / 15.0, Vec3::new(0.866667, 0.868627, 0.876471)),
-    ]);
-
-    let flame_speed = (0.2 * s * s + 0.2 * heat) * 0.4;
-    let mut flames = base.clone();
-    flames.shader = ParticleShader::CurveGlow;
-    flames.modulate = color * 4.0;
-    flames.soft = true;
-    flames.spawn_box = Some(Vec3::splat(box_h));
-    flames.local_offset = Vec3::ZERO;
-    flames.rate = 65.0;
-    flames.life = (1.0, 2.0);
-    flames.speed = (flame_speed, flame_speed);
-    flames.spread = Vec2::new(10.0, 10.0);
-    flames.dir = 1;
-    flames.shape = 0;
-    flames.drag = 0.4;
-    flames.accel = Vec3::ZERO;
-    flames.local_accel = local_accel;
-    flames.world_accel = Vec3::ZERO;
-    flames.wind = true;
-    flames.locked = false;
-    flames.inherit = 0.0;
-    flames.size = Seq(vec![(0.0, 1.1 * s, 0.0)]);
-    flames.size_growth = Some(-0.8 * s);
-    flames.size_y = None;
-    flames.color = CSeq(vec![(0.0, Vec3::ONE)]);
-    flames.transparency = flame_transparency;
-    flames.squash = Seq(vec![(0.0, 0.0, 0.0)]);
-    flames.rotation = (-90.0, 90.0);
-    flames.rot_speed = (-75.0, 75.0);
-    flames.texture = Some("rbxasset://textures/particles/fire_main.dds".into());
-    flames.grid = (1, 1);
-    flames.orientation = 0;
-    flames.zoffset = 0.0;
-    flames.look = Look { influence: 0.0, brightness: 1.0, emission: 0.6, alpha: base.look.alpha };
-
-    let spark_speed = (0.1 * s * s + 0.2 * heat) * 0.4;
-    let mut sparks = flames.clone();
-    sparks.shader = ParticleShader::CurveAddOne;
-    sparks.modulate = secondary;
-    sparks.spawn_box = Some(Vec3::splat(box_h * 2.0));
-    sparks.life = (1.5, 3.0);
-    sparks.speed = (spark_speed, spark_speed);
-    sparks.size = Seq(vec![(0.0, 0.3 * s, 0.0)]);
-    sparks.size_growth = Some(-(0.3 * s) / 3.0);
-    sparks.color = sparks_color;
-    sparks.transparency = legacy_fade_transparency();
-    sparks.texture = Some("rbxasset://textures/particles/fire_sparks_main.dds".into());
-    sparks.look = Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: base.look.alpha };
-
-    [flames, sparks]
-}
-
-/// Studio's `Smoke` object:
-/// builds ONE lit emitter (`smoke_main.dds`, `ParticleCurveModulateFS_Soft`,
-/// BlendMode 3 `SrcAlpha, OneMinusSrcAlpha`, `LightInfluence = 1.0`):
-/// Rate 7, Lifetime 5 s, Speed `(0.9 * rise, rise)`, Spread 30°,
-/// WorldAccel `(0, 0, 0.4)`, Drag 0.1, WindAffectsDrag true,
-/// SpawnBox half `(1, 1, 1)`, Size `size` growing `+2.0/s` (to `size + 10`),
-/// Rotation `(-90, 90)°`, RotSpeed `(-20, 20)°/s`,
-/// `ModulateColor = vec4(Color, Opacity)`.
-fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
-    let base = emitter_cfg(d, r);
-    let size = num(d, r, "Size", 1.0).clamp(mech::SMOKE_SIZE_MIN, mech::SMOKE_SIZE_MAX);
-    let rise = num(d, r, "RiseVelocity", 1.0).clamp(mech::SMOKE_RISE_MIN, mech::SMOKE_RISE_MAX);
-    let opacity = num(d, r, "Opacity", 0.5).clamp(0.0, 1.0);
-    let color = color3_prop(d, r, "Color", Vec3::ONE);
-
-    let mut smoke = base.clone();
-    smoke.shader = ParticleShader::CurveModulate;
-    smoke.modulate = color;
-    smoke.soft = true;
-    smoke.spawn_box = Some(Vec3::ONE);
-    smoke.local_offset = Vec3::ZERO;
-    smoke.rate = 7.0;
-    smoke.life = (5.0, 5.0);
-    smoke.speed = (rise * 0.9, rise);
-    smoke.spread = Vec2::new(30.0, 30.0);
-    smoke.dir = 1;
-    smoke.shape = 0;
-    smoke.drag = 0.1;
-    smoke.accel = Vec3::ZERO;
-    smoke.local_accel = Vec3::ZERO;
-    smoke.world_accel = Vec3::new(0.0, 0.0, 0.4);
-    smoke.wind = true;
-    smoke.locked = false;
-    smoke.inherit = 0.0;
-    smoke.size = Seq(vec![(0.0, size, 0.0)]);
-    smoke.size_growth = Some(2.0);
-    smoke.size_y = None;
-    smoke.color = CSeq(vec![(0.0, Vec3::ONE)]);
-    smoke.transparency = legacy_fade_transparency();
-    smoke.squash = Seq(vec![(0.0, 0.0, 0.0)]);
-    smoke.rotation = (-90.0, 90.0);
-    smoke.rot_speed = (-20.0, 20.0);
-    smoke.texture = Some("rbxasset://textures/particles/smoke_main.dds".into());
-    smoke.grid = (1, 1);
-    smoke.orientation = 0;
-    smoke.zoffset = 0.0;
-    smoke.look = Look {
-        influence: 1.0,
-        brightness: 1.0,
-        emission: 0.0,
-        alpha: opacity * base.look.alpha,
-    };
-    smoke
-}
-
-/// Studio's `Explosion` particle emitter: builds FIVE one-shot burst emitters
-/// at `Explosion.Position` (independent of `BlastRadius`):
-/// 0. Core fireball (`explosion01_core_main.dds`, burst 100, `ParticleCurveCrazyFS_Soft`, BlendMode 4)
-/// 1. Fast outer fireballs (`explosion01_core_main.dds`, burst 50, `ParticleCurveCrazyFS_Soft`, BlendMode 4)
-/// 2. Shockwave ring (`explosion01_shockwave_main.dds`, burst 3, `ParticleCurveAddFS_Soft`, BlendMode 5)
-/// 3. Billowing dark smoke (`explosion01_core_main.dds`, burst 60, `ParticleCurveModulateFS_Soft`, BlendMode 3)
-/// 4. Implosion flash (`explosion01_implosion_main.dds`, burst 2, `ParticleCurveAddFS_Soft`, BlendMode 1)
-const EXPLOSION_BURST_COUNTS: [u32; 5] = [100, 50, 3, 60, 2];
-
-fn explosion_cfgs(d: &Document, r: Ref) -> ([EmitterCfg; 5], Xform, f32, bool) {
-    let base = emitter_cfg(d, r);
-    let pos = vec3_of(d.prop(r, "Position")).unwrap_or(Vec3::ZERO);
-    let radius = num(d, r, "BlastRadius", 4.0).clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
-    let visible = flag(d, r, "Visible", true);
-    // Studio renderer clamps TimeScale to [0, 1].
+/// Legacy Fire emitter: soft additive rising flame particles that shrink and
+/// blend from SecondaryColor (inner core) to Color (outer flame).
+fn fire_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let enabled = flag(d, r, "Enabled", true);
+    let heat = num(d, r, "Heat", 9.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 5.0).clamp(2.0, 30.0);
+    let outer = color3(d, r, "Color", Vec3::new(236.0 / 255.0, 139.0 / 255.0, 70.0 / 255.0));
+    let inner = color3(d, r, "SecondaryColor", Vec3::new(220.0 / 255.0, 70.0 / 255.0, 20.0 / 255.0));
     let time_scale = num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0);
-    let xf = Xform { pos, rot: Mat3::IDENTITY };
-
-    // 16-keypoint transparency curve for Emitters 0, 1, 2, 4.
-    let core_transparency = Seq(vec![
-        (0.0 / 15.0, 0.084314, 0.013725),
-        (1.0 / 15.0, 0.278431, 0.184314),
-        (2.0 / 15.0, 0.382353, 0.264706),
-        (3.0 / 15.0, 0.386275, 0.249020),
-        (4.0 / 15.0, 0.394118, 0.245098),
-        (5.0 / 15.0, 0.407843, 0.250980),
-        (6.0 / 15.0, 0.431373, 0.270588),
-        (7.0 / 15.0, 0.458824, 0.298039),
-        (8.0 / 15.0, 0.498039, 0.325490),
-        (9.0 / 15.0, 0.560784, 0.337255),
-        (10.0 / 15.0, 0.643137, 0.313726),
-        (11.0 / 15.0, 0.743137, 0.249020),
-        (12.0 / 15.0, 0.850980, 0.149020),
-        (13.0 / 15.0, 0.939216, 0.060784),
-        (14.0 / 15.0, 0.984314, 0.015686),
-        (15.0 / 15.0, 0.998039, 0.001961),
-    ]);
-
-    // 16-keypoint smoke transparency curve for Emitter 3.
-    let smoke_transparency = Seq(vec![
-        (0.0 / 15.0, 1.000000, 0.000000),
-        (1.0 / 15.0, 1.000000, 0.000000),
-        (2.0 / 15.0, 0.960784, 0.000000),
-        (3.0 / 15.0, 0.917647, 0.000000),
-        (4.0 / 15.0, 0.870588, 0.000000),
-        (5.0 / 15.0, 0.819608, 0.000000),
-        (6.0 / 15.0, 0.823529, 0.000000),
-        (8.0 / 15.0, 0.823529, 0.000000),
-        (9.0 / 15.0, 0.839216, 0.000000),
-        (10.0 / 15.0, 0.876471, 0.005882),
-        (11.0 / 15.0, 0.929412, 0.000000),
-        (12.0 / 15.0, 0.968627, 0.000000),
-        (13.0 / 15.0, 1.000000, 0.000000),
-        (15.0 / 15.0, 1.000000, 0.000000),
-    ]);
-
-    // 16-keypoint shockwave color curve (constant near-white).
-    let shockwave_color = CSeq(vec![(0.0, Vec3::splat(0.996078)), (1.0, Vec3::ONE)]);
-
-    // 16-keypoint smoke color curve (white -> black soot).
-    let smoke_color = CSeq(vec![
-        (0.0 / 15.0, Vec3::new(1.000000, 1.000000, 1.000000)),
-        (1.0 / 15.0, Vec3::new(0.994118, 0.994118, 0.994118)),
-        (2.0 / 15.0, Vec3::new(0.888235, 0.882353, 0.888235)),
-        (3.0 / 15.0, Vec3::new(0.776471, 0.772549, 0.776471)),
-        (4.0 / 15.0, Vec3::new(0.656863, 0.658824, 0.656863)),
-        (5.0 / 15.0, Vec3::new(0.543137, 0.549020, 0.543137)),
-        (6.0 / 15.0, Vec3::new(0.429412, 0.427451, 0.429412)),
-        (7.0 / 15.0, Vec3::new(0.305882, 0.309804, 0.305882)),
-        (8.0 / 15.0, Vec3::new(0.192157, 0.196078, 0.192157)),
-        (9.0 / 15.0, Vec3::new(0.078431, 0.086275, 0.078431)),
-        (10.0 / 15.0, Vec3::ZERO),
-        (15.0 / 15.0, Vec3::ZERO),
-    ]);
-
-    // 16-keypoint implosion flash color curve.
-    let implosion_color = CSeq(vec![
-        (0.0 / 15.0, Vec3::new(0.358824, 0.688235, 0.841177)),
-        (1.0 / 15.0, Vec3::new(0.290196, 0.621569, 0.774510)),
-        (2.0 / 15.0, Vec3::new(0.223529, 0.556863, 0.707843)),
-        (3.0 / 15.0, Vec3::new(0.162745, 0.496078, 0.647059)),
-        (4.0 / 15.0, Vec3::new(0.117647, 0.449020, 0.600000)),
-        (5.0 / 15.0, Vec3::new(0.090196, 0.421569, 0.572549)),
-        (6.0 / 15.0, Vec3::new(0.076471, 0.407843, 0.558824)),
-        (7.0 / 15.0, Vec3::new(0.072549, 0.403922, 0.554902)),
-        (8.0 / 15.0, Vec3::new(0.070588, 0.401961, 0.552941)),
-        (15.0 / 15.0, Vec3::new(0.070588, 0.401961, 0.552941)),
-    ]);
-
-    // Emitter 0 — Core Fireball (explosion01_core_main.dds, burst 100, CurveGlow).
-    let mut core = base.clone();
-    core.host = Host::None;
-    core.enabled = false;
-    core.rate = 0.0;
-    core.time_scale = time_scale;
-    core.shader = ParticleShader::CurveGlow;
-    core.modulate = Vec3::ONE;
-    core.soft = true;
-    core.spawn_box = Some(Vec3::ONE);
-    core.local_offset = Vec3::ZERO;
-    core.life = (0.5, 0.7);
-    core.speed = (20.0, 20.0);
-    core.spread = Vec2::new(180.0, 180.0);
-    core.dir = 1;
-    core.shape = 0;
-    core.drag = 4.0;
-    core.accel = Vec3::ZERO;
-    core.local_accel = Vec3::ZERO;
-    core.world_accel = Vec3::ZERO;
-    core.wind = true;
-    core.locked = false;
-    core.inherit = 0.0;
-    core.size = Seq(vec![(0.0, 5.0, 0.0)]);
-    core.size_growth = Some(2.0);
-    core.size_y = None;
-    core.color = CSeq(vec![(0.0, Vec3::ONE)]);
-    core.transparency = core_transparency.clone();
-    core.squash = Seq(vec![(0.0, 0.0, 0.0)]);
-    core.rotation = (-400.0, 400.0);
-    core.rot_speed = (-90.0, 90.0);
-    core.texture = Some("rbxasset://textures/particles/explosion01_core_main.dds".into());
-    core.grid = (1, 1);
-    core.orientation = 0;
-    core.zoffset = 0.0;
-    core.look = Look { influence: 0.0, brightness: 1.0, emission: 0.8, alpha: base.look.alpha };
-
-    // Emitter 1 — Fast Outer Fireballs (explosion01_core_main.dds, burst 50, CurveGlow).
-    let mut outer = core.clone();
-    outer.life = (1.0, 1.0);
-    outer.speed = (60.0, 80.0);
-    outer.drag = 2.0;
-    outer.local_accel = Vec3::new(0.0, 23.0, 0.0);
-    outer.size = Seq(vec![(0.0, 1.3, 0.0)]);
-    outer.size_growth = Some(-2.0);
-    outer.rotation = (-100.0, 100.0);
-    outer.rot_speed = (0.0, 0.0);
-    outer.zoffset = 0.01;
-    outer.look = Look { influence: 0.0, brightness: 1.0, emission: 0.85, alpha: base.look.alpha };
-
-    // Emitter 2 — Shockwave Ring (explosion01_shockwave_main.dds, burst 3, CurveAdd BlendMode 5).
-    let mut shockwave = core.clone();
-    shockwave.shader = ParticleShader::CurveAdd;
-    shockwave.spawn_box = Some(Vec3::ZERO);
-    shockwave.life = (0.5, 0.7);
-    shockwave.speed = (0.0, 0.0);
-    shockwave.spread = Vec2::ZERO;
-    shockwave.drag = 0.0;
-    shockwave.size = Seq(vec![(0.0, 0.0, 0.0)]);
-    shockwave.size_growth = Some(200.0);
-    shockwave.color = shockwave_color;
-    shockwave.rotation = (-100.0, 100.0);
-    shockwave.rot_speed = (0.0, 0.0);
-    shockwave.texture = Some("rbxasset://textures/particles/explosion01_shockwave_main.dds".into());
-    shockwave.zoffset = 0.0;
-    shockwave.look = Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: base.look.alpha };
-
-    // Emitter 3 — Billowing Dark Smoke (explosion01_core_main.dds, burst 60, CurveModulate BlendMode 3).
-    let mut smoke = core.clone();
-    smoke.shader = ParticleShader::CurveModulate;
-    smoke.spawn_box = Some(Vec3::ZERO);
-    smoke.life = (1.0, 2.0);
-    smoke.speed = (5.0, 20.0);
-    smoke.drag = 2.0;
-    smoke.local_accel = Vec3::new(0.0, 10.0, 0.0);
-    smoke.size = Seq(vec![(0.0, 6.0, 0.0)]);
-    smoke.size_growth = Some(1.0);
-    smoke.color = smoke_color;
-    smoke.transparency = smoke_transparency;
-    smoke.rotation = (-200.0, 200.0);
-    smoke.rot_speed = (-30.0, 30.0);
-    smoke.texture = Some("rbxasset://textures/particles/explosion01_core_main.dds".into());
-    smoke.zoffset = 0.02;
-    smoke.look = Look { influence: 0.0, brightness: 1.0, emission: 0.0, alpha: base.look.alpha };
-
-    // Emitter 4 — Implosion Flash (explosion01_implosion_main.dds, burst 2, CurveAddOne BlendMode 1).
-    let mut implosion = core.clone();
-    implosion.shader = ParticleShader::CurveAddOne;
-    implosion.spawn_box = Some(Vec3::ZERO);
-    implosion.life = (0.1, 0.3);
-    implosion.speed = (20.0, 20.0);
-    implosion.spread = Vec2::ZERO;
-    implosion.drag = 0.0;
-    implosion.size = Seq(vec![(0.0, 20.0, 0.0)]);
-    implosion.size_growth = Some(14.0);
-    implosion.color = implosion_color;
-    implosion.rotation = (-300.0, 300.0);
-    implosion.rot_speed = (0.0, 0.0);
-    implosion.texture = Some("rbxasset://textures/particles/explosion01_implosion_main.dds".into());
-    implosion.zoffset = -0.02;
-    implosion.look = Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: base.look.alpha };
-
-    ([core, outer, shockwave, smoke, implosion], xf, radius, visible)
-}
-
-/// Authentic Roblox Studio `ForceField` particle emitters (`ForceFieldStyle::Studio`).
-///
-/// Builds the three `LockedToPart` particle layers anchored on the ForceField's
-/// host (`BasePart` or `Model`):
-/// 1. Rising energy vortex (`forcefield_vortex_main.dds`) at local `(0, -1.9, 0)`:
-///    non-square spinning discs (`2.0 x 0.2` growing `+1.6/s` over `1.0 s`),
-///    rate `40`, speed `2`, spread `10°`, local accel `(0, 5, 0)` + world accel
-///    `(0, -2, 0)`, additive curve color shifting red -> pink -> white.
-/// 2. Rising twinkling sparkles (`sparkle.png`) at local `(0, 0, 0)`:
-///    rate `12`, lifetime `1.3 s`, speed `3`, spread `30°`, accel `(0, 2, 0)`,
-///    size `0.04` growing `+0.14/s`, rot speed `(-500, 500)°/s`, same additive
-///    color & fade curves.
-/// 3. Translucent blue halo glow (`forcefield_glow_main.dds`) at local `(0, -0.5, 0)`:
-///    rate `15`, lifetime `2.0 s`, speed `0`, spread `2°`, rot speed `200°/s`,
-///    size `4.4` growing `+0.5/s`, `ZOffset = 2.5`, `LightEmission = 0.85`.
-fn forcefield_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 3] {
-    let visible = flag(d, r, "Visible", true);
-    let host = forcefield_host_of(d, r);
-    // 16-keypoint red -> pink -> white additive tint over lifetime.
-    let energy_color = CSeq(vec![
-        (0.0 / 15.0, Vec3::new(1.000000, 0.007843, 0.000000)),
-        (4.0 / 15.0, Vec3::new(1.000000, 0.007843, 0.000000)),
-        (5.0 / 15.0, Vec3::new(0.998039, 0.170588, 0.166667)),
-        (6.0 / 15.0, Vec3::new(0.998039, 0.300000, 0.300000)),
-        (7.0 / 15.0, Vec3::new(0.998039, 0.366667, 0.366667)),
-        (8.0 / 15.0, Vec3::new(0.998039, 0.433333, 0.433333)),
-        (9.0 / 15.0, Vec3::new(1.000000, 0.635294, 0.633333)),
-        (10.0 / 15.0, Vec3::new(1.000000, 0.833333, 0.833333)),
-        (11.0 / 15.0, Vec3::new(1.000000, 0.933333, 0.933333)),
-        (12.0 / 15.0, Vec3::new(1.000000, 0.966667, 0.966667)),
-        (13.0 / 15.0, Vec3::new(1.000000, 1.000000, 1.000000)),
-        (15.0 / 15.0, Vec3::new(1.000000, 1.000000, 1.000000)),
-    ]);
-    let energy_transparency = legacy_fade_transparency();
-    // 16-keypoint halo fade-in/fade-out transparency curve.
-    let glow_transparency = Seq(vec![
-        (0.0 / 15.0, 0.870588, 0.0),
-        (1.0 / 15.0, 0.517647, 0.0),
-        (2.0 / 15.0, 0.129412, 0.0),
-        (3.0 / 15.0, 0.0, 0.0),
-        (10.0 / 15.0, 0.0, 0.0),
-        (11.0 / 15.0, 0.225490, 0.033333),
-        (12.0 / 15.0, 0.580392, 0.0),
-        (13.0 / 15.0, 1.0, 0.0),
-        (15.0 / 15.0, 1.0, 0.0),
-    ]);
-
-    let base = EmitterCfg {
-        host,
-        enabled: visible,
-        rate: 0.0,
-        life: (1.0, 1.0),
-        speed: (0.0, 0.0),
-        spread: Vec2::ZERO,
-        dir: 1,
+    let alpha = 1.0 - num(d, r, "LocalTransparencyModifier", 0.0).clamp(0.0, 1.0);
+    let life = (0.5 + size * 0.04).clamp(0.5, 1.8);
+    let rise = heat.abs();
+    EmitterCfg {
+        host: host_of(d, r),
+        enabled,
+        rate: (25.0 + size * 1.5).min(80.0),
+        life: (life * 0.7, life),
+        speed: if rise > 0.01 { (rise * 0.4, rise * 0.8) } else { (0.0, 0.5) },
+        spread: Vec2::new(25.0, 25.0),
+        dir: if heat >= 0.0 { 1 } else { 4 },
         shape: 0,
         style: 0,
         inout: 0,
         partial: 1.0,
-        accel: Vec3::ZERO,
-        local_accel: Vec3::ZERO,
-        world_accel: Vec3::ZERO,
-        drag: 0.0,
+        accel: Vec3::new(0.0, heat * 1.2, 0.0),
+        drag: 0.5,
         inherit: 0.0,
-        locked: true,
+        locked: false,
         wind: false,
-        time_scale: 1.0,
-        size: Seq(vec![(0.0, 1.0, 0.0)]),
-        size_growth: None,
-        size_y: None,
-        transparency: Seq(vec![(0.0, 0.0, 0.0)]),
-        color: CSeq(vec![(0.0, Vec3::ONE)]),
+        time_scale,
+        size: Seq(vec![
+            (0.0, size * 0.45, size * 0.08),
+            (0.3, size * 0.40, size * 0.06),
+            (1.0, 0.0, 0.0),
+        ]),
+        transparency: Seq(vec![
+            (0.0, 0.85, 0.0),
+            (0.15, 0.1, 0.0),
+            (0.7, 0.35, 0.0),
+            (1.0, 1.0, 0.0),
+        ]),
+        color: CSeq(vec![
+            (0.0, inner),
+            (0.4, inner.lerp(outer, 0.5)),
+            (1.0, outer),
+        ]),
         squash: Seq(vec![(0.0, 0.0, 0.0)]),
-        rotation: (0.0, 0.0),
-        rot_speed: (0.0, 0.0),
-        texture: None,
+        rotation: (-180.0, 180.0),
+        rot_speed: (-90.0, 90.0),
+        texture: Some("rbxasset://textures/particles/fire_main.dds".into()),
         grid: (1, 1),
         flip_mode: 0,
         flip_fps: (1.0, 1.0),
@@ -1418,69 +914,68 @@ fn forcefield_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 3] {
         flip_blend: false,
         orientation: 0,
         zoffset: 0.0,
-        look: Look { influence: 0.0, brightness: 1.0, emission: 1.0, alpha: 1.0 },
-        shader: ParticleShader::CurveAdd,
+        look: Look { influence: 0.0, brightness: 1.5, emission: 1.0, alpha },
+        sparkles: false,
         modulate: Vec3::ONE,
-        soft: false,
-        spawn_box: Some(Vec3::ZERO),
-        local_offset: Vec3::ZERO,
-    };
+    }
+}
 
-    // Layer 0: Swirling horizontal vortex discs rising from the lower body.
-    let mut vortex = base.clone();
-    vortex.texture = Some("rbxasset://textures/particles/forcefield_vortex_main.dds".into());
-    vortex.shader = ParticleShader::CurveAdd;
-    vortex.local_offset = Vec3::new(0.0, -1.9, 0.0);
-    vortex.spawn_box = Some(Vec3::splat(0.5));
-    vortex.rate = 40.0;
-    vortex.life = (1.0, 1.0);
-    vortex.speed = (2.0, 2.0);
-    vortex.spread = Vec2::new(10.0, 10.0);
-    vortex.accel = Vec3::new(0.0, 5.0, 0.0);
-    vortex.world_accel = Vec3::new(0.0, -2.0, 0.0);
-    vortex.rotation = (400.0, 400.0);
-    vortex.rot_speed = (200.0, 200.0);
-    vortex.size = Seq(vec![(0.0, 2.0, 0.0), (1.0, 2.0 + 1.6 * 1.0, 0.0)]);
-    vortex.size_y = Some(Seq(vec![(0.0, 0.2, 0.0), (1.0, 0.2 + 1.6 * 1.0, 0.0)]));
-    vortex.color = energy_color.clone();
-    vortex.transparency = energy_transparency.clone();
-
-    // Layer 1: Rising twinkling sparkles orbiting the center.
-    let mut sparkle = base.clone();
-    sparkle.texture = Some("rbxasset://textures/sparkle.png".into());
-    sparkle.shader = ParticleShader::CurveAdd;
-    sparkle.local_offset = Vec3::ZERO;
-    sparkle.spawn_box = Some(Vec3::splat(0.8));
-    sparkle.rate = 12.0;
-    sparkle.life = (1.3, 1.3);
-    sparkle.speed = (3.0, 3.0);
-    sparkle.spread = Vec2::new(30.0, 30.0);
-    sparkle.accel = Vec3::new(0.0, 2.0, 0.0);
-    sparkle.rotation = (0.0, 0.0);
-    sparkle.rot_speed = (-500.0, 500.0);
-    sparkle.size = Seq(vec![(0.0, 0.04, 0.0), (1.0, 0.04 + 0.14 * 1.3, 0.0)]);
-    sparkle.color = energy_color;
-    sparkle.transparency = energy_transparency;
-
-    // Layer 2: Soft translucent blue glow halo.
-    let mut glow = base;
-    glow.texture = Some("rbxasset://textures/particles/forcefield_glow_main.dds".into());
-    glow.shader = ParticleShader::CurveGlow;
-    glow.local_offset = Vec3::new(0.0, -0.5, 0.0);
-    glow.spawn_box = Some(Vec3::ZERO);
-    glow.rate = 15.0;
-    glow.life = (2.0, 2.0);
-    glow.speed = (0.0, 0.0);
-    glow.spread = Vec2::new(2.0, 2.0);
-    glow.rotation = (0.0, 0.0);
-    glow.rot_speed = (200.0, 200.0);
-    glow.size = Seq(vec![(0.0, 4.4, 0.0), (1.0, 4.4 + 0.5 * 2.0, 0.0)]);
-    glow.color = CSeq(vec![(0.0, Vec3::ONE)]);
-    glow.transparency = glow_transparency;
-    glow.zoffset = 2.5;
-    glow.look = Look { influence: 0.0, brightness: 1.0, emission: 0.85, alpha: 1.0 };
-
-    [vortex, sparkle, glow]
+/// Legacy Smoke emitter: soft alpha-blended expanding smoke puffs that rise
+/// and fade out over their lifetime.
+fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let enabled = flag(d, r, "Enabled", true);
+    let col = color3(d, r, "Color", Vec3::splat(0.5));
+    let opacity = num(d, r, "Opacity", 0.5).clamp(0.0, 1.0);
+    let rise_vel = num(d, r, "RiseVelocity", 1.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 1.0).clamp(0.1, 100.0);
+    let time_scale = num(d, r, "TimeScale", 1.0).clamp(0.0, 1.0);
+    let alpha = 1.0 - num(d, r, "LocalTransparencyModifier", 0.0).clamp(0.0, 1.0);
+    let peak_t = 1.0 - opacity;
+    let rise = rise_vel.abs();
+    EmitterCfg {
+        host: host_of(d, r),
+        enabled,
+        rate: 10.0,
+        life: (3.5, 5.5),
+        speed: if rise > 0.01 { (rise * 0.7, rise * 1.1) } else { (0.0, 0.3) },
+        spread: Vec2::new(20.0, 20.0),
+        dir: if rise_vel >= 0.0 { 1 } else { 4 },
+        shape: 0,
+        style: 0,
+        inout: 0,
+        partial: 1.0,
+        accel: Vec3::new(0.0, rise_vel * 0.25, 0.0),
+        drag: 0.3,
+        inherit: 0.0,
+        locked: false,
+        wind: false,
+        time_scale,
+        size: Seq(vec![
+            (0.0, size * 0.6, size * 0.1),
+            (1.0, size * 2.2, size * 0.25),
+        ]),
+        transparency: Seq(vec![
+            (0.0, 1.0, 0.0),
+            (0.15, peak_t, 0.0),
+            (0.65, peak_t + (1.0 - peak_t) * 0.4, 0.0),
+            (1.0, 1.0, 0.0),
+        ]),
+        color: CSeq(vec![(0.0, col)]),
+        squash: Seq(vec![(0.0, 0.0, 0.0)]),
+        rotation: (-180.0, 180.0),
+        rot_speed: (-30.0, 30.0),
+        texture: Some("rbxasset://textures/particles/smoke_main.dds".into()),
+        grid: (1, 1),
+        flip_mode: 0,
+        flip_fps: (1.0, 1.0),
+        flip_random_start: false,
+        flip_blend: false,
+        orientation: 0,
+        zoffset: 0.0,
+        look: Look { influence: 1.0, brightness: 1.0, emission: 0.0, alpha },
+        sparkles: false,
+        modulate: Vec3::ONE,
+    }
 }
 
 #[derive(Clone)]
@@ -1586,10 +1081,7 @@ fn trail_cfg(d: &Document, r: Ref) -> TrailCfg {
 enum Cfg {
     Constraint(Ref),
     Emitter(Box<EmitterCfg>),
-    Fire(Box<[EmitterCfg; 2]>),
     Sparkles(Box<[EmitterCfg; 2]>),
-    ForceField(Box<[EmitterCfg; 3]>),
-    Explosion(Box<([EmitterCfg; 5], Xform, f32, bool)>),
     Beam(Box<BeamCfg>),
     Trail(Box<TrailCfg>),
 }
@@ -1704,8 +1196,8 @@ fn spread_axes(n: Vec3) -> (Vec3, Vec3) {
 fn spawn_local(c: &EmitterCfg, size: Vec3, rng: &mut Rng) -> (Vec3, Vec3) {
     let n = normal_id(c.dir);
     let (u, v) = across(n);
-    // Legacy emitters (Sparkles, ForceField) use fixed spawn-box half-extents.
-    let half = c.spawn_box.unwrap_or(size * 0.5);
+    // Legacy Sparkles always uses a fixed [-0.2, 0.2]^3 spawn box.
+    let half = if c.sparkles { Vec3::splat(0.2) } else { size * 0.5 };
     let surface = c.style == 1;
     let (pos, base) = match c.shape {
         // Sphere: on / in the ellipsoid, outward along the radius;
@@ -1806,28 +1298,17 @@ impl EmitterState {
     /// `wind`: Workspace.GlobalWind.
     #[allow(clippy::too_many_arguments)]
     fn step(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, dt: f32, emit: u32, moving: Option<Vec3>, wind: Vec3) {
+        // VelocityInheritance takes the host's physics velocity: an anchored
+        // part moved by CFrame passes on none (calibration s: Rate 10 off a
+        // part slid 4 studs in 1 s leaves a 4-stud line at Inheritance 1
+        // and at 0.5 alike).
         let host_vel = match (moving, self.last) {
             (Some(v), _) => v,
             (None, Some(p)) if dt > 0.0 => (xf.pos - p) / dt,
             _ => Vec3::ZERO,
         };
         self.last = Some(xf.pos);
-        self.step_scaled(c, r, xf, size, dt * c.time_scale, emit, host_vel, wind);
-    }
-
-    /// Fixed-step advance for `:FastForward(numFrames)` (Studio :
-    /// ignores `TimeScale` and steps `frames` times by `mech::FX_FAST_FORWARD_DT`).
-    #[allow(clippy::too_many_arguments)]
-    fn fast_forward(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, frames: u32, moving: Option<Vec3>, wind: Vec3) {
-        let host_vel = moving.unwrap_or(Vec3::ZERO);
-        for _ in 0..frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES) {
-            self.step_scaled(c, r, xf, size, mech::FX_FAST_FORWARD_DT, 0, host_vel, wind);
-        }
-        self.last = Some(xf.pos);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn step_scaled(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, dts: f32, emit: u32, host_vel: Vec3, wind: Vec3) {
+        let dts = dt * c.time_scale;
         let mut n = 0usize;
         if c.enabled && c.rate > 0.0 {
             // (Studio makes at most FX_MAX_RATE a second: effects-lanes)
@@ -1836,53 +1317,35 @@ impl EmitterState {
             self.carry -= k;
             n += k as usize;
         }
-        // Motion (Studio `integrateParticles` @ ):
-        // Existing particles integrate before newly born ones (Studio sets
-        // birth flag bit 0 on emitted particles and skips integration on their
-        // spawn frame so both rate-spawned and Emit() particles render at
-        // age = 0 on frame 0).
-        // Studio combines host-local acceleration (rotated into world
-        // space when `!locked`) with world acceleration (rotated into
-        // local space when `locked`). Drag halves velocity every `1 / Drag` s
-        // toward `GlobalWind` when `WindAffectsDrag` is set.
-        let accel = if c.locked {
-            c.accel + c.local_accel + xf.rot.transpose() * c.world_accel
-        } else {
-            c.accel + xf.rot * c.local_accel + c.world_accel
-        };
+        // Rate's particles were born over the step and age with it.
+        let rng = rng_of(&mut self.rng, r);
+        self.spawn(c, xf, size, n, host_vel, rng);
+        // Motion: Acceleration (world, or the part's frame when
+        // LockedToPart: calibration s, +X on a part turned 90° about Z
+        // moves the particle up), Drag (speed halves every 1 / Drag s,
+        // toward GlobalWind with WindAffectsDrag).
+        let accel = c.accel;
         let wind = if !c.wind { Vec3::ZERO } else if c.locked { xf.rot.transpose() * wind } else { wind };
         let keep = 0.5f32.powf(c.drag * dts);
-        let half_dt2 = 0.5 * dts * dts;
         for p in &mut self.particles {
             p.age += dts;
-            p.pos += p.vel * dts + accel * half_dt2;
             p.vel += accel * dts;
             if c.drag != 0.0 {
                 p.vel = wind + (p.vel - wind) * keep;
             }
+            p.pos += p.vel * dts;
             // (RotSpeed turns the other way from Rotation: calibration f,
             // +10°/s turns a particle clockwise on screen, Rotation +30 is
             // counter-clockwise)
             p.rot -= p.spin * dts;
         }
-        self.particles.retain(|p| {
-            if p.age >= p.life {
-                return false;
-            }
-            // Cull particles whose linear size growth shrunk them strictly below 0.0.
-            if let Some(g) = c.size_growth {
-                if g < 0.0 && c.size.at(0.0, p.env[0]) + g * p.age < 0.0 {
-                    return false;
-                }
-            }
-            true
-        });
-        // Spawn rate-emitted and script Emit() particles at age 0.
-        let spawn_total = n.saturating_add(emit as usize);
-        if spawn_total > 0 {
-            let rng = rng_of(&mut self.rng, r);
-            self.spawn(c, xf, size, spawn_total, host_vel, rng);
-        }
+        self.particles.retain(|p| p.age < p.life);
+        // Emit()'s come from scripts just before this frame is drawn: they
+        // show at age 0, not a frame old (a gun's muzzle flash lives 35-50 ms,
+        // two or three frames: aged at birth it showed one faded frame, at
+        // 40 fps none; Studio shows it from its first frame).
+        let rng = rng_of(&mut self.rng, r);
+        self.spawn(c, xf, size, emit as usize, host_vel, rng);
     }
 
     fn spawn(&mut self, c: &EmitterCfg, xf: &Xform, size: Vec3, n: usize, host_vel: Vec3, mut rng: Rng) {
@@ -1930,21 +1393,13 @@ struct View<'a> {
     right: Vec3,
     up: Vec3,
     forward: Vec3,
-    /// Screen points per stud at 1 stud away (pixel-size culling).
     px_per_stud: f32,
-    /// NDC units per stud at clip `w = 1` (exact billboard frustum culling and
-    /// clipped screen-area estimation for overdraw budgeting).
     ndc_x_per_stud: f32,
     ndc_y_per_stud: f32,
     ortho: bool,
-    /// The scene's light this frame.
     light: &'a SceneLight,
-    /// See-through parts this frame (dimming what's behind them).
     glass: &'a [Glass],
-    /// RUSTUDIO_FX_LIGHT_CHECK: the CPU's light goes along for comparison.
     check: bool,
-    /// The frame's lists of glass in front of each effect (indices into
-    /// `glass`), for the GPU (FxFrame::glass_idx).
     glass_idx: std::cell::RefCell<Vec<u32>>,
 }
 
@@ -1959,7 +1414,17 @@ impl<'a> View<'a> {
     ) -> Self {
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
         let tan_half = (cam.fov_deg.to_radians() * 0.5).tan().max(1e-4);
-        let (ortho, ndc_x_per_stud, ndc_y_per_stud) = match cam.ortho_half(aspect) {
+        let ortho_half = cam.ortho.map(|(size, mode)| {
+            let s = size * 0.5;
+            let h = match mode {
+                1 => s / aspect,
+                2 => s / (1.0 + aspect * aspect).sqrt(),
+                3 if aspect >= 1.0 => s / aspect,
+                _ => s,
+            };
+            (h * aspect * cam.stretch.max(1e-3), h)
+        });
+        let (ortho, ndc_x_per_stud, ndc_y_per_stud) = match ortho_half {
             Some((w, h)) => (true, 1.0 / w.max(1e-4), 1.0 / h.max(1e-4)),
             None => {
                 let ny = 1.0 / tan_half;
@@ -2038,32 +1503,26 @@ fn unpremul(rgb: Vec3, a: f32) -> [u8; 4] {
 /// One effect's geometry, drawn far to near with the others.
 struct Draw {
     dist: f32,
-    /// Stable tie-breaker when two effects share identical sort depth
-    /// (e.g. multiple ParticleEmitters on the same Attachment with equal ZOffset).
-    order: usize,
     texture: TextureId,
     wrap: bool,
-    source: Ref,
     geom: Geom,
-}
-
-#[inline]
-fn xorshift32(mut v: u32) -> u32 {
-    v ^= v << 13;
-    v ^= v >> 17;
-    v ^= v << 5;
-    v
 }
 
 enum Geom {
     Strip(Vec<FxVertex>, Vec<u32>),
-    Particles(Vec<FxParticle>),
-    Sparkles(Vec<FxParticle>),
-    CurveAdd(Vec<FxParticle>),
-    CurveCrazy(Vec<FxParticle>),
-    CurveModulate(Vec<FxParticle>),
     /// A beam's kept strip (`Effects::kept`).
     Kept(Ref),
+}
+
+/// One visible particle collected across all emitters for global far-to-near
+/// sorting and consecutive-run batching into `FxDraw`s.
+struct SortedParticle {
+    sort_depth: f32,
+    emitter_seq: u32,
+    seed: u32,
+    kind: FxKind,
+    texture: TextureId,
+    particle: FxParticle,
 }
 
 /// A beam's strip kept from frame to frame: with the light and the glass on
@@ -2098,7 +1557,7 @@ impl Kept {
     fn frame(&mut self, view: &View, scroll: f32) -> f32 {
         let glass = view.glass_ids(self.centre, self.radius, None);
         let scroll = if self.tex.1 { scroll } else { 0.0 };
-        let mut far = 0.0f32;
+        let mut far = f32::NEG_INFINITY;
         for v in self.vertices.iter_mut() {
             v.glass = glass;
             v.scroll = scroll;
@@ -2109,7 +1568,7 @@ impl Kept {
             let shifted = if v.zoff != 0.0 { p + (view.pos - p).normalize_or_zero() * v.zoff } else { p };
             far = far.max((shifted - view.pos).dot(view.forward));
         }
-        far
+        if far.is_finite() { far } else { 0.0 }
     }
 }
 
@@ -2125,18 +1584,37 @@ fn texture_id(
     }
 }
 
-/// One frustum-visible particle collected in Pass 1 before frame-wide overdraw
-/// budgeting and far-to-near sorting.
+/// Particle texture lookup with built-in procedural fallbacks for Studio's
+/// `fire_main.dds`, `smoke_main.dds`, and `sparkles_main.dds` when Studio
+/// content is not yet installed.
+fn particle_texture_id(
+    tex: &Option<String>,
+    sparkles: bool,
+    load: &mut dyn FnMut(&str) -> Option<TextureId>,
+) -> Option<(TextureId, bool)> {
+    let id = tex.as_deref()?;
+    if let Some(t) = load(id) {
+        return Some((t, true));
+    }
+    if sparkles || id.eq_ignore_ascii_case("rbxasset://textures/particles/sparkles_main.dds") {
+        Some((FX_FALLBACK_SPARKLES, true))
+    } else if id.eq_ignore_ascii_case("rbxasset://textures/particles/fire_main.dds")
+        || id.eq_ignore_ascii_case("rbxasset://textures/particles/smoke_main.dds")
+    {
+        Some((FX_FALLBACK_PUFF, true))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ParticleCand {
     depth: f32,
     idx: u32,
     center: Vec3,
-    /// Clamped fraction of the viewport area covered by this particle (`0..=1`).
     area: f32,
     t: f32,
-    half_x: f32,
-    half_y: f32,
+    half: f32,
     alpha: f32,
     sa: f32,
     sb: f32,
@@ -2152,9 +1630,6 @@ struct PreparedEmitter {
     area_sum: f32,
 }
 
-/// Stable uniform per-particle rank in `[0, 1)`, decorrelated from flipbook
-/// random seeds. Because each particle keeps its `seed` for life, thinning
-/// large close-up particles never flickers frame to frame.
 #[inline]
 fn particle_rank(seed: u32) -> f32 {
     let mut x = seed.wrapping_add(0x9E37_79B9);
@@ -2166,10 +1641,6 @@ fn particle_rank(seed: u32) -> f32 {
     (x as f32) * (1.0 / 4_294_967_296.0)
 }
 
-/// C⁰-continuous smooth fade for overdraw throttling: returns `1.0` when
-/// `keep >= 1.0`, `0.0` when `rank >= keep`, and smoothly ramps from `1.0`
-/// to `0.0` across the top `min(1 - keep, 0.15 * keep)` band so particles
-/// never pop when the camera moves closer to or farther from a dense cloud.
 #[inline]
 fn overdraw_fade(rank: f32, keep: f32) -> f32 {
     if keep >= 1.0 {
@@ -2187,11 +1658,6 @@ fn overdraw_fade(rank: f32, keep: f32) -> f32 {
     }
 }
 
-/// Water-filling overdraw threshold `lambda` in `(0, 1]` such that
-/// `sum_i min(cand_i.area, lambda) ≈ budget`. Particles with `area <= lambda`
-/// (small/distant particles) keep `100%` survival; large close-up particles
-/// with `area > lambda` survive with probability `lambda / area`, keeping
-/// total expected screen overdraw bounded by `budget` across all emitters.
 fn solve_overdraw_lambda(cands: &[ParticleCand], budget: f32) -> f32 {
     if budget <= 0.0 {
         return 0.0;
@@ -2225,25 +1691,16 @@ fn particles_prepare(
     for (i, p) in st.particles.iter().enumerate() {
         let center = if c.locked { xf.pos + xf.rot * p.pos } else { p.pos };
         let depth = (center - view.pos).dot(view.forward);
-        // Behind the camera (Studio culls depth < 0.001), or camera-facing quad
-        // completely in front of the perspective near plane (GPU clips z/w > 1).
         if depth < 0.001 || (clip_near_billboard && depth < mech::NEAR) {
             continue;
         }
         let t = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
-        let growth = c.size_growth.map_or(0.0, |g| g * p.age);
-        let size_x = c.size.at(t, p.env[0]) + growth;
-        let size_y = match &c.size_y {
-            Some(sy) => sy.at(t, p.env[0]) + growth,
-            None => size_x,
-        };
-        if size_x <= 0.0 || size_y <= 0.0 {
+        let size = c.size.at(t, p.env[0]);
+        if size <= 0.0 {
             continue;
         }
-        let half_x = size_x * mech::FX_PARTICLE_HALF_SIZE;
-        let half_y = size_y * mech::FX_PARTICLE_HALF_SIZE;
-        let half_max = half_x.max(half_y);
-        if half_max * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
+        let half = size * mech::FX_PARTICLE_HALF_SIZE;
+        if half * 2.0 * view.px_per_stud / depth < mech::FX_MIN_PIXELS {
             continue;
         }
         let alpha = (1.0 - c.transparency.at(t, p.env[1])).clamp(0.0, 1.0) * c.look.alpha;
@@ -2254,7 +1711,6 @@ fn particles_prepare(
         let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
         let (sin, cos) = p.rot.to_radians().sin_cos();
 
-        // Frustum cull + exact clamped screen-area estimation in NDC [-1, 1]^2.
         let clip = view.vp * center.extend(1.0);
         if clip.w <= 1e-4 {
             continue;
@@ -2262,8 +1718,8 @@ fn particles_prepare(
         let inv_w = 1.0 / clip.w;
         let nx = clip.x * inv_w;
         let ny = clip.y * inv_w;
-        let r_x = (half_x * sa).abs();
-        let r_y = (half_y * sb).abs();
+        let r_x = (half * sa).abs();
+        let r_y = (half * sb).abs();
         let area = if c.orientation == 0 {
             let rx = (cos.abs() * r_x + sin.abs() * r_y) * view.ndc_x_per_stud * inv_w;
             let ry = (sin.abs() * r_x + cos.abs() * r_y) * view.ndc_y_per_stud * inv_w;
@@ -2275,20 +1731,12 @@ fn particles_prepare(
                 continue;
             }
             let aabb_area = (x1 - x0) * (y1 - y0) * 0.25;
-            // Each quad axis clipped to the [-1, 1]^2 viewport has half-extent
-            // at most sqrt(2), so a long razor-thin slash extending far past
-            // the screen edges isn't over-counted as covering the whole screen.
             let ex = (r_x * view.ndc_x_per_stud * inv_w).min(std::f32::consts::SQRT_2);
             let ey = (r_y * view.ndc_y_per_stud * inv_w).min(std::f32::consts::SQRT_2);
             let quad_area = ex * ey;
             aabb_area.min(quad_area).clamp(0.0, 1.0)
         } else {
             let r = r_x.hypot(r_y);
-            // Use the bounding radius `r` for conservative frustum culling so
-            // arbitrarily oriented quads are never falsely clipped, but estimate
-            // screen overdraw from the viewport-clamped quad dimensions
-            // `min(ex, sqrt(2)) * min(ey, sqrt(2))` (not an `r × r` square,
-            // which over-counts long thin squashed slashes by 10x–100x).
             let safe_inv_w = if view.ortho { inv_w } else { 1.0 / clip.w.max(mech::NEAR) };
             let ex = (r_x * view.ndc_x_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
             let ey = (r_y * view.ndc_y_per_stud * safe_inv_w).min(std::f32::consts::SQRT_2);
@@ -2319,8 +1767,7 @@ fn particles_prepare(
             center,
             area,
             t,
-            half_x,
-            half_y,
+            half,
             alpha,
             sa,
             sb,
@@ -2336,25 +1783,23 @@ fn particles_prepare(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn particles_build(
+fn particles_collect(
     c: &EmitterCfg,
     st: &EmitterState,
     xf: &Xform,
     view: &View,
     tex: (TextureId, bool),
+    emitter_seq: u32,
     cands: &mut [ParticleCand],
     lo: Vec3,
     hi: Vec3,
     lambda: f32,
     budget: &mut usize,
-) -> Option<Draw> {
+    out: &mut Vec<SortedParticle>,
+) {
     if cands.is_empty() || *budget == 0 {
-        return None;
+        return;
     }
-    // Filter by frame-wide overdraw threshold BEFORE sorting so throttled
-    // close-up clouds skip both CPU sort/vertex-gen and GPU rasterization.
-    // Never thin sparse hero emitters (e.g. a 1–4 particle shockwave/flash
-    // burst) so ability VFX accents don't randomly vanish behind dense clouds.
     let keep_len = if lambda.is_finite() && cands.len() > 4 {
         let mut w = 0usize;
         for i in 0..cands.len() {
@@ -2379,27 +1824,16 @@ fn particles_build(
     } else {
         cands.len()
     };
-    let slice = &mut cands[..keep_len];
+    let slice = &cands[..keep_len];
     if slice.is_empty() {
-        return None;
+        return;
     }
-    // (far first, ties in particle order: the order a stable sort by
-    // distance gives, the index making every key distinct)
-    slice.sort_unstable_by(|a, b| b.depth.total_cmp(&a.depth).then(a.idx.cmp(&b.idx)));
-
     let white = egui::epaint::WHITE_UV;
     let (cols, rows) = (c.grid.0.max(1), c.grid.1.max(1));
     let frames = cols * rows;
-    let growth_pad = c.size_growth.filter(|&g| g > 0.0).map_or(0.0, |g| g * c.life.1.max(0.0) * mech::FX_PARTICLE_HALF_SIZE);
-    let max_size_x = c.size.0.iter().map(|k| (k.1 + k.2.abs()) * mech::FX_PARTICLE_HALF_SIZE).fold(0.0f32, f32::max) + growth_pad;
-    let max_size_y = c
-        .size_y
-        .as_ref()
-        .map_or(max_size_x, |sy| sy.0.iter().map(|k| (k.1 + k.2.abs()) * mech::FX_PARTICLE_HALF_SIZE).fold(0.0f32, f32::max) + growth_pad);
-    let max_size = max_size_x.max(max_size_y);
+    let max_size = c.size.0.iter().map(|k| (k.1 + k.2.abs()) * mech::FX_PARTICLE_HALF_SIZE).fold(0.0f32, f32::max);
     let centre = (lo + hi) * 0.5;
     let radius = (hi - lo).length() * 0.5 + max_size;
-    // (RUSTUDIO_FX_LIGHT_CHECK: the lights the CPU reference reads)
     let lights = if view.check && c.look.lit() {
         view.light.near(centre, radius + mech::FX_LIGHT_TOWARD_CAMERA)
     } else {
@@ -2410,91 +1844,57 @@ fn particles_build(
         Host::Part(p) => Some(p),
         _ => None,
     };
-    let glass = view.glass_ids(xf.pos, radius + (xf.pos - centre).length(), host);
-    let mut out = Vec::with_capacity(slice.len().min(*budget));
-    for cand in slice.iter() {
+    let glass = view.glass_ids(centre, radius, host);
+    let kind = if c.sparkles { FxKind::Sparkles } else { FxKind::Particles };
+    for cand in slice {
         if *budget == 0 {
             break;
         }
-        let p = &st.particles[cand.idx as usize];
+        let depth = cand.depth;
         let center = cand.center;
+        let p = &st.particles[cand.idx as usize];
         let t = cand.t;
-        let half_x = cand.half_x;
-        let half_y = cand.half_y;
+        let half = cand.half;
         let alpha = cand.alpha;
-        let (color, p_look) = match c.shader {
-            ParticleShader::Sparkles => {
-                let f1 = c.color.at(t) * c.modulate;
-                ([255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8], [f1.x, f1.y, f1.z, 1.0 - c.look.emission])
-            }
-            ParticleShader::CurveAdd => {
-                // BlendMode 5 (SrcAlpha, One: ForceField): colorCurve in color.rgb,
-                // ModulateColor in look.xyz, alpha_mul = 1.0 -> enc * a * a.
-                (unpremul(c.color.at(t), alpha), [c.modulate.x, c.modulate.y, c.modulate.z, 1.0])
-            }
-            ParticleShader::CurveAddOne => {
-                // BlendMode 1 (One, One: Fire sparks): colorCurve in color.rgb,
-                // ModulateColor (SecondaryColor) in look.xyz, alpha_mul = 0.0 -> enc * a.
-                (unpremul(c.color.at(t), alpha), [c.modulate.x, c.modulate.y, c.modulate.z, 0.0])
-            }
-            ParticleShader::CurveGlow => {
-                // ParticleCurveCrazyFS (Fire flames & ForceField glow): full-f32
-                // ModulateColor in look.xyz (supports Fire's 4x boost), Params.y in look.w.
-                ([255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8], [c.modulate.x, c.modulate.y, c.modulate.z, 1.0 - c.look.emission])
-            }
-            ParticleShader::CurveModulate => {
-                // ParticleCurveModulateFS (Smoke): lit via vs_particle, straight
-                // RGB colorCurve * ModulateColor in color.rgb, alpha = fade * Opacity.
-                (unpremul(c.color.at(t) * c.modulate, alpha), look)
-            }
-            ParticleShader::Custom => (unpremul(c.color.at(t), alpha), look),
+        let (color, p_look) = if c.sparkles {
+            let f1 = c.color.at(t) * c.modulate;
+            ([255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8], [f1.x, f1.y, f1.z, 1.0 - c.look.emission])
+        } else {
+            (unpremul(c.color.at(t), alpha), look)
         };
-        // Lit once per particle, FX_LIGHT_TOWARD_CAMERA toward the camera
-        // (ParticleLightingVS), on the GPU; the CPU's for the check.
-        let check = if view.check && matches!(c.shader, ParticleShader::Custom | ParticleShader::CurveModulate) {
+        let check = if view.check && !c.sparkles {
             let at = center + (view.pos - center).normalize_or_zero() * mech::FX_LIGHT_TOWARD_CAMERA;
             view.check(view.light_at(&c.look, at, &lights), glass, center)
         } else {
             [0.0; 3]
         };
-        // Squash: x × 1/(1+s), y × (1+s) for s > 0, the inverse below (area
-        // kept), then the rotation (ParticleCustomVS / ParticleCurveVS).
-        // Non-square legacy particles apply (half_x, half_y) in screen space
-        // after rotating the quad in texture space.
         let (sa, sb, sin, cos) = (cand.sa, cand.sb, cand.sin, cand.cos);
-        let m = [cos * half_x * sa, -sin * half_x * sb, sin * half_y * sa, cos * half_y * sb];
-        // ParticleOrientation: FacingCamera (0), FacingCameraWorldUp (1),
-        // VelocityParallel (2), VelocityPerpendicular (3), FacingEmitter (4)
-        // — exact match to Studio's ParticleCustomVS.1.glsl.
+        let m = [cos * half * sa, -sin * half * sb, sin * half * sa, cos * half * sb];
+        // ParticleOrientation: FacingCamera, FacingCameraWorldUp,
+        // VelocityParallel, VelocityPerpendicular (ParticleCustomVS's axes).
         let vel = if c.locked { xf.rot * p.vel } else { p.vel };
         let speed = vel.length();
         // Calibration j / k (a texture of four coloured quarters): the
         // image's X runs along X, its Y along Y, and X × Y = −velocity.
         let (ax, ay) = match c.orientation {
             1 => (view.right, Vec3::Y),
-            // FacingEmitter (ParticleCustomVS.1.glsl: CB1[3].x == 4, FFlag
-            // RenderParticleFacingEmitter = true): emitter's local X and Y axes.
-            4 => (xf.rot.x_axis, xf.rot.y_axis),
             // VelocityParallel: X along the velocity, Y = forward × v (a
             // particle moving right shows its image upside down).
             2 if speed > 1e-4 => {
                 let v = vel / speed;
                 (v, view.forward.cross(v).normalize_or(view.up))
             }
-            // VelocityPerpendicular (ParticleCustomVS.1.glsl with FFlag
-            // RenderFixParticleDegenCrossProduct = true): Y = normalize(emitX × v)
-            // when |emitX × v|^2 > 0.02, else emitY projected perpendicular to v
-            // (fallback world +Y); X = v × Y.
+            // VelocityPerpendicular (ParticleCustomVS with default identity
+            // CB1[4]): Y is world up
+            // made square to the velocity, X = v × Y (independent of host
+            // part rotation). Straight up or down: Y = v × the part's X.
             3 if speed > 1e-4 => {
                 let v = vel / speed;
-                let cross = xf.rot.x_axis.cross(v);
-                let cross2 = cross.length_squared();
-                let y = if cross2 > 0.02 {
-                    cross / cross2.sqrt()
+                let up = Vec3::Y - v * v.y;
+                let y = if up.length_squared() > 1e-6 {
+                    up.normalize()
                 } else {
-                    let proj = xf.rot.y_axis - v * xf.rot.y_axis.dot(v);
-                    let proj2 = proj.length_squared();
-                    if proj2 > 1e-12 { proj / proj2.sqrt() } else { Vec3::Y }
+                    v.cross(xf.rot.x_axis).normalize_or(Vec3::Z)
                 };
                 (v.cross(y), y)
             }
@@ -2502,55 +1902,36 @@ fn particles_build(
         };
         // The flipbook frame (row-major from the top left), and with
         // FlipbookBlendFrames the next one and how far toward it
-        // (Studio -> ParticleCustomVS TEXCOORD7).
+        // (ParticleCustomVS: TEXCOORD7 = frame, next frame, fraction).
         let (frame, next, blend) = if frames <= 1 {
             (0, 0, 0.0)
         } else {
-            let frames_f = frames as f32;
-            let last_f = (frames - 1) as f32;
-            let base = (p.frame0 + p.age * p.fps).max(0.0);
+            let x = (p.frame0 + p.age * p.fps).max(0.0);
+            let k = x.floor() as u32;
+            let f = x - x.floor();
             match c.flip_mode {
-                // OneShot: spans frame0..end over lifetime where
-                // end = frames - 1 when blending, else frames (so every frame
-                // receives equal duration, including the final frame).
+                // OneShot: once over the lifetime, the last frame reached at
+                // its end (calibration i, Grid4x4: half way through the
+                // life shows frames 7 and 8 mixed half and half, 0.625 of
+                // it 9 → 10 at 0.375).
                 1 => {
-                    let end = if c.flip_blend { last_f } else { frames_f };
-                    let x = (p.frame0 + (end - p.frame0) * t).clamp(0.0, last_f);
-                    let k = x.floor() as u32;
-                    let next = if c.flip_blend { (k + 1) % frames } else { k };
-                    (k, next, if c.flip_blend { x - x.floor() } else { 0.0 })
+                    let x = t * (frames - 1) as f32;
+                    let k = (x as u32).min(frames - 1);
+                    (k, (k + 1).min(frames - 1), x - x.floor())
                 }
-                // PingPong: reflects across `frames - 1` (blend)
-                // or `frames - (x - (frames - 1))` (non-blend, equal dwell on ends).
+                // PingPong: there and back.
                 2 => {
-                    let two_last = 2.0 * last_f;
-                    let mut x = if two_last > 0.0 { base % two_last } else { 0.0 };
-                    if x > last_f {
-                        x = if c.flip_blend { two_last - x } else { frames_f - (x - last_f) };
-                    }
-                    x = x.clamp(0.0, last_f);
-                    let k = x.floor() as u32;
-                    let next = if c.flip_blend { (k + 1) % frames } else { k };
-                    (k, next, if c.flip_blend { x - x.floor() } else { 0.0 })
+                    let period = (2 * frames - 2).max(1);
+                    let at = |j: u32| {
+                        let j = j % period;
+                        if j < frames { j } else { period - j }
+                    };
+                    (at(k), at(k + 1), f)
                 }
-                // Random: xorshift32 per-particle phase offset in
-                // [0, 62/63], deterministic hashed frame per tick, with optional
-                // FlipbookBlendFrames interpolation to tick + 1.
-                3 => {
-                    let phase = (xorshift32(p.seed.wrapping_add(0x5555_5555)) % 63) as f32 / 63.0;
-                    let x = (base + phase).max(0.0);
-                    let step = x.floor() as u32;
-                    let key = (p.seed << 16).wrapping_add(step);
-                    let k = xorshift32(key) % frames;
-                    let next = if c.flip_blend { xorshift32(key.wrapping_add(1)) % frames } else { k };
-                    (k, next, if c.flip_blend { x - x.floor() } else { 0.0 })
-                }
-                // Loop.
-                _ => {
-                    let x = base % frames_f;
-                    let k = x.floor() as u32;
-                    (k, (k + 1) % frames, x - x.floor())
-                }
+                // Random: a new random frame at each tick of the frame rate
+                // (not blended).
+                3 => ((p.seed.wrapping_add(k.wrapping_mul(0x9e37_79b9)) >> 7) % frames, 0, 0.0),
+                _ => (k % frames, (k + 1) % frames, f),
             }
         };
         let blend = if c.flip_blend && tex.1 { blend } else { 0.0 };
@@ -2562,58 +1943,34 @@ fn particles_build(
         } else {
             ([white.x, white.y], [white.x, white.y], [0.0, 0.0])
         };
-        // Soft particles: camera-facing custom ParticleEmitters, Fire, and Smoke
-        // (Sparkles and ForceField emitters have `soft = false`).
-        let soft = if c.orientation == 0 && c.soft { 1.0 / half_x.max(1e-3) } else { 0.0 };
+        // Soft particles: only camera-facing ParticleEmitters (Sparkles uses
+        // ParticleCurveVS + ParticleCurveCrazySparklesFS with no soft fade).
+        let soft = if c.orientation == 0 && !c.sparkles { 1.0 / half.max(1e-3) } else { 0.0 };
         // The quad's corners: centre ± e1 ± e2 (ParticleCustomVS).
-        out.push(FxParticle {
-            centre: center.to_array(),
-            zoffset: c.zoffset,
-            e1: (ax * m[0] + ay * m[2]).to_array(),
-            soft,
-            e2: (ax * m[1] + ay * m[3]).to_array(),
-            blend,
-            uv0,
-            uv1,
-            cell,
-            color,
-            look: p_look,
-            check,
-            glass,
+        out.push(SortedParticle {
+            sort_depth: depth - c.zoffset,
+            emitter_seq,
+            seed: p.seed,
+            kind,
+            texture: tex.0,
+            particle: FxParticle {
+                centre: center.to_array(),
+                zoffset: c.zoffset,
+                e1: (ax * m[0] + ay * m[2]).to_array(),
+                soft,
+                e2: (ax * m[1] + ay * m[3]).to_array(),
+                blend,
+                uv0,
+                uv1,
+                cell,
+                color,
+                look: p_look,
+                check,
+                glass,
+            },
         });
         *budget -= 1;
     }
-    if out.is_empty() {
-        return None;
-    }
-    let geom = match c.shader {
-        ParticleShader::Sparkles => Geom::Sparkles(out),
-        ParticleShader::CurveAdd | ParticleShader::CurveAddOne => Geom::CurveAdd(out),
-        ParticleShader::CurveGlow => Geom::CurveCrazy(out),
-        ParticleShader::CurveModulate => Geom::CurveModulate(out),
-        ParticleShader::Custom => Geom::Particles(out),
-    };
-    // Studio `ParticleEmitter::enqueueRenderOperation` ( ->
-    // `RenderView::getViewDepth`): emitter sort depth is the emitter's world
-    // origin depth biased by `(-0.1 - ZOffset)`, NOT `max(particle depth)`.
-    // Using the emitter origin + ZOffset keeps layered VFX emitters strictly
-    // ordered without per-particle drift causing frame-to-frame flickering.
-    let emitter_dist = (xf.pos - view.pos).dot(view.forward) - 0.1 - c.zoffset;
-    Some(Draw { dist: emitter_dist, order: 0, texture: tex.0, wrap: false, source: Ref::none(), geom })
-}
-
-#[cfg(test)]
-fn particles_draw(
-    c: &EmitterCfg,
-    st: &EmitterState,
-    xf: &Xform,
-    view: &View,
-    tex: (TextureId, bool),
-    budget: &mut usize,
-) -> Option<Draw> {
-    let mut cands = Vec::new();
-    let prep = particles_prepare(c, st, xf, view, &mut cands)?;
-    particles_build(c, st, xf, view, tex, &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
 }
 
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
@@ -2658,7 +2015,7 @@ fn strip(
     let gpu = look.gpu(beam_shadow);
     let mut vertices = Vec::with_capacity(rows.len() * 2);
     let mut indices = Vec::with_capacity((rows.len() - 1) * 6);
-    let mut far = 0.0f32;
+    let mut far = f32::NEG_INFINITY;
     for (i, &(p, side, t, u)) in rows.iter().enumerate() {
         // Beams: ZOffset moves the whole beam toward the camera (TrailVS;
         // the GPU moves the row, as here).
@@ -2700,7 +2057,8 @@ fn strip(
     }
     // (clamped when untextured: repeat would filter egui's white texel at
     // the atlas corner with the far edges' empty ones)
-    Some(Draw { dist: far, order: 0, texture: tex.0, wrap: tex.1, source: Ref::none(), geom: Geom::Strip(vertices, indices) })
+    let dist = if far.is_finite() { far } else { 0.0 };
+    Some(Draw { dist, texture: tex.0, wrap: tex.1, geom: Geom::Strip(vertices, indices) })
 }
 
 fn bezier(p: [Vec3; 4], t: f32) -> (Vec3, Vec3) {
@@ -2885,12 +2243,6 @@ pub struct Effects {
     cfg: FxHashMap<Ref, Cfg>,
     emitters: FxHashMap<Ref, EmitterState>,
     sparkles_extra: FxHashMap<Ref, EmitterState>,
-    forcefield_states: FxHashMap<Ref, [EmitterState; 3]>,
-    /// Explosion refs that already burst once (pruned when the instance leaves the DOM).
-    fired_explosions: FxHashSet<Ref>,
-    /// Active 5-layer Explosion particle bursts, kept alive until their particles
-    /// naturally fade out even if the Explosion instance is destroyed early.
-    explosion_bursts: FxHashMap<Ref, ([EmitterCfg; 5], [EmitterState; 5], Xform)>,
     trails: FxHashMap<Ref, TrailState>,
     /// Beam:SetTextureOffset: (offset, effects time it was set).
     beam_phase: FxHashMap<Ref, (f32, f64)>,
@@ -2907,10 +2259,9 @@ pub struct Effects {
     /// it (dropped when the journal marks it).
     poses: FxHashMap<Ref, Pose>,
     pose_deps: FxHashMap<Ref, FxHashSet<Ref>>,
-    /// Beams' kept strips (dropped with their pose).
+    /// Reverse index of `pose_deps`: effect → instances that reference it.
+    pose_deps_rev: FxHashMap<Ref, Vec<Ref>>,
     kept: FxHashMap<Ref, Kept>,
-    /// Reusable per-frame particle candidate buffer for frustum culling and
-    /// frame-wide screen-area overdraw budgeting.
     cands: Vec<ParticleCand>,
 }
 
@@ -2925,8 +2276,11 @@ fn light_check() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FX_LIGHT_CHECK").is_some())
 }
 
-/// Optional env override (`RUSTUDIO_FX_OVERDRAW_BUDGET`) for testing or tuning
-/// the per-frame particle screen-area overdraw cap (in viewport areas).
+fn fx_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_FX_TRACE").is_some())
+}
+
 fn overdraw_budget_override() -> Option<f32> {
     static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| {
@@ -3022,14 +2376,34 @@ impl Effects {
         }
     }
 
+    fn remove_pose_deps(&mut self, e: Ref) {
+        if let Some(deps) = self.pose_deps_rev.remove(&e) {
+            for dep in deps {
+                if let Some(set) = self.pose_deps.get_mut(&dep) {
+                    set.remove(&e);
+                    if set.is_empty() {
+                        self.pose_deps.remove(&dep);
+                    }
+                }
+            }
+        }
+    }
+
     /// Effect `r`'s pose, read from the document when not kept.
-    fn pose(poses: &mut FxHashMap<Ref, Pose>, pose_deps: &mut FxHashMap<Ref, FxHashSet<Ref>>, d: &Document, r: Ref, cfg: &Cfg) -> Pose {
+    fn pose(
+        poses: &mut FxHashMap<Ref, Pose>,
+        pose_deps: &mut FxHashMap<Ref, FxHashSet<Ref>>,
+        pose_deps_rev: &mut FxHashMap<Ref, Vec<Ref>>,
+        d: &Document,
+        r: Ref,
+        cfg: &Cfg,
+    ) -> Pose {
         if let Some(p) = poses.get(&r) {
             if pose_check() {
                 // (RUSTUDIO_FX_POSE_CHECK: the kept pose against a fresh read)
                 let kept = *p;
                 poses.remove(&r);
-                let fresh = Self::pose(poses, pose_deps, d, r, cfg);
+                let fresh = Self::pose(poses, pose_deps, pose_deps_rev, d, r, cfg);
                 if !kept.same(&fresh) {
                     let name = d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
                     eprintln!("[fx pose check] {name} {r:?} kept a stale pose");
@@ -3067,7 +2441,7 @@ impl Effects {
                         chain_of(d, a, &mut deps);
                         d.dom.get_by_ref(a).map(|i| i.parent())
                     }
-                    Host::Model(_) | Host::None => None,
+                    Host::None => None,
                 };
                 if let Some(b) = body {
                     deps.push(b);
@@ -3077,7 +2451,7 @@ impl Effects {
                     .map(|p| vec3_of(d.prop(p, "AssemblyLinearVelocity")).unwrap_or(Vec3::ZERO));
                 Pose::Host(host_xform(d, c.host), moving)
             }
-            Cfg::Sparkles(pair) | Cfg::Fire(pair) => {
+            Cfg::Sparkles(pair) => {
                 let c = &pair[0];
                 let body = match c.host {
                     Host::Part(p) => {
@@ -3088,7 +2462,7 @@ impl Effects {
                         chain_of(d, a, &mut deps);
                         d.dom.get_by_ref(a).map(|i| i.parent())
                     }
-                    Host::Model(_) | Host::None => None,
+                    Host::None => None,
                 };
                 if let Some(b) = body {
                     deps.push(b);
@@ -3098,51 +2472,28 @@ impl Effects {
                     .map(|p| vec3_of(d.prop(p, "AssemblyLinearVelocity")).unwrap_or(Vec3::ZERO));
                 Pose::Host(host_xform(d, c.host), moving)
             }
-            Cfg::ForceField(layers) => {
-                let host = layers[0].host;
-                let (body, cache_none) = match host {
-                    Host::Part(p) => {
-                        deps.push(p);
-                        (Some(p), true)
-                    }
-                    Host::Model(m) => {
-                        deps.push(m);
-                        if let Some(anchor) = model_anchor_part(d, m) {
-                            deps.push(anchor);
-                            (Some(anchor), false)
-                        } else {
-                            for desc in d.dom.descendants_of(m) {
-                                if doc::is_a(&desc.class, "BasePart") {
-                                    deps.push(desc.referent());
-                                }
-                            }
-                            (None, false)
-                        }
-                    }
-                    Host::Attachment(_) | Host::None => (None, true),
-                };
-                let moving = body
-                    .filter(|&p| flag(d, p, "Anchored", false))
-                    .map(|p| vec3_of(d.prop(p, "AssemblyLinearVelocity")).unwrap_or(Vec3::ZERO));
-                let pose = Pose::Host(host_xform(d, host), moving);
-                for dep in deps {
-                    pose_deps.entry(dep).or_default().insert(r);
-                }
-                if cache_none || matches!(pose, Pose::Host(Some(_), _)) {
-                    poses.insert(r, pose);
-                }
-                return pose;
-            }
-            Cfg::Explosion(data) => {
-                let (_, xf, radius, _) = **data;
-                return Pose::Host(Some((xf, Vec3::splat(radius * 2.0))), None);
-            }
             Cfg::Constraint(_) => Pose::Ends(None, None),
         };
+        if let Some(old_deps) = pose_deps_rev.remove(&r) {
+            for dep in old_deps {
+                if let Some(set) = pose_deps.get_mut(&dep) {
+                    set.remove(&r);
+                    if set.is_empty() {
+                        pose_deps.remove(&dep);
+                    }
+                }
+            }
+        }
+        let mut rev = Vec::with_capacity(deps.len());
         for dep in deps {
             // (a set: thousands of Beams' Attachments can share one part,
             // and a list scanned per pose was quadratic in them)
-            pose_deps.entry(dep).or_default().insert(r);
+            if pose_deps.entry(dep).or_default().insert(r) {
+                rev.push(dep);
+            }
+        }
+        if !rev.is_empty() {
+            pose_deps_rev.insert(r, rev);
         }
         poses.insert(r, pose);
         pose
@@ -3153,7 +2504,7 @@ impl Effects {
         if let doc::Marks::Some(marks) = marks {
             if self.doc_id == d.id {
                 let ws = d.workspace();
-                let mut removed = false;
+                let mut removed = Vec::new();
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
@@ -3165,14 +2516,11 @@ impl Effects {
                                 if keep && self.set.insert(r) {
                                     self.list.push(r);
                                 } else if !keep && self.set.remove(&r) {
-                                    removed = true;
+                                    removed.push(r);
                                 }
                             }
                         }
-                        doc::Mark::Prop(r, key) => {
-                            if key.as_str() == "Transform" {
-                                continue;
-                            }
+                        doc::Mark::Prop(r, _) => {
                             self.unpose(r);
                             if self.set.contains(&r) {
                                 self.cfg.remove(&r);
@@ -3180,21 +2528,21 @@ impl Effects {
                         }
                     }
                 }
-                if removed {
+                if !removed.is_empty() {
+                    for &r in &removed {
+                        if self.set.contains(&r) {
+                            continue;
+                        }
+                        self.kept.remove(&r);
+                        self.emitters.remove(&r);
+                        self.sparkles_extra.remove(&r);
+                        self.trails.remove(&r);
+                        self.poses.remove(&r);
+                        self.beam_phase.remove(&r);
+                        self.remove_pose_deps(r);
+                    }
                     let set = &self.set;
-                    self.kept.retain(|r, _| set.contains(r));
                     self.list.retain(|r| set.contains(r));
-                    self.emitters.retain(|r, _| set.contains(r));
-                    self.sparkles_extra.retain(|r, _| set.contains(r));
-                    self.forcefield_states.retain(|r, _| set.contains(r));
-                    self.trails.retain(|r, _| set.contains(r));
-                    self.poses.retain(|r, _| set.contains(r));
-                    self.beam_phase.retain(|r, _| set.contains(r));
-                    self.fired_explosions.retain(|r| d.exists(*r));
-                    self.pose_deps.retain(|_, l| {
-                        l.retain(|r| set.contains(r));
-                        !l.is_empty()
-                    });
                 }
                 return;
             }
@@ -3214,12 +2562,10 @@ impl Effects {
         self.cfg.clear();
         self.poses.clear();
         self.pose_deps.clear();
+        self.pose_deps_rev.clear();
         self.kept.clear();
         self.emitters.clear();
         self.sparkles_extra.clear();
-        self.forcefield_states.clear();
-        self.fired_explosions.clear();
-        self.explosion_bursts.clear();
         self.trails.clear();
     }
 
@@ -3237,10 +2583,9 @@ impl Effects {
         self.time += dt as f64;
         let now = self.time;
 
-        // Scripts' Emit / Clear / FastForward for this document (and, on the
-        // client in Play, the server's for their client copies).
+        // Scripts' Emit / Clear for this document (and, on the client in
+        // Play, the server's for their client copies).
         let mut emits: FxHashMap<Ref, u32> = FxHashMap::default();
-        let mut fast_forwards: FxHashMap<Ref, u32> = FxHashMap::default();
         if let Ok(mut q) = REQUESTS.lock() {
             q.retain(|(id, r, req)| {
                 let r = if *id == d.id {
@@ -3255,10 +2600,6 @@ impl Effects {
                 let r = &r;
                 match req {
                     Req::Emit(n) => *emits.entry(*r).or_default() += n,
-                    Req::FastForward(frames) => {
-                        let e = fast_forwards.entry(*r).or_default();
-                        *e = e.saturating_add(*frames).min(mech::FX_FAST_FORWARD_MAX_FRAMES);
-                    }
                     Req::Clear => {
                         if let Some(s) = self.emitters.get_mut(r) {
                             s.particles.clear();
@@ -3266,17 +2607,11 @@ impl Effects {
                         if let Some(s) = self.sparkles_extra.get_mut(r) {
                             s.particles.clear();
                         }
-                        if let Some(states) = self.forcefield_states.get_mut(r) {
-                            for s in states {
-                                s.particles.clear();
-                            }
-                        }
                         // Trail:Clear (domains/world_misc.rs).
                         if let Some(t) = self.trails.get_mut(r) {
                             t.points.clear();
                         }
                         emits.remove(r);
-                        fast_forwards.remove(r);
                     }
                     Req::Offset(o) => {
                         self.beam_phase.insert(*r, (*o, now));
@@ -3318,10 +2653,9 @@ impl Effects {
         let (mut t_trail, mut t_con) = (0.0f64, 0.0f64);
         let _l = rustudio_core::bench::scope("fx_loop");
         let (mut n_beams, mut n_kept) = (0u64, 0u64);
-        // Emitters nearest first get the particle budget (stable order tie-break).
-        let mut emitters: Vec<(f32, usize, Ref, Xform, Vec3)> = Vec::new();
+        // Emitters nearest first get the particle budget.
+        let mut emitters: Vec<(f32, u32, Ref, Xform, Vec3)> = Vec::new();
         let fixed_clock = rustudio_core::sim_clock::on();
-        let studio_forcefield = crate::forcefield::style() == crate::forcefield::ForceFieldStyle::Studio;
         for (index, &r) in self.list.iter().enumerate() {
             // Serialized instances receive new random Ref values on load.
             // Their traversal order gives fixed-step captures repeatable streams.
@@ -3336,26 +2670,22 @@ impl Effects {
             let cfg = self.cfg.entry(r).or_insert_with(|| {
                 match d.class_of(r).as_deref() {
                     Some("ParticleEmitter") => Cfg::Emitter(Box::new(emitter_cfg(d, r))),
-                    Some("Fire") => Cfg::Fire(Box::new(fire_cfgs(d, r))),
-                    Some("Smoke") => Cfg::Emitter(Box::new(smoke_cfg(d, r))),
                     Some("Sparkles") => Cfg::Sparkles(Box::new(sparkles_cfgs(d, r))),
-                    Some("ForceField") => Cfg::ForceField(Box::new(forcefield_cfgs(d, r))),
-                    Some("Explosion") => Cfg::Explosion(Box::new(explosion_cfgs(d, r))),
+                    Some("Fire") => Cfg::Emitter(Box::new(fire_cfg(d, r))),
+                    Some("Smoke") => Cfg::Emitter(Box::new(smoke_cfg(d, r))),
                     Some("Beam") => Cfg::Beam(Box::new(beam_cfg(d, r))),
-                    Some("RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint") => Cfg::Constraint(r),
+                    Some("RopeConstraint" | "RodConstraint" | "SpringConstraint") => Cfg::Constraint(r),
                     _ => Cfg::Trail(Box::new(trail_cfg(d, r))),
                 }
             });
             let t1 = rustudio_core::bench::now();
             t_cfg += t1 - t0;
-            let pose = Self::pose(&mut self.poses, &mut self.pose_deps, d, r, cfg);
+            let pose = Self::pose(&mut self.poses, &mut self.pose_deps, &mut self.pose_deps_rev, d, r, cfg);
             t_pose += rustudio_core::bench::now() - t1;
             match cfg {
                 Cfg::Constraint(r) => {
                     let t0 = rustudio_core::bench::now();
-                    if let Some(mut dr) = constraints::draw(d, *r, &view) {
-                        dr.source = *r;
-                        dr.order = index * 4;
+                    if let Some(dr) = constraints::draw(d, *r, &view) {
                         if dr.dist < mech::FX_MAX_DIST { draws.push(dr); }
                     }
                     t_con += rustudio_core::bench::now() - t0;
@@ -3371,20 +2701,16 @@ impl Effects {
                         }
                         continue;
                     }
-                    let ff = fast_forwards.remove(&r).unwrap_or(0);
                     let st = self.emitters.entry(r).or_insert_with(new_emitter);
                     let t0 = rustudio_core::bench::now();
-                    if ff > 0 {
-                        st.fast_forward(c, r, &xf, size, ff, moving, wind);
-                    }
                     st.step(c, r, &xf, size, dt, emits.remove(&r).unwrap_or(0), moving, wind);
                     t_sim += rustudio_core::bench::now() - t0;
                     if !st.particles.is_empty() {
                         live = true;
-                        emitters.push((dist, index, r, xf, size));
+                        emitters.push((dist, index as u32, r, xf, size));
                     }
                 }
-                Cfg::Sparkles(pair) | Cfg::Fire(pair) => {
+                Cfg::Sparkles(pair) => {
                     let Pose::Host(Some((xf, size)), moving) = pose else { continue };
                     let dist = (xf.pos - view.pos).length() - size.length() * 0.5;
                     if dist > mech::FX_MAX_DIST {
@@ -3399,92 +2725,15 @@ impl Effects {
                         continue;
                     }
                     let emit = emits.remove(&r).unwrap_or(0);
-                    let ff = fast_forwards.remove(&r).unwrap_or(0);
                     let st1 = self.emitters.entry(r).or_insert_with(new_emitter);
-                    let st2 = self.sparkles_extra.entry(r).or_insert_with(|| EmitterState {
-                        rng: fixed_clock.then(|| Rng::seeded((index, 1usize))),
-                        ..Default::default()
-                    });
+                    let st2 = self.sparkles_extra.entry(r).or_insert_with(new_emitter);
                     let t0 = rustudio_core::bench::now();
-                    if ff > 0 {
-                        st1.fast_forward(&pair[0], r, &xf, size, ff, moving, wind);
-                        st2.fast_forward(&pair[1], r, &xf, size, ff, moving, wind);
-                    }
                     st1.step(&pair[0], r, &xf, size, dt, emit, moving, wind);
                     st2.step(&pair[1], r, &xf, size, dt, 0, moving, wind);
                     t_sim += rustudio_core::bench::now() - t0;
                     if !st1.particles.is_empty() || !st2.particles.is_empty() {
                         live = true;
-                        emitters.push((dist, index, r, xf, size));
-                    }
-                }
-                Cfg::ForceField(layers) => {
-                    if !studio_forcefield || !layers[0].enabled {
-                        if let Some(states) = self.forcefield_states.get_mut(&r) {
-                            for s in states {
-                                s.particles.clear();
-                                s.carry = 0.0;
-                                s.last = None;
-                            }
-                        }
-                        continue;
-                    }
-                    let Pose::Host(Some((xf, size)), moving) = pose else { continue };
-                    let dist = (xf.pos - view.pos).length() - size.length() * 0.5;
-                    if dist > mech::FX_MAX_DIST {
-                        if let Some(states) = self.forcefield_states.get_mut(&r) {
-                            for s in states {
-                                s.particles.clear();
-                                s.carry = 0.0;
-                                s.last = None;
-                            }
-                        }
-                        continue;
-                    }
-                    let states = self.forcefield_states.entry(r).or_insert_with(|| {
-                        std::array::from_fn(|layer| EmitterState {
-                            rng: fixed_clock.then(|| Rng::seeded((index, layer))),
-                            ..Default::default()
-                        })
-                    });
-                    let t0 = rustudio_core::bench::now();
-                    let mut any = false;
-                    for (c, st) in layers.iter().zip(states.iter_mut()) {
-                        let layer_xf = Xform { pos: xf.pos + xf.rot * c.local_offset, rot: xf.rot };
-                        st.step(c, r, &layer_xf, size, dt, 0, moving, wind);
-                        any |= !st.particles.is_empty();
-                    }
-                    t_sim += rustudio_core::bench::now() - t0;
-                    // Keep repainting while a visible Studio ForceField is active
-                    // so the very first frame warms up and emits immediately.
-                    live = true;
-                    if any {
-                        emitters.push((dist, index, r, xf, size));
-                    }
-                }
-                Cfg::Explosion(data) => {
-                    let (ref layers, xf, radius, visible) = **data;
-                    if let Some((active_layers, _, active_xf)) = self.explosion_bursts.get_mut(&r) {
-                        // Live updates to TimeScale / LocalTransparencyModifier / Position
-                        // while the Explosion instance is still in Workspace.
-                        *active_xf = xf;
-                        for (dst, src) in active_layers.iter_mut().zip(layers.iter()) {
-                            dst.time_scale = src.time_scale;
-                            dst.look.alpha = src.look.alpha;
-                        }
-                    } else if visible && self.fired_explosions.insert(r) {
-                        let dist = (xf.pos - view.pos).length() - radius;
-                        if dist <= mech::FX_MAX_DIST {
-                            let mut states: [EmitterState; 5] = std::array::from_fn(|layer| EmitterState {
-                                rng: fixed_clock.then(|| Rng::seeded((index, layer + 100))),
-                                ..Default::default()
-                            });
-                            for ((c, st), emit_n) in layers.iter().zip(states.iter_mut()).zip(EXPLOSION_BURST_COUNTS) {
-                                st.step(c, r, &xf, Vec3::ZERO, 0.0, emit_n, None, wind);
-                            }
-                            self.explosion_bursts.insert(r, (layers.clone(), states, xf));
-                            live = true;
-                        }
+                        emitters.push((dist, index as u32, r, xf, size));
                     }
                 }
                 Cfg::Beam(c) => {
@@ -3526,7 +2775,7 @@ impl Effects {
                         }
                         t_strip += rustudio_core::bench::now() - t0;
                         if far < mech::FX_MAX_DIST {
-                            draws.push(Draw { dist: far, order: index * 4, texture: tex.0, wrap: tex.1, source: r, geom: Geom::Kept(r) });
+                            draws.push(Draw { dist: far, texture: tex.0, wrap: tex.1, geom: Geom::Kept(r) });
                         }
                         continue;
                     }
@@ -3539,9 +2788,7 @@ impl Effects {
                         }
                     }
                     t_strip += rustudio_core::bench::now() - t0;
-                    if let Some(mut dr) = dr {
-                        dr.source = r;
-                        dr.order = index * 4;
+                    if let Some(dr) = dr {
                         if dr.dist < mech::FX_MAX_DIST {
                             draws.push(dr);
                         }
@@ -3559,9 +2806,7 @@ impl Effects {
                         live = true;
                     }
                     let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                    if let Some(mut dr) = st.draw(c, Some((x0.pos, x1.pos)), &view, now, tex) {
-                        dr.source = r;
-                        dr.order = index * 4;
+                    if let Some(dr) = st.draw(c, Some((x0.pos, x1.pos)), &view, now, tex) {
                         if dr.dist < mech::FX_MAX_DIST {
                             draws.push(dr);
                         }
@@ -3580,27 +2825,7 @@ impl Effects {
         rustudio_core::bench::add("fx_beams", t_strip, n_beams);
         rustudio_core::bench::add("fx_beams_kept", 0.0, n_kept);
         let _pd = rustudio_core::bench::scope("fx_pdraw");
-        // Step active 5-layer Explosion particle bursts before Pass 1 so all
-        // particle emitters share one frame-wide screen-area overdraw budget.
-        if !self.explosion_bursts.is_empty() {
-            let mut done = Vec::new();
-            for (&r, (layers, states, xf)) in self.explosion_bursts.iter_mut() {
-                let mut any = false;
-                for (c, st) in layers.iter().zip(states.iter_mut()) {
-                    st.step(c, r, xf, Vec3::ZERO, dt, 0, None, wind);
-                    any |= !st.particles.is_empty();
-                }
-                if any {
-                    live = true;
-                } else {
-                    done.push(r);
-                }
-            }
-            for r in done {
-                self.explosion_bursts.remove(&r);
-            }
-        }
-        emitters.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        emitters.sort_by(|a, b| a.0.total_cmp(&b.0));
         let particle_budget = f.quality.map_or(mech::FX_PARTICLES_MAX, |profile| profile.particle_budget());
         let overdraw_budget = if view.check {
             f32::INFINITY
@@ -3612,29 +2837,21 @@ impl Effects {
                 )
             })
         };
-
         enum BatchKind {
             Emitter(Ref),
-            Pair(Ref, usize),
-            ForceField(Ref, usize),
-            Explosion(Ref, usize),
+            Sparkles(Ref, usize),
         }
         struct PreparedBatch {
             kind: BatchKind,
-            source: Ref,
-            order: usize,
+            emitter_seq: u32,
             xf: Xform,
             tex: (TextureId, bool),
             prep: PreparedEmitter,
         }
-
-        // Pass 1: frustum-cull every live particle and compute its clamped
-        // screen-space area so we can bound total frame overdraw fairly across
-        // all emitters without starving sparks or small distant particles.
         self.cands.clear();
-        let mut batches: Vec<PreparedBatch> = Vec::with_capacity(emitters.len() + self.explosion_bursts.len() * 5);
+        let mut batches: Vec<PreparedBatch> = Vec::with_capacity(emitters.len());
         let mut total_area = 0.0f32;
-        for (_, index, r, xf, _) in emitters {
+        for (_, emitter_idx, r, xf, _) in emitters {
             match self.cfg.get(&r) {
                 Some(Cfg::Emitter(c)) => {
                     let Some(st) = self.emitters.get(&r) else { continue };
@@ -3642,21 +2859,20 @@ impl Effects {
                     if c.texture.is_none() {
                         continue;
                     }
-                    let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
+                    let Some(tex) = particle_texture_id(&c.texture, c.sparkles, &mut texture) else { continue };
                     if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
                         total_area += prep.area_sum;
                         batches.push(PreparedBatch {
                             kind: BatchKind::Emitter(r),
-                            source: r,
-                            order: index * 4,
+                            emitter_seq: emitter_idx * 2,
                             xf,
                             tex,
                             prep,
                         });
                     }
                 }
-                Some(Cfg::Sparkles(pair) | Cfg::Fire(pair)) => {
-                    for (sub, (c, st)) in [
+                Some(Cfg::Sparkles(pair)) => {
+                    for (sub_idx, (c, st)) in [
                         (&pair[0], self.emitters.get(&r)),
                         (&pair[1], self.sparkles_extra.get(&r)),
                     ]
@@ -3668,36 +2884,13 @@ impl Effects {
                             continue;
                         }
                         n_particles += st.particles.len();
-                        let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
+                        let Some(tex) = particle_texture_id(&c.texture, c.sparkles, &mut texture) else { continue };
                         if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
                             total_area += prep.area_sum;
                             batches.push(PreparedBatch {
-                                kind: BatchKind::Pair(r, sub),
-                                source: r,
-                                order: index * 4 + sub,
+                                kind: BatchKind::Sparkles(r, sub_idx),
+                                emitter_seq: emitter_idx * 2 + sub_idx as u32,
                                 xf,
-                                tex,
-                                prep,
-                            });
-                        }
-                    }
-                }
-                Some(Cfg::ForceField(layers)) => {
-                    let Some(states) = self.forcefield_states.get(&r) else { continue };
-                    for (sub, (c, st)) in layers.iter().zip(states.iter()).enumerate() {
-                        if st.particles.is_empty() || c.texture.is_none() {
-                            continue;
-                        }
-                        n_particles += st.particles.len();
-                        let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                        let layer_xf = Xform { pos: xf.pos + xf.rot * c.local_offset, rot: xf.rot };
-                        if let Some(prep) = particles_prepare(c, st, &layer_xf, &view, &mut self.cands) {
-                            total_area += prep.area_sum;
-                            batches.push(PreparedBatch {
-                                kind: BatchKind::ForceField(r, sub),
-                                source: r,
-                                order: index * 4 + sub,
-                                xf: layer_xf,
                                 tex,
                                 prep,
                             });
@@ -3707,40 +2900,13 @@ impl Effects {
                 _ => continue,
             }
         }
-        if !self.explosion_bursts.is_empty() {
-            let base_order = self.list.len().saturating_mul(4) + 1024;
-            for (b_idx, (&r, (layers, states, xf))) in self.explosion_bursts.iter().enumerate() {
-                for (sub, (c, st)) in layers.iter().zip(states.iter()).enumerate() {
-                    if st.particles.is_empty() {
-                        continue;
-                    }
-                    n_particles += st.particles.len();
-                    let tex = texture_id(&c.texture, &mut texture)
-                        .unwrap_or((TextureId::default(), false));
-                    if let Some(prep) = particles_prepare(c, st, xf, &view, &mut self.cands) {
-                        total_area += prep.area_sum;
-                        batches.push(PreparedBatch {
-                            kind: BatchKind::Explosion(r, sub),
-                            source: r,
-                            order: base_order + b_idx * 5 + sub,
-                            xf: *xf,
-                            tex,
-                            prep,
-                        });
-                    }
-                }
-            }
-        }
-
         let lambda = if total_area > overdraw_budget {
             solve_overdraw_lambda(&self.cands, overdraw_budget)
         } else {
             f32::INFINITY
         };
-
-        // Pass 2: throttle large close-up particles before sorting, then emit
-        // GPU instances within `particle_budget`.
         let mut budget = particle_budget;
+        let mut sorted_particles: Vec<SortedParticle> = Vec::new();
         for batch in batches {
             let (c, st) = match batch.kind {
                 BatchKind::Emitter(r) => {
@@ -3748,42 +2914,31 @@ impl Effects {
                     let Some(st) = self.emitters.get(&r) else { continue };
                     (c.as_ref(), st)
                 }
-                BatchKind::Pair(r, sub) => {
-                    let Some(Cfg::Sparkles(pair) | Cfg::Fire(pair)) = self.cfg.get(&r) else { continue };
-                    let st = if sub == 0 { self.emitters.get(&r) } else { self.sparkles_extra.get(&r) };
+                BatchKind::Sparkles(r, sub_idx) => {
+                    let Some(Cfg::Sparkles(pair)) = self.cfg.get(&r) else { continue };
+                    let st = if sub_idx == 0 { self.emitters.get(&r) } else { self.sparkles_extra.get(&r) };
                     let Some(st) = st else { continue };
-                    (&pair[sub], st)
-                }
-                BatchKind::ForceField(r, sub) => {
-                    let Some(Cfg::ForceField(layers)) = self.cfg.get(&r) else { continue };
-                    let Some(states) = self.forcefield_states.get(&r) else { continue };
-                    (&layers[sub], &states[sub])
-                }
-                BatchKind::Explosion(r, sub) => {
-                    let Some((layers, states, _)) = self.explosion_bursts.get(&r) else { continue };
-                    (&layers[sub], &states[sub])
+                    (&pair[sub_idx], st)
                 }
             };
             let slice = &mut self.cands[batch.prep.start..batch.prep.end];
-            if let Some(mut dr) = particles_build(
+            particles_collect(
                 c,
                 st,
                 &batch.xf,
                 &view,
                 batch.tex,
+                batch.emitter_seq,
                 slice,
                 batch.prep.lo,
                 batch.prep.hi,
                 lambda,
                 &mut budget,
-            ) {
-                dr.source = batch.source;
-                dr.order = batch.order;
-                draws.push(dr);
-            }
+                &mut sorted_particles,
+            );
         }
         rustudio_core::bench::add("fx_particles", 0.0, n_particles as u64);
-        if std::env::var_os("RUSTUDIO_FX_TRACE").is_some() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
+        if fx_trace() && (now / 5.0).floor() != ((now - dt as f64) / 5.0).floor() {
             eprintln!(
                 "[fx] sim_seconds={now:.2} live={n_particles} submitted={} overdraw={total_area:.1}/{overdraw_budget:.1} sim={:.3}",
                 particle_budget - budget,
@@ -3793,10 +2948,15 @@ impl Effects {
 
         drop(_pd);
         let _push = rustudio_core::bench::scope("fx_push");
-        // Far to near, so nearer effects blend over farther ones; ties break
-        // deterministically by document traversal order so co-located emitters
-        // with equal ZOffset never flicker.
-        draws.sort_by(|a, b| b.dist.total_cmp(&a.dist).then_with(|| a.order.cmp(&b.order)));
+        // Far to near across all strips and particles, with deterministic tie-breakers
+        // so overlapping Fire / Smoke / ParticleEmitter / Sparkles never swap order.
+        draws.sort_by(|a, b| b.dist.total_cmp(&a.dist));
+        sorted_particles.sort_unstable_by(|a, b| {
+            b.sort_depth
+                .total_cmp(&a.sort_depth)
+                .then_with(|| a.emitter_seq.cmp(&b.emitter_seq))
+                .then_with(|| a.seed.cmp(&b.seed))
+        });
         let out = &mut self.out;
         out.clear();
         out.glass_idx = view.glass_idx.take();
@@ -3815,28 +2975,48 @@ impl Effects {
         out.cam_back = [-view.forward.x, -view.forward.y, -view.forward.z, 0.0];
         let l = f.light;
         out.light = [l.ambient, l.outdoor, l.sun, l.env].map(|v| [v.x, v.y, v.z, 0.0]);
-        for dr in draws {
-            let p0 = out.particles.len();
-            let i0 = out.indices.len() as u32;
-            match dr.geom {
-                Geom::Strip(v, i) => out.push_strip(dr.texture, dr.wrap, &v, &i),
-                Geom::Particles(p) => out.push_particles(dr.texture, &p),
-                Geom::Sparkles(p) => out.push_sparkles(dr.texture, &p),
-                Geom::CurveAdd(p) => out.push_curve_add(dr.texture, &p),
-                Geom::CurveCrazy(p) => out.push_curve_crazy(dr.texture, &p),
-                Geom::CurveModulate(p) => out.push_curve_modulate(dr.texture, &p),
-                Geom::Kept(r) => {
-                    if let Some(k) = self.kept.get(&r) {
-                        out.push_strip(dr.texture, dr.wrap, &k.vertices, &k.indices);
+        let mut di = 0usize;
+        let mut pi = 0usize;
+        let mut run: Vec<FxParticle> = Vec::new();
+        while di < draws.len() || pi < sorted_particles.len() {
+            let take_strip = match (draws.get(di), sorted_particles.get(pi)) {
+                (Some(d), Some(p)) => d.dist.total_cmp(&p.sort_depth).is_ge(),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_strip {
+                let dr = &draws[di];
+                match &dr.geom {
+                    Geom::Strip(v, i) => out.push_strip(dr.texture, dr.wrap, v, i),
+                    Geom::Kept(r) => {
+                        if let Some(k) = self.kept.get(r) {
+                            out.push_strip(dr.texture, dr.wrap, &k.vertices, &k.indices);
+                        }
                     }
                 }
-            }
-            if out.particles.len() > p0 {
-                out.particle_sources.resize(out.particles.len(), dr.source);
-            }
-            let i1 = out.indices.len() as u32;
-            if i1 > i0 && dr.source.is_some() {
-                out.strip_sources.push((dr.source, i0, i1));
+                di += 1;
+            } else {
+                let next_strip_dist = draws.get(di).map(|d| d.dist);
+                let first = &sorted_particles[pi];
+                let kind = first.kind;
+                let texture = first.texture;
+                run.clear();
+                while pi < sorted_particles.len() {
+                    let p = &sorted_particles[pi];
+                    if next_strip_dist.is_some_and(|sd| sd.total_cmp(&p.sort_depth).is_ge())
+                        || p.kind != kind
+                        || p.texture != texture
+                    {
+                        break;
+                    }
+                    run.push(p.particle);
+                    pi += 1;
+                }
+                match kind {
+                    FxKind::Sparkles => out.push_sparkles(texture, &run),
+                    FxKind::Particles | FxKind::Strip => out.push_particles(texture, &run),
+                }
             }
         }
         self.fresh = true;
@@ -3942,10 +3122,9 @@ mod tests {
         for _ in 0..10 {
             st.step(&c, Ref::new(), &xf, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
         }
-        // The first one: born at age 0 on step 1 (Studio birth-frame skip),
-        // then integrated for 10 steps (1.0 s old), its speed halved per second.
+        // The first one: 1.1 s old, its speed halved per second.
         let p = &st.particles[0];
-        assert!((p.vel.length() - 4.0 * 0.5f32.powf(1.0)).abs() < 1e-3);
+        assert!((p.vel.length() - 4.0 * 0.5f32.powf(1.1)).abs() < 1e-3);
         assert_eq!(st.particles.len(), 11);
         // Emit adds at once; past the lifetime they go.
         st.step(&c, Ref::new(), &xf, Vec3::ZERO, 0.0, 5, None, Vec3::ZERO);
@@ -4121,9 +3300,21 @@ mod tests {
         assert!((many.transmit(cam, Vec3::new(0.5, 0.0, -10.0)) - 0.4f32.powi(9)).abs() < 1e-5);
         let set = GlassSet::new(list, vp, cam);
         assert!((set.transmit(cam, Vec3::new(0.5, 0.0, -10.0)) - 0.4).abs() < 1e-5);
-        // Beside it, or in front of it: untouched.
+        // Beside it, or in front of it: untouched (the wide pane's bounding
+        // sphere overlaps z = -3 so it remains a candidate, while the OBB hit
+        // test leaves particles in front of the plane untouched).
         assert_eq!(set.transmit(cam, Vec3::new(9.0, 0.0, -10.0)), 1.0);
-        assert!(glass_between(&all, cam, Vec3::new(0.0, 0.0, -3.0), 1.0, None).is_empty());
+        assert_eq!(set.transmit(cam, Vec3::new(0.0, 0.0, -3.0)), 1.0);
+        let far_pane = Glass {
+            xf: Xform { pos: Vec3::new(0.0, 0.0, -20.0), rot: Mat3::IDENTITY },
+            half: Vec3::new(1.0, 1.0, 0.1),
+            alpha: 0.6,
+            centre: Vec3::new(0.0, 0.0, -20.0),
+            radius: 1.5,
+            dist: 20.0,
+            part: Ref::new(),
+        };
+        assert!(glass_between(&[far_pane], cam, Vec3::new(0.0, 0.0, -3.0), 1.0, None).is_empty());
     }
 
     #[test]
@@ -4218,148 +3409,6 @@ mod tests {
         assert!(mech::FX_PARTICLES_MAX >= st.particles.len() * 4);
     }
 
-    #[test]
-    fn physics_integration_uses_pre_drag_velocity_and_half_accel_dt2() {
-        // Studio `integrateParticles`: position advances by
-        // `v * dt + 0.5 * a * dt^2` before drag damps `v + a * dt`.
-        let mut c = emitter_test_cfg();
-        c.speed = (10.0, 10.0);
-        c.accel = Vec3::new(0.0, -4.0, 0.0);
-        c.drag = 4.0;
-        c.life = (5.0, 5.0);
-        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let mut st = EmitterState::default();
-        st.step(&c, Ref::new(), &xf, Vec3::ZERO, 0.0, 1, None, Vec3::ZERO);
-        assert_eq!(st.particles[0].pos, Vec3::ZERO);
-        assert!((st.particles[0].vel - Vec3::new(0.0, 10.0, 0.0)).length() < 1e-5);
-        let dt = 0.25;
-        st.step(&c, Ref::new(), &xf, Vec3::ZERO, dt, 0, None, Vec3::ZERO);
-        let p = &st.particles[0];
-        let expected_y = 10.0 * dt + 0.5 * (-4.0) * dt * dt;
-        let expected_vy = (10.0 + (-4.0) * dt) * 0.5f32.powf(4.0 * dt);
-        assert!((p.pos.y - expected_y).abs() < 1e-5, "pos.y={} expected={}", p.pos.y, expected_y);
-        assert!((p.vel.y - expected_vy).abs() < 1e-5, "vel.y={} expected={}", p.vel.y, expected_vy);
-    }
-
-    #[test]
-    fn velocity_perpendicular_and_facing_emitter_follow_studio_shader() {
-        let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let light = SceneLight::default();
-        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
-        let rot = Mat3::from_rotation_z(0.6) * Mat3::from_rotation_x(0.4);
-        let xf = Xform { pos: Vec3::ZERO, rot };
-        let tex = (TextureId::User(1), true);
-
-        // VelocityPerpendicular (3): emitting along emitter +Y -> ay = emitZ, ax = emitX.
-        let mut c = emitter_test_cfg();
-        c.orientation = 3;
-        c.size = Seq(vec![(0.0, 2.0, 0.0)]);
-        let mut st = EmitterState::default();
-        st.particles.push(Particle {
-            pos: Vec3::ZERO,
-            vel: rot.y_axis * 5.0,
-            age: 0.1,
-            life: 1.0,
-            rot: 0.0,
-            spin: 0.0,
-            env: [0.0; 3],
-            frame0: 0.0,
-            fps: 1.0,
-            seed: 1,
-        });
-        let mut budget = 10;
-        let dr = particles_draw(&c, &st, &xf, &view, tex, &mut budget).unwrap();
-        let Geom::Particles(ps) = dr.geom else { panic!("expected Particles") };
-        let e1 = Vec3::from(ps[0].e1).normalize();
-        let e2 = Vec3::from(ps[0].e2).normalize();
-        assert!((e1 - rot.x_axis).length() < 1e-4, "ax={e1:?} expected {:?}", rot.x_axis);
-        assert!((e2 - rot.z_axis).length() < 1e-4, "ay={e2:?} expected {:?}", rot.z_axis);
-
-        // Degenerate case: velocity parallel to emitX -> falls back to projected emitY.
-        st.particles[0].vel = rot.x_axis * 5.0;
-        let mut budget = 10;
-        let dr = particles_draw(&c, &st, &xf, &view, tex, &mut budget).unwrap();
-        let Geom::Particles(ps) = dr.geom else { panic!("expected Particles") };
-        let e1 = Vec3::from(ps[0].e1).normalize();
-        let e2 = Vec3::from(ps[0].e2).normalize();
-        assert!((e2 - rot.y_axis).length() < 1e-4, "fallback ay={e2:?} expected {:?}", rot.y_axis);
-        assert!((e1 - rot.z_axis).length() < 1e-4, "fallback ax={e1:?} expected {:?}", rot.z_axis);
-
-        // FacingEmitter (4): ax = emitX, ay = emitY regardless of velocity.
-        c.orientation = 4;
-        st.particles[0].vel = Vec3::ZERO;
-        let mut budget = 10;
-        let dr = particles_draw(&c, &st, &xf, &view, tex, &mut budget).unwrap();
-        let Geom::Particles(ps) = dr.geom else { panic!("expected Particles") };
-        let e1 = Vec3::from(ps[0].e1).normalize();
-        let e2 = Vec3::from(ps[0].e2).normalize();
-        assert!((e1 - rot.x_axis).length() < 1e-4, "facing ax={e1:?} expected {:?}", rot.x_axis);
-        assert!((e2 - rot.y_axis).length() < 1e-4, "facing ay={e2:?} expected {:?}", rot.y_axis);
-    }
-
-    #[test]
-    fn flipbook_oneshot_pingpong_and_random_match_studio() {
-        let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let light = SceneLight::default();
-        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
-        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let tex = (TextureId::User(1), true);
-        let sample = |c: &EmitterCfg, age: f32, frame0: f32| -> (u32, u32, f32) {
-            let mut st = EmitterState::default();
-            st.particles.push(Particle {
-                pos: Vec3::ZERO,
-                vel: Vec3::ZERO,
-                age,
-                life: 1.0,
-                rot: 0.0,
-                spin: 0.0,
-                env: [0.0; 3],
-                frame0,
-                fps: 4.0,
-                seed: 42,
-            });
-            let mut budget = 10;
-            let dr = particles_draw(c, &st, &xf, &view, tex, &mut budget).unwrap();
-            let Geom::Particles(ps) = dr.geom else { panic!("expected Particles") };
-            let f0 = (ps[0].uv0[0] * c.grid.0 as f32).round() as u32
-                + (ps[0].uv0[1] * c.grid.1 as f32).round() as u32 * c.grid.0;
-            let f1 = (ps[0].uv1[0] * c.grid.0 as f32).round() as u32
-                + (ps[0].uv1[1] * c.grid.1 as f32).round() as u32 * c.grid.0;
-            (f0, f1, ps[0].blend)
-        };
-
-        // OneShot (blend=false) on Grid4x4: last frame (15) starts at t = 15/16 = 0.9375.
-        let mut c = emitter_test_cfg();
-        c.grid = (4, 4);
-        c.flip_mode = 1;
-        c.flip_blend = false;
-        assert_eq!(sample(&c, 0.95, 0.0), (15, 15, 0.0));
-        assert_eq!(sample(&c, 0.5, 0.0), (8, 8, 0.0));
-        // FlipbookStartRandom = frame0 = 8 -> t = 0.5 maps to 8 + (16 - 8) * 0.5 = 12.
-        assert_eq!(sample(&c, 0.5, 8.0), (12, 12, 0.0));
-
-        // OneShot (blend=true) on Grid4x4 (calibration i): t = 0.5 -> 7 -> 8 at 0.5.
-        c.flip_blend = true;
-        let (f0, f1, b) = sample(&c, 0.5, 0.0);
-        assert_eq!((f0, f1), (7, 8));
-        assert!((b - 0.5).abs() < 1e-5);
-
-        // PingPong (blend=false) on Grid2x2 (4 frames, period 6): visits 0,1,2,3,2,1.
-        c.grid = (2, 2);
-        c.flip_mode = 2;
-        c.flip_blend = false;
-        let seq: Vec<u32> = (0..6).map(|k| sample(&c, (k as f32 + 0.5) / 4.0, 0.0).0).collect();
-        assert_eq!(seq, vec![0, 1, 2, 3, 2, 1]);
-
-        // Random (blend=true): produces non-zero blend fraction between hashed frames.
-        c.flip_mode = 3;
-        c.flip_blend = true;
-        let (_, _, b) = sample(&c, 0.123, 0.0);
-        assert!(b > 0.0 && b < 1.0, "expected fractional blend in Random mode, got {b}");
-    }
-
     fn emitter_test_cfg() -> EmitterCfg {
         EmitterCfg {
             host: Host::None,
@@ -4374,16 +3423,12 @@ mod tests {
             inout: 0,
             partial: 1.0,
             accel: Vec3::ZERO,
-            local_accel: Vec3::ZERO,
-            world_accel: Vec3::ZERO,
             drag: 0.0,
             inherit: 0.0,
             locked: false,
             wind: false,
             time_scale: 1.0,
             size: Seq(vec![(0.0, 1.0, 0.0)]),
-            size_y: None,
-            size_growth: None,
             transparency: Seq(vec![(0.0, 0.0, 0.0)]),
             color: CSeq(vec![(0.0, Vec3::ONE)]),
             squash: Seq(vec![(0.0, 0.0, 0.0)]),
@@ -4397,11 +3442,8 @@ mod tests {
             flip_blend: false,
             orientation: 0,
             zoffset: 0.0,
-            shader: ParticleShader::Custom,
+            sparkles: false,
             modulate: Vec3::ONE,
-            spawn_box: None,
-            local_offset: Vec3::ZERO,
-            soft: false,
             look: Look { influence: 0.0, brightness: 1.0, emission: 0.0, alpha: 1.0 },
         }
     }
@@ -4458,7 +3500,7 @@ mod texture_tests {
                 .with_property("SparkleColor", rbx_dom_weak::types::Color3::new(1.0, 0.35, 0.7)),
         );
         let [e1, e2] = sparkles_cfgs(&d, sp);
-        assert!(e1.shader == ParticleShader::Sparkles && e2.shader == ParticleShader::Sparkles);
+        assert!(e1.sparkles && e2.sparkles);
         assert_eq!(e1.modulate, Vec3::new(1.0, 0.35, 0.7));
         assert!((e1.look.emission - 0.4).abs() < 1e-6);
         assert!((e1.size.at(0.0, 0.0) - 0.37).abs() < 1e-5);
@@ -4467,22 +3509,19 @@ mod texture_tests {
         assert!((e2.size.at(1.0, 0.0) - 0.44).abs() < 1e-5);
         assert_eq!(e1.rate, 30.0);
         assert_eq!(e1.drag, 0.2);
-        assert_eq!(e1.local_accel, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(e1.accel, Vec3::new(0.0, 1.0, 0.0));
         assert_eq!(e1.speed, (5.0, 5.0));
         assert_eq!(e1.spread, Vec2::new(100.0, 100.0));
         assert_eq!(e1.life, (1.3, 1.3));
         assert_eq!(e2.rate, 5.0);
         assert_eq!(e2.drag, 2.0);
-        assert_eq!(e2.local_accel, Vec3::ZERO);
+        assert_eq!(e2.accel, Vec3::ZERO);
         assert_eq!(e2.speed, (8.0, 8.0));
         assert_eq!(e2.spread, Vec2::new(150.0, 150.0));
         assert_eq!(e2.life, (1.7, 1.7));
 
-        // Fixed seeds: seeded from the Sparkles' Ref (random per run), about
-        // 2% of runs had no particle reach 4 studs (spread directions vary;
-        // median 5.5 over 2 000 seeds).
-        let mut st1 = EmitterState { rng: Some(Rng::seeded(1u32)), ..Default::default() };
-        let mut st2 = EmitterState { rng: Some(Rng::seeded(2u32)), ..Default::default() };
+        let mut st1 = EmitterState::default();
+        let mut st2 = EmitterState::default();
         let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
         for _ in 0..90 {
             st1.step(&e1, sp, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
@@ -4494,881 +3533,49 @@ mod texture_tests {
         assert!(max_y >= 4.0, "expected sparkles to rise >= 4 studs, got {max_y:.2}");
     }
 
-    static FORCEFIELD_STYLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct ForceFieldStyleGuard(crate::forcefield::ForceFieldStyle);
-    impl Drop for ForceFieldStyleGuard {
-        fn drop(&mut self) {
-            crate::forcefield::set_style(self.0);
-        }
-    }
-
-    fn cf_var(x: f32, y: f32, z: f32) -> Variant {
-        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
-        Variant::CFrame(CFrame::new(Vector3::new(x, y, z), Matrix3::identity()))
-    }
-
-    fn test_cam_looking_at(pos: Vec3, target: Vec3) -> Camera {
-        let mut cam = Camera::default();
-        cam.pos = pos;
-        let dir = (target - pos).normalize();
-        cam.yaw = (-dir.x).atan2(-dir.z);
-        cam.pitch = dir.y.clamp(-1.0, 1.0).asin();
-        cam
-    }
-
     #[test]
-    fn forcefield_studio_emitter_configs_and_visibility() {
+    fn fire_and_smoke_emit_and_simulate() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
-        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 4.0, 0.0)));
-        let ff = d.dom.insert(part, InstanceBuilder::new("ForceField"));
-
-        let [vortex, sparkle, glow] = forcefield_cfgs(&d, ff);
-        assert_eq!(vortex.texture.as_deref(), Some("rbxasset://textures/particles/forcefield_vortex_main.dds"));
-        assert_eq!(sparkle.texture.as_deref(), Some("rbxasset://textures/sparkle.png"));
-        assert_eq!(glow.texture.as_deref(), Some("rbxasset://textures/particles/forcefield_glow_main.dds"));
-        for layer in [&vortex, &sparkle, &glow] {
-            assert!(layer.enabled, "ForceField.Visible defaults to true");
-            assert!(layer.locked, "ForceField particle layers are LockedToPart");
-            assert!(layer.rate > 0.0);
-            assert!(layer.life.0 > 0.0 && layer.life.1 >= layer.life.0);
-            assert!(!layer.color.0.is_empty());
-            assert!(!layer.transparency.0.is_empty());
-            assert!(!layer.size.0.is_empty());
-        }
-        assert_eq!(vortex.shader, ParticleShader::CurveAdd);
-        assert_eq!(sparkle.shader, ParticleShader::CurveAdd);
-        assert_eq!(glow.shader, ParticleShader::CurveGlow);
-        assert!(vortex.size_y.is_some(), "vortex layer uses non-square screen-space height");
-        assert!((vortex.local_offset.y + 1.9).abs() < 1e-5);
-        assert!((glow.local_offset.y + 0.5).abs() < 1e-5);
-        assert!((glow.zoffset - 2.5).abs() < 1e-5);
-        assert!((glow.look.emission - 0.85).abs() < 1e-5);
-
-        // Visible = false disables all three layers.
-        let hidden = d.dom.insert(part, InstanceBuilder::new("ForceField").with_property("Visible", false));
-        let hidden_layers = forcefield_cfgs(&d, hidden);
-        assert!(hidden_layers.iter().all(|l| !l.enabled));
-    }
-
-    #[test]
-    fn forcefield_emits_for_basepart_and_character_model_at_world_pos() {
-        let _lock = FORCEFIELD_STYLE_LOCK.lock().unwrap();
-        let _guard = ForceFieldStyleGuard(crate::forcefield::style());
-        crate::forcefield::set_style(crate::forcefield::ForceFieldStyle::Studio);
-
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part_pos = Vec3::new(10.0, 4.0, -12.0);
-        let part = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_property("CFrame", cf_var(part_pos.x, part_pos.y, part_pos.z)),
-        );
-        let _ff_part = d.dom.insert(part, InstanceBuilder::new("ForceField"));
-
-        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
-        let hrp_pos = Vec3::new(-20.0, 3.0, -12.0);
-        let torso_pos = Vec3::new(-8.0, 5.0, -12.0);
-        d.dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("HumanoidRootPart")
-                .with_property("CFrame", cf_var(hrp_pos.x, hrp_pos.y, hrp_pos.z)),
-        );
-        let torso = d.dom.insert(
-            model,
-            InstanceBuilder::new("Part")
-                .with_name("Torso")
-                .with_property("CFrame", cf_var(torso_pos.x, torso_pos.y, torso_pos.z)),
-        );
-        let _ff_model = d.dom.insert(model, InstanceBuilder::new("ForceField"));
-
-        let cam = test_cam_looking_at(Vec3::new(1.0, 5.0, 12.0), Vec3::new(1.0, 4.5, -12.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_ids: FxHashMap<String, TextureId> = FxHashMap::default();
-        let mut next_tex = 1u64;
-
-        for _ in 0..30 {
-            let live = fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut |id| {
-                    let t = *tex_ids.entry(id.to_string()).or_insert_with(|| {
-                        let tid = TextureId::User(next_tex);
-                        next_tex += 1;
-                        tid
-                    });
-                    Some(t)
-                },
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-            assert!(live);
-        }
-        let drawn = fx.drawn().expect("expected drawn FxFrame");
-        assert!(!drawn.particles.is_empty(), "expected live ForceField particles");
-        let near_part = drawn.particles.iter().any(|p| (Vec3::from(p.centre) - part_pos).length() < 4.5);
-        let near_torso = drawn.particles.iter().any(|p| (Vec3::from(p.centre) - torso_pos).length() < 4.5);
-        assert!(near_part, "expected ForceField particles near BasePart at {part_pos:?}");
-        assert!(near_torso, "expected ForceField particles anchored near character Torso at {torso_pos:?}");
-
-        // Moving Torso updates the cached pose and shifts locked particles immediately.
-        let moved_torso = Vec3::new(-8.0, 14.0, -12.0);
-        d.set_prop_live(torso, rbx_dom_weak::ustr("CFrame"), cf_var(moved_torso.x, moved_torso.y, moved_torso.z));
-        fx.frame(FrameIn {
-            quality: None,
-            doc: &mut d,
-            cam: &cam,
-            rect,
-            dt: 1.0 / 30.0,
-            texture: &mut |id| tex_ids.get(id).copied(),
-            light: &light,
-            glass: &[],
-            server: None,
-        });
-        let drawn2 = fx.drawn().expect("expected drawn FxFrame after moving Torso");
-        let near_moved = drawn2.particles.iter().any(|p| (Vec3::from(p.centre) - moved_torso).length() < 4.5);
-        assert!(near_moved, "expected LockedToPart ForceField particles to follow moved Torso");
-    }
-
-    #[test]
-    fn forcefield_style_switch_clears_and_resumes_immediately() {
-        let _lock = FORCEFIELD_STYLE_LOCK.lock().unwrap();
-        let _guard = ForceFieldStyleGuard(crate::forcefield::style());
-        crate::forcefield::set_style(crate::forcefield::ForceFieldStyle::Studio);
-
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 4.0, -10.0)));
-        let ff = d.dom.insert(part, InstanceBuilder::new("ForceField"));
-
-        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 6.0), Vec3::new(0.0, 4.0, -10.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |_: &str| Some(TextureId::User(1));
-
-        // 1. Studio style emits live ForceField particles.
-        for _ in 0..20 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        assert!(
-            fx.forcefield_states.get(&ff).is_some_and(|s| s.iter().any(|e| !e.particles.is_empty())),
-            "expected live ForceField particles in Studio style"
-        );
-        assert!(!fx.drawn().unwrap().particles.is_empty());
-
-        // 2. Switching to Enhanced immediately clears all ForceField particles with zero ghosts.
-        crate::forcefield::set_style(crate::forcefield::ForceFieldStyle::Enhanced);
-        let live_enhanced = fx.frame(FrameIn {
-            quality: None,
-            doc: &mut d,
-            cam: &cam,
-            rect,
-            dt: 1.0 / 30.0,
-            texture: &mut tex_fn,
-            light: &light,
-            glass: &[],
-            server: None,
-        });
-        assert!(!live_enhanced);
-        assert!(
-            fx.forcefield_states.get(&ff).is_none_or(|s| s.iter().all(|e| e.particles.is_empty())),
-            "switching to Enhanced must clear live ForceField particles immediately"
-        );
-        assert!(fx.drawn().unwrap().particles.is_empty());
-
-        // 3. Switching back to Studio resumes emitting immediately.
-        crate::forcefield::set_style(crate::forcefield::ForceFieldStyle::Studio);
-        for _ in 0..10 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        assert!(
-            fx.forcefield_states.get(&ff).is_some_and(|s| s.iter().any(|e| !e.particles.is_empty())),
-            "switching back to Studio must resume ForceField particle emission"
-        );
-        assert!(!fx.drawn().unwrap().particles.is_empty());
-    }
-
-    #[test]
-    fn overlapping_emitters_sort_by_origin_minus_zoffset_without_flicker() {
-        // Reproduces multi-layered VFX (e.g. accretion disk + opaque core ring on
-        // the same Attachment) where random particle spread/speed previously caused
-        // max(particle_depth) to overtake ZOffset and flicker frame-to-frame.
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 0.0, -20.0)));
-        let att = d.dom.insert(part, InstanceBuilder::new("Attachment"));
-        let make = |d: &mut Document, zoff: f32, tex: &str| {
-            d.dom.insert(
-                att,
-                InstanceBuilder::new("ParticleEmitter")
-                    .with_property("Enabled", true)
-                    .with_property("Rate", 40.0f32)
-                    .with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(0.4, 0.8))
-                    .with_property("Speed", rbx_dom_weak::types::NumberRange::new(2.0, 8.0))
-                    .with_property("SpreadAngle", rbx_dom_weak::types::Vector2::new(180.0, 180.0))
-                    .with_property("ZOffset", zoff)
-                    .with_property("Texture", ContentId::from(tex)),
-            )
-        };
-        let back = make(&mut d, -1.0, "rbxassetid://1");
-        let mid_a = make(&mut d, 0.0, "rbxassetid://2");
-        let mid_b = make(&mut d, 0.0, "rbxassetid://3");
-        let front = make(&mut d, 5.0, "rbxassetid://4");
-
-        let cam = test_cam_looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -20.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |id: &str| match id {
-            "rbxassetid://1" => Some(TextureId::User(1)),
-            "rbxassetid://2" => Some(TextureId::User(2)),
-            "rbxassetid://3" => Some(TextureId::User(3)),
-            "rbxassetid://4" => Some(TextureId::User(4)),
-            _ => Some(TextureId::User(99)),
-        };
-
-        for frame_idx in 0..60 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-            let drawn = fx.drawn().expect("expected FxFrame");
-            // Collect unique emitter source sequence in submission order (far -> near).
-            let mut order = Vec::new();
-            for &src in &drawn.particle_sources {
-                if order.last() != Some(&src) {
-                    order.push(src);
-                }
-            }
-            if frame_idx >= 5 {
-                assert_eq!(
-                    order,
-                    vec![back, mid_a, mid_b, front],
-                    "frame {frame_idx}: emitter draw order flickered: {order:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn fire_studio_dual_emitter_configs_clamps_and_simulation() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 2.0, 0.0)),
-        );
-        let fire = d.dom.insert(part, InstanceBuilder::new("Fire"));
-
-        let [flames, sparks] = fire_cfgs(&d, fire);
-        let s = 5.0f32 / 3.5;
-        let heat = 9.0f32;
-        assert_eq!(flames.texture.as_deref(), Some("rbxasset://textures/particles/fire_main.dds"));
-        assert_eq!(sparks.texture.as_deref(), Some("rbxasset://textures/particles/fire_sparks_main.dds"));
-        assert_eq!(flames.shader, ParticleShader::CurveGlow);
-        assert_eq!(sparks.shader, ParticleShader::CurveAddOne);
-        assert!(flames.soft && sparks.soft);
-        assert!(flames.wind && sparks.wind);
-        assert!(!flames.locked && !sparks.locked);
-        assert_eq!(flames.rate, 65.0);
-        assert_eq!(sparks.rate, 65.0);
-        assert_eq!(flames.life, (1.0, 2.0));
-        assert_eq!(sparks.life, (1.5, 3.0));
-        assert_eq!(flames.drag, 0.4);
-        assert_eq!(sparks.drag, 0.4);
-        assert!((flames.look.emission - 0.6).abs() < 1e-5);
-        assert!((flames.modulate.x - 4.0 * (236.0 / 255.0)).abs() < 1e-4);
-        assert!((sparks.modulate.x - (139.0 / 255.0)).abs() < 1e-4);
-        assert!((flames.speed.0 - (0.2 * s * s + 0.2 * heat) * 0.4).abs() < 1e-5);
-        assert!((sparks.speed.0 - (0.1 * s * s + 0.2 * heat) * 0.4).abs() < 1e-5);
-        let expected_accel_y = (0.25 * s * s + 0.7 * heat) * 0.5;
-        assert!((flames.local_accel.y - expected_accel_y).abs() < 1e-5);
-        assert!((sparks.local_accel.y - expected_accel_y).abs() < 1e-5);
-        assert!((flames.size.at(0.0, 0.0) - 1.1 * s).abs() < 1e-5);
-        assert!((flames.size_growth.unwrap() + 0.8 * s).abs() < 1e-5);
-        assert!((sparks.size.at(0.0, 0.0) - 0.3 * s).abs() < 1e-5);
-        assert!((sparks.size_growth.unwrap() + 0.1 * s).abs() < 1e-5);
-        assert_eq!(flames.spawn_box, Some(Vec3::splat(s * 0.125)));
-        assert_eq!(sparks.spawn_box, Some(Vec3::splat(s * 0.25)));
-
-        // Out-of-range Size/Heat clamp to Studio's [2, 30] and [-25, 25], and
-        // serialized xml property names (`size_xml`, `heat_xml`) are honored.
-        let xml_fire = d.dom.insert(
-            part,
-            InstanceBuilder::new("Fire")
-                .with_property("size_xml", Variant::Float32(999.0))
-                .with_property("heat_xml", Variant::Float32(-999.0))
-                .with_property("LocalTransparencyModifier", Variant::Float32(0.5)),
-        );
-        let [xf0, _] = fire_cfgs(&d, xml_fire);
-        let s_max = 30.0f32 / 3.5;
-        assert!((xf0.size.at(0.0, 0.0) - 1.1 * s_max).abs() < 1e-4);
-        assert!((xf0.local_accel.y - (0.25 * s_max * s_max + 0.7 * -25.0) * 0.5).abs() < 1e-4);
-        assert!((xf0.look.alpha - 0.5).abs() < 1e-5);
-
-        // Tilted host rotates Fire's local acceleration into world space (+X when rotated -90° around Z).
-        let mut st = EmitterState { rng: Some(Rng::seeded(7u32)), ..Default::default() };
-        let tilted = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(-std::f32::consts::FRAC_PI_2) };
-        for _ in 0..30 {
-            st.step(&flames, fire, &tilted, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
-        }
-        assert!(!st.particles.is_empty());
-        let mean_x = st.particles.iter().map(|p| p.pos.x).sum::<f32>() / st.particles.len() as f32;
-        assert!(mean_x > 0.3, "tilted fire should travel along rotated local +Y (+X), mean_x={mean_x:.3}");
-
-        // Full Effects::frame draws both CurveCrazy (flames) and CurveAdd (sparks).
-        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 14.0), Vec3::new(0.0, 2.0, 0.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |id: &str| match id {
-            "rbxasset://textures/particles/fire_main.dds" => Some(TextureId::User(10)),
-            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(11)),
-            _ => Some(TextureId::User(99)),
-        };
-        for _ in 0..20 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        let drawn = fx.drawn().expect("expected FxFrame with Fire draws");
-        assert!(drawn.draws.iter().any(|dr| dr.kind == crate::world_gui::FxKind::CurveCrazy && dr.texture == TextureId::User(10)));
-        assert!(drawn.draws.iter().any(|dr| dr.kind == crate::world_gui::FxKind::CurveAdd && dr.texture == TextureId::User(11)));
-    }
-
-    #[test]
-    fn smoke_studio_emitter_config_clamps_and_simulation() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 2.0, 0.0)),
-        );
-        let smoke = d.dom.insert(part, InstanceBuilder::new("Smoke"));
-
-        let cfg = smoke_cfg(&d, smoke);
-        assert_eq!(cfg.texture.as_deref(), Some("rbxasset://textures/particles/smoke_main.dds"));
-        assert_eq!(cfg.shader, ParticleShader::CurveModulate);
-        assert!(cfg.soft && cfg.wind && !cfg.locked);
-        assert_eq!(cfg.rate, 7.0);
-        assert_eq!(cfg.life, (5.0, 5.0));
-        assert_eq!(cfg.speed, (0.9, 1.0));
-        assert_eq!(cfg.spread, Vec2::new(30.0, 30.0));
-        assert_eq!(cfg.drag, 0.1);
-        assert_eq!(cfg.world_accel, Vec3::new(0.0, 0.0, 0.4));
-        assert_eq!(cfg.spawn_box, Some(Vec3::ONE));
-        assert_eq!(cfg.size.at(0.0, 0.0), 1.0);
-        assert_eq!(cfg.size_growth, Some(2.0));
-        assert_eq!(cfg.modulate, Vec3::ONE);
-        assert!((cfg.look.influence - 1.0).abs() < 1e-5);
-        assert!((cfg.look.alpha - 0.5).abs() < 1e-5);
-
-        // XML property names and clamp bounds ([0.1, 100], [-25, 25], [0, 1]).
-        let xml_smoke = d.dom.insert(
-            part,
-            InstanceBuilder::new("Smoke")
-                .with_property("size_xml", Variant::Float32(0.001))
-                .with_property("riseVelocity_xml", Variant::Float32(500.0))
-                .with_property("opacity_xml", Variant::Float32(2.0)),
-        );
-        let xc = smoke_cfg(&d, xml_smoke);
-        assert!((xc.size.at(0.0, 0.0) - 0.1).abs() < 1e-5);
-        assert_eq!(xc.speed, (22.5, 25.0));
-        assert!((xc.look.alpha - 1.0).abs() < 1e-5);
-
-        // Full Effects::frame draws CurveModulate with smoke_main.dds.
-        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 14.0), Vec3::new(0.0, 2.0, 0.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |id: &str| match id {
-            "rbxasset://textures/particles/smoke_main.dds" => Some(TextureId::User(20)),
-            _ => Some(TextureId::User(99)),
-        };
-        for _ in 0..30 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        let drawn = fx.drawn().expect("expected FxFrame with Smoke draw");
-        assert!(drawn.draws.iter().any(|dr| dr.kind == crate::world_gui::FxKind::CurveModulate && dr.texture == TextureId::User(20)));
-    }
-
-    #[test]
-    fn fire_and_smoke_fast_forward_advances_even_when_time_scale_zero() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 2.0, 0.0)),
-        );
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
         let fire = d.dom.insert(
             part,
-            InstanceBuilder::new("Fire").with_property("TimeScale", Variant::Float32(0.0)),
+            InstanceBuilder::new("Fire")
+                .with_property("Enabled", true)
+                .with_property("Heat", 9.0f32)
+                .with_property("Size", 5.0f32)
+                .with_property("Color", rbx_dom_weak::types::Color3::new(1.0, 0.5, 0.1))
+                .with_property("SecondaryColor", rbx_dom_weak::types::Color3::new(1.0, 0.2, 0.0)),
         );
+        let fc = fire_cfg(&d, fire);
+        assert!(fc.enabled);
+        assert_eq!(fc.look.emission, 1.0);
+        assert!(fc.size.at(0.0, 0.0) > fc.size.at(1.0, 0.0));
+        assert!((fc.color.at(0.0) - Vec3::new(1.0, 0.2, 0.0)).length() < 1e-5);
+        assert!((fc.color.at(1.0) - Vec3::new(1.0, 0.5, 0.1)).length() < 1e-5);
+
         let smoke = d.dom.insert(
             part,
-            InstanceBuilder::new("Smoke").with_property("TimeScale", Variant::Float32(0.0)),
+            InstanceBuilder::new("Smoke")
+                .with_property("Enabled", true)
+                .with_property("Opacity", 0.6f32)
+                .with_property("RiseVelocity", 2.0f32)
+                .with_property("Size", 2.0f32),
         );
-        fast_forward(d.id, fire, 30);
-        fast_forward(d.id, smoke, 30);
+        let sc = smoke_cfg(&d, smoke);
+        assert!(sc.enabled);
+        assert_eq!(sc.look.emission, 0.0);
+        assert!(sc.size.at(1.0, 0.0) > sc.size.at(0.0, 0.0));
+        assert!((sc.transparency.at(0.15, 0.0) - 0.4).abs() < 1e-5);
 
-        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 14.0), Vec3::new(0.0, 2.0, 0.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |_id: &str| Some(TextureId::User(30));
-        fx.frame(FrameIn {
-            quality: None,
-            doc: &mut d,
-            cam: &cam,
-            rect,
-            dt: 0.0,
-            texture: &mut tex_fn,
-            light: &light,
-            glass: &[],
-            server: None,
-        });
-        let drawn = fx.drawn().expect("expected FxFrame after FastForward");
-        assert!(drawn.particle_sources.contains(&fire), "Fire:FastForward should populate particles at TimeScale 0");
-        assert!(drawn.particle_sources.contains(&smoke), "Smoke:FastForward should populate particles at TimeScale 0");
-    }
-
-    #[test]
-    fn explosion_emits_3d_particles_and_survives_destroy() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let pos = rbx_dom_weak::types::Vector3::new(0.0, 2.0, 0.0);
-        let exp_visible = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Explosion")
-                .with_property("Position", Variant::Vector3(pos))
-                .with_property("BlastRadius", Variant::Float32(6.0))
-                .with_property("Visible", Variant::Bool(true)),
-        );
-        let exp_hidden = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Explosion")
-                .with_property("Position", Variant::Vector3(pos))
-                .with_property("BlastRadius", Variant::Float32(6.0))
-                .with_property("Visible", Variant::Bool(false)),
-        );
-
-        let cam = test_cam_looking_at(Vec3::new(0.0, 4.0, 14.0), Vec3::new(0.0, 2.0, 0.0));
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let mut fx = Effects::default();
-        let mut tex_fn = |id: &str| match id {
-            "rbxasset://textures/particles/explosion01_core_main.dds" => Some(TextureId::User(40)),
-            "rbxasset://textures/particles/explosion01_shockwave_main.dds" => Some(TextureId::User(41)),
-            "rbxasset://textures/particles/explosion01_implosion_main.dds" => Some(TextureId::User(42)),
-            _ => Some(TextureId::User(99)),
-        };
-
-        // First frame spawns Studio's 5-layer burst (100+50+3+60+2 = 215 particles)
-        // for the visible explosion, and none for Visible=false.
-        fx.frame(FrameIn {
-            quality: None,
-            doc: &mut d,
-            cam: &cam,
-            rect,
-            dt: 1.0 / 60.0,
-            texture: &mut tex_fn,
-            light: &light,
-            glass: &[],
-            server: None,
-        });
-        let drawn = fx.drawn().expect("expected FxFrame with Explosion burst");
-        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(40)), "missing explosion core draw");
-        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(41)), "missing explosion shockwave draw");
-        assert!(drawn.draws.iter().any(|dr| dr.texture == TextureId::User(42)), "missing explosion implosion draw");
-        assert_eq!(fx.explosion_bursts.len(), 1, "Visible=false explosion must not spawn a burst");
-        let counts: Vec<usize> = fx.explosion_bursts[&exp_visible].1.iter().map(|s| s.particles.len()).collect();
-        assert_eq!(counts, vec![100, 50, 3, 60, 2], "exact Studio burst counts per layer");
-        let _ = exp_hidden;
-
-        // Destroy the Explosion instance immediately — burst particles should keep simulating.
-        d.dom.destroy(exp_visible);
-        for _ in 0..10 {
-            fx.frame(FrameIn {
-                quality: None,
-                doc: &mut d,
-                cam: &cam,
-                rect,
-                dt: 1.0 / 30.0,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
+        let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        let mut fst = EmitterState::default();
+        let mut sst = EmitterState::default();
+        for _ in 0..60 {
+            fst.step(&fc, fire, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
+            sst.step(&sc, smoke, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
         }
-        let drawn_after = fx.drawn().expect("explosion burst should continue rendering after Destroy()");
-        assert!(!drawn_after.draws.is_empty(), "explosion particles disappeared immediately on Destroy()");
-        // After ~0.35s, smoke (layer 3) has faded in and renders using explosion01_core_main.dds (CurveModulate).
-        assert!(
-            drawn_after.draws.iter().any(|dr| dr.texture == TextureId::User(40)),
-            "smoke/core layer should still render at t=0.35s"
-        );
-    }
-
-    #[test]
-    fn explosion_five_layers_match_studio_re_and_cull_negative_size() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let e1 = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Explosion")
-                .with_property("Position", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 3.0)))
-                .with_property("BlastRadius", Variant::Float32(4.0))
-                .with_property("TimeScale", Variant::Float32(2.5)) // renderer clamps to [0, 1]
-                .with_property("LocalTransparencyModifier", Variant::Float32(0.25)),
-        );
-        let e2 = d.dom.insert(
-            ws,
-            InstanceBuilder::new("Explosion")
-                .with_property("Position", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 3.0)))
-                .with_property("BlastRadius", Variant::Float32(80.0)),
-        );
-        let (l1, xf1, _, vis1) = explosion_cfgs(&d, e1);
-        let (l2, _, _, _) = explosion_cfgs(&d, e2);
-        assert!(vis1);
-        assert_eq!(xf1.pos, Vec3::new(1.0, 2.0, 3.0));
-        // Exact Studio layer shaders, textures, sizes, growth, and ZOffsets.
-        assert_eq!(l1[0].shader, ParticleShader::CurveGlow);
-        assert_eq!(l1[1].shader, ParticleShader::CurveGlow);
-        assert_eq!(l1[2].shader, ParticleShader::CurveAdd);
-        assert_eq!(l1[3].shader, ParticleShader::CurveModulate);
-        assert_eq!(l1[4].shader, ParticleShader::CurveAddOne);
-        assert_eq!(l1[0].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
-        assert_eq!(l1[1].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
-        assert_eq!(l1[2].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_shockwave_main.dds"));
-        assert_eq!(l1[3].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_core_main.dds"));
-        assert_eq!(l1[4].texture.as_deref(), Some("rbxasset://textures/particles/explosion01_implosion_main.dds"));
-        assert_eq!(l1[0].size_growth, Some(2.0));
-        assert_eq!(l1[1].size_growth, Some(-2.0));
-        assert_eq!(l1[2].size_growth, Some(200.0));
-        assert_eq!(l1[3].size_growth, Some(1.0));
-        assert_eq!(l1[4].size_growth, Some(14.0));
-        assert!((l1[0].time_scale - 1.0).abs() < 1e-6, "renderer clamps TimeScale to [0, 1]");
-        assert!((l1[0].look.alpha - 0.75).abs() < 1e-6, "LocalTransparencyModifier scales alpha");
-        assert_eq!(l1[3].look.influence, 0.0, "Studio Explosion smoke has LightInfluence = 0");
-        // Explosion visuals do not scale with BlastRadius.
-        assert_eq!(l1[0].size.at(0.0, 0.0), l2[0].size.at(0.0, 0.0));
-        assert_eq!(l1[2].size_growth, l2[2].size_growth);
-
-        // Layer 1 (InitialSize 1.3, SizeGrowth -2.0, Lifetime 1.0) must cull all particles
-        // once age > 0.65 s.
-        let mut st = EmitterState::default();
-        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.0, 50, None, Vec3::ZERO);
-        assert_eq!(st.particles.len(), 50);
-        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.5, 0, None, Vec3::ZERO);
-        assert_eq!(st.particles.len(), 50, "still positive size (0.3) at age 0.5 s");
-        st.step(&l2[1], e2, &xf1, Vec3::ZERO, 0.2, 0, None, Vec3::ZERO);
-        assert_eq!(st.particles.len(), 0, "all particles culled once size < 0 at age 0.7 s");
-    }
-
-    #[test]
-    fn frustum_culling_drops_offscreen_particles_and_keeps_visible_ones() {
-        let cam = test_cam_looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let light = SceneLight::default();
-        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
-        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
-        let em = d.dom.insert(part, InstanceBuilder::new("ParticleEmitter"));
-        let mut c = emitter_cfg(&d, em);
-        c.size = Seq(vec![(0.0, 1.0, 0.0)]);
-        c.transparency = Seq(vec![(0.0, 0.0, 0.0)]);
-        let mut st = EmitterState::default();
-        // Particle 0: right in front of camera at origin.
-        st.particles.push(Particle {
-            pos: Vec3::ZERO, vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 1,
-        });
-        // Particle 1: far to the right, well outside the camera frustum.
-        st.particles.push(Particle {
-            pos: Vec3::new(50.0, 0.0, 0.0), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 2,
-        });
-        // Particle 2: closer than the perspective near plane (depth = 0.05 < NEAR = 0.1).
-        st.particles.push(Particle {
-            pos: Vec3::new(0.0, 0.0, 9.95), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 3,
-        });
-        let mut cands = Vec::new();
-        let prep = particles_prepare(&c, &st, &xf, &view, &mut cands).unwrap();
-        assert_eq!(prep.end - prep.start, 1, "only the on-screen in-frustum particle should survive");
-        assert_eq!(cands[0].idx, 0);
-        assert!(cands[0].area > 0.0 && cands[0].area < 0.25);
-    }
-
-    #[test]
-    fn closeup_flame_ball_bounds_overdraw_while_keeping_flames_sparks_and_distant_emitters() {
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        // A dense close-up flame ball at the origin made of 8 large Fire instances.
-        let ball = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_name("FlameBall")
-                .with_property("CFrame", cf_var(0.0, 0.0, 0.0))
-                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))),
-        );
-        for i in 0..8 {
-            doc.dom.insert(
-                ball,
-                InstanceBuilder::new("Fire")
-                    .with_name(format!("Fire{i}"))
-                    .with_property("Size", 25.0f32)
-                    .with_property("Heat", 5.0f32),
-            );
-        }
-        // Plus a small distant emitter in the view that should NOT be starved.
-        let far_part = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_name("FarTorch")
-                .with_property("CFrame", cf_var(10.0, 0.0, -80.0)),
-        );
-        let far_em = doc.dom.insert(
-            far_part,
-            InstanceBuilder::new("ParticleEmitter")
-                .with_name("TorchEm")
-                .with_property("Texture", ContentId::from("rbxasset://textures/particles/smoke_main.dds"))
-                .with_property("Rate", 40.0f32)
-                .with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(2.0, 2.0))
-                .with_property("Size", 0.5f32)
-                .with_property("Speed", rbx_dom_weak::types::NumberRange::new(0.0, 0.0)),
-        );
-
-        let mut fx = Effects::default();
-        let light = SceneLight::default();
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        // Camera right up next to the flame ball (2 studs away).
-        let cam = test_cam_looking_at(Vec3::new(0.0, 1.0, 2.5), Vec3::new(0.0, 1.0, 0.0));
-        let mut tex_fn = |id: &str| match id {
-            "rbxasset://textures/particles/fire_main.dds" => Some(TextureId::User(10)),
-            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(11)),
-            _ => Some(TextureId::User(12)),
-        };
-        let quality = Some(crate::quality::Profile::at(1));
-        for _ in 0..20 {
-            fx.frame(FrameIn {
-                quality,
-                doc: &mut doc,
-                cam: &cam,
-                rect,
-                dt: 0.1,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        let drawn = fx.drawn().expect("effects drawn");
-        // Live fire particles would be ~8 * 246 ≈ 1968 full-screen quads without overdraw budgeting.
-        let far_drawn = drawn.particle_sources.iter().filter(|&&s| s == far_em).count();
-        let close_drawn = drawn.particles.len().saturating_sub(far_drawn);
-        assert!(
-            close_drawn < 150,
-            "close-up flame ball should be bounded to ~overdraw_budget full-screen quads, got {close_drawn} close ({} total)",
-            drawn.particles.len()
-        );
-        assert!(close_drawn >= 10, "flame ball must remain visibly rich, got {close_drawn}");
-        // Distant tiny torch emitter keeps all its particles (area << lambda).
-        assert!(far_drawn >= 50, "small distant emitter should not be wiped out by close-up flame ball (got {far_drawn})");
-    }
-
-    #[test]
-    fn overdraw_fade_is_continuous_at_threshold_and_deterministic() {
-        for &rank in &[0.0f32, 0.25, 0.5, 0.85, 0.95, 0.999] {
-            let mut prev = overdraw_fade(rank, 1.0);
-            assert_eq!(prev, 1.0);
-            for step in 1..=200 {
-                let keep = 1.0 - step as f32 / 200.0;
-                let cur = overdraw_fade(rank, keep);
-                assert!(cur <= prev + 1e-5, "fade must decrease monotonically for rank={rank} keep={keep}: {prev} -> {cur}");
-                assert!(cur >= 0.0 && cur <= 1.0);
-                prev = cur;
-            }
-            assert_eq!(overdraw_fade(rank, 0.0), 0.0);
-        }
-        // Rank for a seed is strictly deterministic and stays in [0, 1).
-        for seed in [0u32, 1, 42, 0xDEAD_BEEF, u32::MAX] {
-            let r = particle_rank(seed);
-            assert!((0.0..1.0).contains(&r), "rank out of range: {r}");
-            assert_eq!(r, particle_rank(seed));
-        }
-    }
-
-    #[test]
-    fn oriented_thin_slashes_use_quad_area_not_bounding_square() {
-        let cam = test_cam_looking_at(Vec3::new(0.0, 0.0, 25.0), Vec3::ZERO);
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let light = SceneLight::default();
-        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
-        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
-        let em = d.dom.insert(part, InstanceBuilder::new("ParticleEmitter"));
-        // Long thin VelocityParallel slash: Size = 15, Squash = 3 -> r_x = 1.875, r_y = 30.0.
-        // Bounding radius r ≈ 30.06 > clip.w (25.0); previously this hardcoded area = 1.0
-        // and wiped out ~90% of slash VFX on mobile.
-        let mut c = emitter_cfg(&d, em);
-        c.orientation = 2; // VelocityParallel
-        c.size = Seq(vec![(0.0, 15.0, 0.0)]);
-        c.squash = Seq(vec![(0.0, 3.0, 0.0)]);
-        c.transparency = Seq(vec![(0.0, 0.0, 0.0)]);
-        let mut st = EmitterState::default();
-        for i in 0..80u32 {
-            st.particles.push(Particle {
-                pos: Vec3::new((i % 8) as f32 - 3.5, (i / 8) as f32 - 4.5, 0.0),
-                vel: Vec3::new(1.0, 0.5, 0.0),
-                age: 0.1,
-                life: 1.0,
-                rot: 0.0,
-                spin: 0.0,
-                env: [0.0; 3],
-                frame0: 0.0,
-                fps: 1.0,
-                seed: i + 1,
-            });
-        }
-        let mut cands = Vec::new();
-        let prep = particles_prepare(&c, &st, &xf, &view, &mut cands).unwrap();
-        assert_eq!(prep.end - prep.start, 80);
-        // True projected quad area at w=25 is ~0.12, NOT 1.0.
-        for cand in &cands[prep.start..prep.end] {
-            assert!(
-                cand.area < 0.30,
-                "thin oriented slash should use quad area (~0.12), not r*r square (got {})",
-                cand.area
-            );
-        }
-        assert!(
-            prep.area_sum < 20.0,
-            "80 thin slashes should fit comfortably under even L1 budget, got total area {}",
-            prep.area_sum
-        );
-    }
-
-    #[test]
-    fn sparse_hero_burst_survives_dense_overdraw_cloud() {
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let ball = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_name("FlameBall")
-                .with_property("CFrame", cf_var(0.0, 0.0, 0.0))
-                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))),
-        );
-        for i in 0..8 {
-            doc.dom.insert(
-                ball,
-                InstanceBuilder::new("Fire")
-                    .with_name(format!("Fire{i}"))
-                    .with_property("Size", 25.0f32)
-                    .with_property("Heat", 5.0f32),
-            );
-        }
-        let hero_part = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_name("HeroFlash")
-                .with_property("CFrame", cf_var(0.0, 1.0, -2.0)),
-        );
-        let hero_em = doc.dom.insert(
-            hero_part,
-            InstanceBuilder::new("ParticleEmitter")
-                .with_name("FlashEm")
-                .with_property("Texture", ContentId::from("rbxasset://textures/particles/smoke_main.dds"))
-                .with_property("Rate", 1.0f32)
-                .with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(2.0, 2.0))
-                .with_property("Size", 10.0f32)
-                .with_property("Speed", rbx_dom_weak::types::NumberRange::new(0.0, 0.0)),
-        );
-        let mut fx = Effects::default();
-        let light = SceneLight::default();
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let cam = test_cam_looking_at(Vec3::new(0.0, 1.0, 2.5), Vec3::new(0.0, 1.0, 0.0));
-        let mut tex_fn = |id: &str| match id {
-            "rbxasset://textures/particles/fire_main.dds" => Some(TextureId::User(10)),
-            "rbxasset://textures/particles/fire_sparks_main.dds" => Some(TextureId::User(11)),
-            _ => Some(TextureId::User(12)),
-        };
-        let quality = Some(crate::quality::Profile::at(1));
-        for _ in 0..20 {
-            fx.frame(FrameIn {
-                quality,
-                doc: &mut doc,
-                cam: &cam,
-                rect,
-                dt: 0.1,
-                texture: &mut tex_fn,
-                light: &light,
-                glass: &[],
-                server: None,
-            });
-        }
-        let drawn = fx.drawn().expect("effects drawn");
-        let hero_drawn = drawn.particle_sources.iter().filter(|&&s| s == hero_em).count();
-        assert!(hero_drawn >= 1, "sparse hero VFX burst must not be culled by dense cloud overdraw (got {hero_drawn})");
+        assert!(!fst.particles.is_empty());
+        assert!(!sst.particles.is_empty());
     }
 }

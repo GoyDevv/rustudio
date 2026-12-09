@@ -504,7 +504,7 @@ function ACP.GetAnimationClipAsync(self, id)
     id = tostring(id)
     local clip = __rs_anim_registered(id)
     if clip then return clip end
-    local n = tonumber(string.match(id, "(%d+)%s*$"))
+    local n = tonumber(string.match(id, "://(%d+)") or string.match(id, "[?&][iI][dD]=(%d+)") or string.match(id, "(%d+)"))
     local fail = "Animation failed to load, assetId: https://assetdelivery.roblox.com/v1/asset?id=" .. tostring(n or id) .. "&serverplaceid=0"
     if not n then error(fail, 0) end
     local state = __rs_asset_ready(n)
@@ -512,15 +512,8 @@ function ACP.GetAnimationClipAsync(self, id)
         task.wait()
         state = __rs_asset_ready(n)
     end
-    local ok, model, decoding = false, nil, false
-    if state == true then
-        ok, model, decoding = pcall(__rs_anim_asset, n)
-        -- (decoded on a worker: yields until it is in)
-        while ok and decoding do
-            task.wait()
-            ok, model, decoding = pcall(__rs_anim_asset, n)
-        end
-    end
+    local ok, model = false, nil
+    if state == true then ok, model = pcall(__rs_anim_asset, n) end
     if ok and model then
         local c = if model:IsA("AnimationClip") then model else model:FindFirstChildWhichIsA("AnimationClip", true)
         if c then c.Parent = nil; return c end
@@ -549,7 +542,7 @@ function ACP.GetAnimationsAsync(self, user)
     end)
 end
 ACP.GetAnimations = ACP.GetAnimationsAsync
-local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync }
+local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync, GetKeyframeSequenceAsync = ACP.GetAnimationClipAsync }
 
 ------------------------------------------------------------- Animator
 local ANIM = {}
@@ -628,59 +621,11 @@ function HUM.RemoveCustomStatus() return false end
 function HUM.HasCustomStatus() return false end
 function HUM.GetStatuses() return {} end
 -- A copy of the HumanoidDescription the Humanoid keeps as a child (made
--- on first use, seeded from the character's current BodyColors / parts /
--- scales / clothing so ApplyDescription(GetAppliedDescription()) preserves
--- the avatar instead of blacking out body colors).
+-- with the class defaults on first use).
 function HUM.GetAppliedDescription(self)
     local d = self:FindFirstChildOfClass("HumanoidDescription")
     if not d then
         d = create("HumanoidDescription")
-        local char = self.Parent
-        if char then
-            local bc = char:FindFirstChildOfClass("BodyColors")
-            local color_map = {
-                { "HeadColor", "HeadColor3", { "Head" } },
-                { "TorsoColor", "TorsoColor3", { "Torso", "UpperTorso", "LowerTorso" } },
-                { "LeftArmColor", "LeftArmColor3", { "Left Arm", "LeftUpperArm" } },
-                { "RightArmColor", "RightArmColor3", { "Right Arm", "RightUpperArm" } },
-                { "LeftLegColor", "LeftLegColor3", { "Left Leg", "LeftUpperLeg" } },
-                { "RightLegColor", "RightLegColor3", { "Right Leg", "RightUpperLeg" } },
-            }
-            for _, entry in ipairs(color_map) do
-                local col = nil
-                if bc then
-                    local ok, c = pcall(function() return bc[entry[2]] end)
-                    if ok and typeof(c) == "Color3" then
-                        col = c
-                    end
-                end
-                if not col then
-                    for _, pname in ipairs(entry[3]) do
-                        local p = char:FindFirstChild(pname)
-                        if p and p:IsA("BasePart") then
-                            col = p.Color
-                            break
-                        end
-                    end
-                end
-                if col then
-                    d[entry[1]] = col
-                end
-            end
-            for _, sc in ipairs({
-                { "HeightScale", "BodyHeightScale" },
-                { "WidthScale", "BodyWidthScale" },
-                { "DepthScale", "BodyDepthScale" },
-                { "HeadScale", "HeadScale" },
-                { "ProportionScale", "BodyProportionScale" },
-                { "BodyTypeScale", "BodyTypeScale" },
-            }) do
-                local nv = self:FindFirstChild(sc[2])
-                if nv and nv:IsA("NumberValue") then
-                    d[sc[1]] = nv.Value
-                end
-            end
-        end
         d.Parent = self
     end
     return d:Clone()
@@ -1036,7 +981,7 @@ end
 -- Yielding members go straight into __rs_lua_methods (anim.rs LUA_METHODS),
 -- dispatched here by class.
 local YIELDING = { "PlayEmote", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
-    "GetAnimations", "GetAnimationsAsync" }
+    "GetKeyframeSequenceAsync", "GetAnimations", "GetAnimationsAsync" }
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]
     __rs_lua_methods[name] = function(self, ...)

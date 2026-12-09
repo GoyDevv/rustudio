@@ -38,10 +38,9 @@ enum State {
     Pending,
     Ready(Hulls),
     Failed,
-    /// The mesh's bytes weren't there yet (still downloading at spawn: a character's
-    /// Head asked before its mesh arrived stayed a box for good): asked again after
-    /// a moment.
-    Missing(rustudio_core::time::Instant),
+    /// The mesh's bytes weren't there yet (still downloading or being imported):
+    /// tracks (first_seen, last_checked) so we retry until loaded without spinning forever.
+    Missing(std::time::Instant, std::time::Instant),
 }
 
 struct Store {
@@ -51,33 +50,29 @@ struct Store {
 }
 
 /// Bump when the decomposition settings change (old cache files are ignored).
-const CACHE_VERSION: &str = "hacd-c0.01-v1";
+const CACHE_VERSION: &str = "hacd-c0.01-v4";
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
-        // On wasm32 (single-threaded) and iOS (strict 3 GiB Jetsam cap), do not
-        // spawn V-HACD worker threads: anchored meshes use exact trimeshes
-        // directly and moving/Hull meshes compute a single convex hull.
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        {
+        let max_workers = if cfg!(target_os = "android") { 1 } else { 8 };
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .saturating_sub(2)
-            .clamp(1, 8);
+            .clamp(1, max_workers);
         for _ in 0..workers {
             std::thread::Builder::new()
                 .name("collision".into())
                 .spawn(|| loop {
                     let job = {
                         let s = store();
-                        let mut q = s.queue.lock().expect("collision queue");
+                        let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(j) = q.pop_front() {
                                 break j;
                             }
-                            q = s.wake.wait(q).expect("collision queue");
+                            q = s.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let result = compute(&job.0, job.1);
@@ -88,11 +83,10 @@ fn store() -> &'static Store {
                     store()
                         .states
                         .lock()
-                        .expect("collision states")
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(job, st);
                 })
                 .ok();
-        }
         }
         Store {
             states: Mutex::new(HashMap::new()),
@@ -102,43 +96,35 @@ fn store() -> &'static Store {
     })
 }
 
-/// V-HACD settings for a fidelity: concavity 0.01 from Studio's HACD flags;
-/// the voxel grid is V-HACD's own default 64³ for Precise and half that for
-/// Default, which Roblox documents as the coarser of the two.
+/// V-HACD settings for a fidelity: concavity 0.01 for Default (32³ voxels) and
+/// tighter 0.005 / 64³ voxels for PreciseConvexDecomposition, using flood-fill
+/// voxelization so solid walls stay solid while open rooms, tunnels, arches,
+/// and caves remain passable (anchored PreciseConvexDecomposition uses exact
+/// trimesh directly).
 pub fn params(fidelity: u32) -> VHACDParameters {
-    let resolution = if cfg!(any(target_os = "ios", target_os = "android")) {
-        // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
-        24
-    } else if fidelity == FIDELITY_PRECISE {
-        64
+    use rapier3d::parry::transformation::voxelization::FillMode;
+    let android = cfg!(target_os = "android");
+    if fidelity == FIDELITY_PRECISE {
+        VHACDParameters {
+            concavity: 0.005,
+            resolution: if android { 32 } else { 64 },
+            max_convex_hulls: if android { 64 } else { 128 },
+            fill_mode: FillMode::FloodFill {
+                detect_cavities: false,
+            },
+            ..Default::default()
+        }
     } else {
-        32
-    };
-    VHACDParameters {
-        concavity: 0.01,
-        resolution,
-        ..Default::default()
+        VHACDParameters {
+            concavity: 0.01,
+            resolution: if android { 24 } else { 32 },
+            max_convex_hulls: if android { 32 } else { 64 },
+            fill_mode: FillMode::FloodFill {
+                detect_cavities: false,
+            },
+            ..Default::default()
+        }
     }
-}
-
-/// (queued jobs, cached entries) in the background collision decomposition store.
-pub fn stats() -> (usize, usize) {
-    let s = store();
-    let q = s.queue.lock().map(|g| g.len()).unwrap_or(0);
-    let st = s.states.lock().map(|g| g.len()).unwrap_or(0);
-    (q, st)
-}
-
-/// Drops cached collision hulls and queued jobs under mobile/iOS memory pressure.
-pub fn clear_cache() {
-    let s = store();
-    if let Ok(mut q) = s.queue.lock() {
-        q.clear();
-    }
-    if let Ok(mut st) = s.states.lock() {
-        st.clear();
-    }
-    TOUCH_HULL_DONE.with(|m| m.borrow_mut().clear());
 }
 
 fn cache_file(id: &str, fidelity: u32) -> PathBuf {
@@ -151,22 +137,39 @@ fn cache_file(id: &str, fidelity: u32) -> PathBuf {
 }
 
 fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    if id.starts_with("rbxtemp://") {
+        return None;
+    }
+    const MAX_HULLS: usize = 10_000;
+    const MAX_POINTS_PER_HULL: usize = 100_000;
     let b = std::fs::read(cache_file(id, fidelity)).ok()?;
     let mut at = 0usize;
-    let mut u32_at = |b: &[u8]| -> Option<u32> {
-        let v = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
-        at += 4;
+    let read_u32 = |at: &mut usize| -> Option<u32> {
+        let end = at.checked_add(4)?;
+        let v = u32::from_le_bytes(b.get(*at..end)?.try_into().ok()?);
+        *at = end;
         Some(v)
     };
-    let n = u32_at(&b)? as usize;
+    let n = read_u32(&mut at)? as usize;
+    let rem = b.len().saturating_sub(at);
+    if n > MAX_HULLS || n.checked_mul(4).map_or(true, |need| need > rem) {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let m = u32_at(&b)? as usize;
+        let m = read_u32(&mut at)? as usize;
+        let rem = b.len().saturating_sub(at);
+        if m > MAX_POINTS_PER_HULL || m.checked_mul(12).map_or(true, |need| need > rem) {
+            return None;
+        }
         let mut pts = Vec::with_capacity(m);
         for _ in 0..m {
-            let x = f32::from_bits(u32_at(&b)?);
-            let y = f32::from_bits(u32_at(&b)?);
-            let z = f32::from_bits(u32_at(&b)?);
+            let x = f32::from_bits(read_u32(&mut at)?);
+            let y = f32::from_bits(read_u32(&mut at)?);
+            let z = f32::from_bits(read_u32(&mut at)?);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return None;
+            }
             pts.push(Vec3::new(x, y, z));
         }
         out.push(pts);
@@ -175,6 +178,9 @@ fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
 }
 
 fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
+    if id.starts_with("rbxtemp://") {
+        return;
+    }
     let mut b = Vec::new();
     b.extend_from_slice(&(hulls.len() as u32).to_le_bytes());
     for h in hulls {
@@ -189,17 +195,166 @@ fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, b);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
-/// Welds unit-box triangles into indexed vertices + faces.
-fn weld_unit_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
+#[inline]
+fn norm_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn clean_vec3(v: Vec3) -> Option<Vec3> {
+    if v.is_finite() {
+        Some(Vec3::new(norm_f32(v.x), norm_f32(v.y), norm_f32(v.z)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn sanitize_size(size: Vec3) -> Vec3 {
+    let fix = |v: f32| if v.is_finite() && v > 0.0 { v.max(1e-4) } else { 0.05 };
+    Vec3::new(fix(size.x), fix(size.y), fix(size.z))
+}
+
+/// Filters non-finite vertices, normalizes `-0.0`, and deduplicates identical points.
+pub(crate) fn sanitize_points(pts: &[rp::Vector]) -> Vec<rp::Vector> {
+    let mut seen: HashMap<[u32; 3], ()> = HashMap::with_capacity(pts.len());
+    let mut out = Vec::with_capacity(pts.len());
+    for p in pts {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            continue;
+        }
+        let x = norm_f32(p.x);
+        let y = norm_f32(p.y);
+        let z = norm_f32(p.z);
+        let key = [x.to_bits(), y.to_bits(), z.to_bits()];
+        if seen.insert(key, ()).is_none() {
+            out.push(rp::Vector::new(x, y, z));
+        }
+    }
+    out
+}
+
+/// Builds a Rapier convex hull safely from arbitrary points:
+/// - strips NaN/Inf and duplicate vertices,
+/// - catches parry panics on degenerate inputs,
+/// - for thin/coplanar point sets (or single triangles), thickens slightly along
+///   the plane normal so the exact 2D outline is preserved as a thin 3D hull,
+/// - only falls back to a tight AABB cuboid when genuinely 1D-collinear.
+/// Returns `None` only when fewer than 3 finite distinct vertices exist.
+pub(crate) fn safe_convex_hull(pts: &[rp::Vector]) -> Option<rp::SharedShape> {
+    let clean = sanitize_points(pts);
+    if clean.len() < 3 {
+        return None;
+    }
+    let mut lo = rp::Vector::splat(f32::INFINITY);
+    let mut hi = rp::Vector::splat(f32::NEG_INFINITY);
+    for p in &clean {
+        lo = rp::Vector::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = rp::Vector::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let ext = hi - lo;
+    let max_ext = ext.x.max(ext.y).max(ext.z);
+    if !max_ext.is_finite() || max_ext <= 1e-7 {
+        return None;
+    }
+
+    if clean.len() >= 4 {
+        if let Ok(Some(shape)) = rustudio_core::crash::recoverable(|| rp::SharedShape::convex_hull(&clean)) {
+            return Some(shape);
+        }
+    }
+
+    // Coplanar / thin / 3-point triangle fallback: find plane normal and extrude by a small epsilon.
+    let p0 = clean[0];
+    let p1 = clean
+        .iter()
+        .copied()
+        .max_by(|a, b| (*a - p0).length_squared().total_cmp(&(*b - p0).length_squared()))?;
+    let e1 = p1 - p0;
+    if e1.length_squared() > 1e-12 {
+        let mut best_n = rp::Vector::ZERO;
+        let mut best_len2 = 0.0f32;
+        for &p in &clean {
+            let n = e1.cross(p - p0);
+            let l2 = n.length_squared();
+            if l2 > best_len2 {
+                best_len2 = l2;
+                best_n = n;
+            }
+        }
+        if best_len2 > 1e-24 {
+            let n = best_n / best_len2.sqrt();
+            let eps = (max_ext * 1e-3).clamp(1e-4, 0.01);
+            let mut thickened = Vec::with_capacity(clean.len() * 2);
+            for &p in &clean {
+                thickened.push(p + n * eps);
+                thickened.push(p - n * eps);
+            }
+            if let Ok(Some(shape)) = rustudio_core::crash::recoverable(|| rp::SharedShape::convex_hull(&thickened)) {
+                return Some(shape);
+            }
+        }
+    }
+
+    // Genuinely 1D-collinear fallback: tight AABB cuboid around the sanitized points.
+    let he = rp::Vector::new(
+        (ext.x * 0.5).max(1e-3),
+        (ext.y * 0.5).max(1e-3),
+        (ext.z * 0.5).max(1e-3),
+    );
+    let center = (lo + hi) * 0.5;
+    let cuboid = rp::SharedShape::cuboid(he.x, he.y, he.z);
+    if center.length_squared() < 1e-10 {
+        Some(cuboid)
+    } else {
+        Some(rp::SharedShape::compound(vec![(rp::Pose::from_translation(center), cuboid)]))
+    }
+}
+
+/// Returns true when triangle `(a, b, c)` has finite vertices, non-zero area,
+/// and is not numerically collinear (scale-invariant so tiny-scale or high-detail
+/// meshes are never over-stripped).
+#[inline]
+pub(crate) fn is_nondegenerate_tri(a: rp::Vector, b: rp::Vector, c: rp::Vector) -> bool {
+    let e1 = b - a;
+    let e2 = c - a;
+    let l1_sq = e1.length_squared();
+    let l2_sq = e2.length_squared();
+    let area2 = e1.cross(e2).length_squared();
+    area2.is_finite()
+        && l1_sq.is_finite()
+        && l2_sq.is_finite()
+        && area2 > 1e-28
+        && area2 > l1_sq * l2_sq * 1e-12
+}
+
+/// Sanitizes a slice of triangles (unit box): strips NaN/Inf vertices, normalizes `-0.0`,
+/// welds vertices, and removes zero-area / collinear degenerate triangles.
+pub(crate) fn sanitize_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
     let mut index: HashMap<[u32; 3], u32> = HashMap::new();
     let mut verts = Vec::new();
     let mut faces = Vec::with_capacity(tris.len());
     for t in tris.iter() {
+        let (Some(a), Some(b), Some(c)) = (clean_vec3(t[0]), clean_vec3(t[1]), clean_vec3(t[2])) else {
+            continue;
+        };
+        if !is_nondegenerate_tri(
+            rp::Vector::new(a.x, a.y, a.z),
+            rp::Vector::new(b.x, b.y, b.z),
+            rp::Vector::new(c.x, c.y, c.z),
+        ) {
+            continue;
+        }
         let mut f = [0u32; 3];
-        for (k, p) in t.iter().enumerate() {
+        for (k, p) in [a, b, c].iter().enumerate() {
             let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
             f[k] = *index.entry(key).or_insert_with(|| {
                 verts.push(rp::Vector::new(p.x, p.y, p.z));
@@ -213,78 +368,27 @@ fn weld_unit_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32;
     (!faces.is_empty()).then_some((verts, faces))
 }
 
-/// The mesh's vertices (welded) and triangles in its unit box.
+/// The mesh's sanitized vertices (welded) and non-degenerate triangles in its unit box.
 fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
     let tris = rustudio_core::assets::mesh_triangles(id)?;
-    weld_unit_triangles(&tris)
+    sanitize_triangles(&tris)
 }
 
-/// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
-/// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`.
-pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
-    if positions.len() < 3 {
-        return None;
-    }
-    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for &p in positions {
-        if p.is_finite() {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return None;
-    }
-    let centre = (lo + hi) * 0.5;
-    let ext = (hi - lo).max(Vec3::splat(1e-5));
-    let mut tris = Vec::with_capacity(positions.len() / 3);
-    for c in positions.chunks_exact(3) {
-        if c.iter().all(|p| p.is_finite()) {
-            tris.push([
-                (c[0] - centre) / ext,
-                (c[1] - centre) / ext,
-                (c[2] - centre) / ext,
-            ]);
-        }
-    }
-    let (verts, faces) = weld_unit_triangles(&tris)?;
-    decompose_geometry(&verts, &faces, fidelity, "<inline>")
-}
-
-fn decompose_geometry(
-    verts: &[rp::Vector],
-    faces: &[[u32; 3]],
-    fidelity: u32,
-    label: &str,
-) -> Option<Vec<Vec<Vec3>>> {
-    if fidelity != FIDELITY_HULL && is_convex(verts, faces) {
-        return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
-    }
-    let hulls: Vec<Vec<Vec3>> = if fidelity == FIDELITY_HULL {
-        vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
-    } else {
-        let decomposed = rustudio_core::crash::recoverable(|| {
-            let decomp = VHACD::decompose(&params(fidelity), verts, faces, true);
-            decomp
-                .compute_exact_convex_hulls(verts, faces)
-                .into_iter()
-                .map(|(pts, _)| {
-                    pts.iter()
-                        .map(|v| Vec3::new(v.x, v.y, v.z))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|p| p.len() >= 4)
-                .collect::<Vec<_>>()
-        });
-        match decomposed {
-            Ok(h) => h,
-            Err(_) => {
-                eprintln!("collision: decomposition of {label} failed; using its convex hull");
-                vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+/// All finite, deduplicated vertices of a mesh in its unit box (even if all triangles are degenerate).
+fn mesh_points(id: &str) -> Option<Vec<Vec3>> {
+    let tris = rustudio_core::assets::mesh_triangles(id)?;
+    let mut seen: HashMap<[u32; 3], ()> = HashMap::new();
+    let mut pts = Vec::new();
+    for t in tris.iter() {
+        for &p in t {
+            let Some(p) = clean_vec3(p) else { continue };
+            let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+            if seen.insert(key, ()).is_none() {
+                pts.push(p);
             }
         }
-    };
-    (!hulls.is_empty()).then_some(hulls)
+    }
+    (pts.len() >= 3).then_some(pts)
 }
 
 /// How far (unit box) a mesh's surface may dip under its convex hull and
@@ -298,7 +402,7 @@ const CONVEX_TOLERANCE: f32 = 0.01;
 /// hulls drop faces: Map 3's spawn-stair ramp has no lower slope), and
 /// V-HACD's flood fill leaks through the hole and leaves most of the solid
 /// out (the ramp's lower half was hollow: players walked into its middle).
-fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
+fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]], tol: f32) -> bool {
     use rapier3d::parry::transformation::try_convex_hull;
     // (flat or degenerate meshes fail here and go to V-HACD as before)
     let Ok(Ok((hp, hf))) = rustudio_core::crash::recoverable(|| try_convex_hull(verts)) else {
@@ -330,25 +434,77 @@ fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
         let [a, b, c] = f.map(|i| verts[i as usize]);
         [a, b, c, (a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5, (a + b + c) / 3.0]
             .into_iter()
-            .all(|p| depth(p) <= CONVEX_TOLERANCE)
+            .all(|p| depth(p) <= tol)
     })
 }
 
 /// Computes the hulls for a mesh (no caching; runs on a worker).
 fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    if fidelity == FIDELITY_HULL {
+        if let Some(h) = load_cached(id, fidelity) {
+            return Some(h);
+        }
+        let pts = mesh_geometry(id)
+            .map(|(v, _)| v.into_iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect::<Vec<_>>())
+            .or_else(|| mesh_points(id))?;
+        if pts.len() < 3 {
+            return None;
+        }
+        let hulls = vec![pts];
+        save_cached(id, fidelity, &hulls);
+        return Some(hulls);
+    }
+
     // A convex mesh is its own hull at every fidelity (checked before the
     // disk cache: older cache files hold V-HACD's pieces of these).
-    let geometry = (fidelity != FIDELITY_HULL).then(|| mesh_geometry(id)).flatten();
+    let geometry = mesh_geometry(id);
+    let convex_tol = if fidelity == FIDELITY_PRECISE {
+        0.005
+    } else {
+        CONVEX_TOLERANCE
+    };
     if let Some((verts, faces)) = &geometry {
-        if is_convex(verts, faces) {
+        if is_convex(verts, faces, convex_tol) {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
         }
     }
     if let Some(h) = load_cached(id, fidelity) {
         return Some(h);
     }
-    let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
-    let hulls = decompose_geometry(&verts, &faces, fidelity, id)?;
+    let Some((verts, faces)) = geometry else {
+        // Mesh has no non-degenerate triangles, but may still have >= 3 valid vertices.
+        let pts = mesh_points(id)?;
+        return Some(vec![pts]);
+    };
+
+    // parry's VHACD can panic or produce 0 hulls on thin/open/degenerate meshes.
+    // Catch panics and fall back cleanly to the sanitized convex hull when empty.
+    let decomposed = rustudio_core::crash::recoverable(|| {
+        let decomp = VHACD::decompose(&params(fidelity), &verts, &faces, true);
+        decomp
+            .compute_exact_convex_hulls(&verts, &faces)
+            .into_iter()
+            .map(|(pts, _)| {
+                pts.iter()
+                    .filter_map(|v| clean_vec3(Vec3::new(v.x, v.y, v.z)))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|p| p.len() >= 3)
+            .collect::<Vec<_>>()
+    });
+    let hulls: Vec<Vec<Vec3>> = match decomposed {
+        Ok(h) if !h.is_empty() => h,
+        Ok(_) => {
+            vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+        }
+        Err(_) => {
+            eprintln!("collision: decomposition of {id} failed; using its convex hull");
+            vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+        }
+    };
+    if hulls.is_empty() {
+        return None;
+    }
     save_cached(id, fidelity, &hulls);
     Some(hulls)
 }
@@ -362,81 +518,47 @@ pub enum Lookup {
     Unavailable,
 }
 
-/// True while a mesh collider is waiting on background work (V-HACD on native,
-/// or async mesh download on single-threaded `wasm32`).
-pub fn is_pending(id: &str, fidelity: u32) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = fidelity;
-        if rustudio_core::assets::mesh_triangles(id).is_some() {
-            return false;
-        }
-        return rustudio_core::assets::asset_ref(id).is_some_and(|a| {
-            matches!(
-                rustudio_core::assets::public_prefetch(a.id),
-                rustudio_core::assets::Fetch::Pending
-            )
-        });
-    }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        let _ = (id, fidelity);
-        false
-    }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    {
-        matches!(hulls(id, fidelity), Lookup::Pending)
+/// Whether the mesh is currently waiting on asset bytes to arrive (not permanently failed).
+pub fn is_missing(id: &str, fidelity: u32) -> bool {
+    let s = store();
+    let key = (id.to_string(), fidelity);
+    let states = s.states.lock().unwrap_or_else(|e| e.into_inner());
+    match states.get(&key) {
+        Some(State::Missing(first, _)) => first.elapsed() < std::time::Duration::from_secs(30),
+        _ => false,
     }
 }
 
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
 /// starting the work in the background the first time.
 pub fn hulls(id: &str, fidelity: u32) -> Lookup {
-    // On single-threaded wasm32 there are no V-HACD worker threads; wait for
-    // remote mesh bytes via async prefetch, then compute a fast convex hull
-    // inline (anchored Default/Precise parts use `col::trimesh` in physics.rs).
-    #[cfg(target_arch = "wasm32")]
-    let fidelity = {
-        let _ = fidelity;
-        if rustudio_core::assets::mesh_triangles(id).is_none() {
-            if is_pending(id, FIDELITY_HULL) {
-                return Lookup::Pending;
-            }
-            return Lookup::Unavailable;
-        }
-        FIDELITY_HULL
-    };
-    // On iOS, never queue background V-HACD decompositions (which can spike
-    // RAM by hundreds of MiB when thousands of MeshParts enter Workspace at
-    // once). Anchored Default/Precise MeshParts use `col::trimesh` directly in
-    // physics.rs, while Hull / unanchored callers get a fast single convex hull.
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    let fidelity = {
-        let _ = fidelity;
-        FIDELITY_HULL
-    };
     let s = store();
     let key = (id.to_string(), fidelity);
+    let now = std::time::Instant::now();
     {
-        let mut states = s.states.lock().expect("collision states");
-        match states.get(&key) {
+        let mut states = s.states.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_first = match states.get(&key) {
             Some(State::Ready(h)) => return Lookup::Ready(h.clone()),
             Some(State::Pending) => return Lookup::Pending,
             Some(State::Failed) => return Lookup::Unavailable,
-            Some(State::Missing(t)) if t.elapsed() < std::time::Duration::from_millis(500) => return Lookup::Unavailable,
-            Some(State::Missing(_)) | None => {}
-        }
+            Some(State::Missing(_, last))
+                if !id.starts_with("rbxtemp://")
+                    && last.elapsed() < std::time::Duration::from_millis(500) =>
+            {
+                return Lookup::Unavailable;
+            }
+            Some(State::Missing(first, _)) => Some(*first),
+            None => None,
+        };
         // Hull is cheap: do it here; decompositions go to the workers.
         if fidelity == FIDELITY_HULL {
             let st = match compute(id, fidelity) {
                 Some(h) => State::Ready(Arc::new(h)),
-                None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(rustudio_core::time::Instant::now()),
+                None if rustudio_core::assets::mesh_triangles(id).is_none() => {
+                    State::Missing(prev_first.unwrap_or(now), now)
+                }
                 None => State::Failed,
             };
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            if states.len() >= 256 {
-                states.clear();
-            }
             states.insert(key, st.clone());
             return match st {
                 State::Ready(h) => Lookup::Ready(h),
@@ -444,12 +566,12 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
             };
         }
         if rustudio_core::assets::mesh_triangles(id).is_none() {
-            states.insert(key, State::Missing(rustudio_core::time::Instant::now()));
+            states.insert(key, State::Missing(prev_first.unwrap_or(now), now));
             return Lookup::Unavailable;
         }
         states.insert(key.clone(), State::Pending);
     }
-    s.queue.lock().expect("collision queue").push_back(key);
+    s.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(key);
     s.wake.notify_one();
     Lookup::Pending
 }
@@ -457,7 +579,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
 /// Waits (up to `timeout`) for a pending decomposition: for tests.
 #[allow(dead_code)]
 pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Lookup {
-    let start = rustudio_core::time::Instant::now();
+    let start = std::time::Instant::now();
     let mut fetched = false;
     loop {
         match hulls(id, fidelity) {
@@ -474,7 +596,7 @@ pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Look
                 if rustudio_core::assets::mesh_triangles(id).is_none() {
                     return Lookup::Unavailable;
                 }
-                store().states.lock().expect("collision states").remove(&(id.to_string(), fidelity));
+                store().states.lock().unwrap_or_else(|e| e.into_inner()).remove(&(id.to_string(), fidelity));
             }
             other => return other,
         }
@@ -482,19 +604,29 @@ pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Look
 }
 
 /// A collider shape from unit-box hulls stretched to a part's size.
-///
-/// Stretching a convex piece keeps its vertices and faces, so each piece is
-/// made once at unit size (`unit_pieces`) and a part's piece is a stretched
-/// copy (`ConvexPolyhedron::scaled`), not a new hull of the stretched
-/// points: a QuickHull per piece for every part size took 85-130 µs a
-/// MeshPart, 230 ms for a streamed batch of ~1,900.
-pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
-    let s = rp::Vector::new(size.x, size.y, size.z);
-    let mut parts: Vec<(rp::Pose, rp::SharedShape)> = unit_pieces(hulls)
-        .iter()
-        .filter_map(|p| p.clone().scaled(s))
-        .map(|p| (rp::Pose::IDENTITY, rp::SharedShape::new(p)))
-        .collect();
+/// Sanitizes NaN/Inf/duplicate points and handles thin/coplanar hulls cleanly.
+pub fn shape_from_hulls(hulls: &[Vec<Vec3>], size: Vec3) -> Option<rp::SharedShape> {
+    let size = sanitize_size(size);
+    let mut parts = Vec::new();
+    for h in hulls {
+        let pts: Vec<rp::Vector> = h
+            .iter()
+            .filter_map(|p| clean_vec3(*p))
+            .map(|p| rp::Vector::new(p.x * size.x, p.y * size.y, p.z * size.z))
+            .collect();
+        if let Some(s) = safe_convex_hull(&pts) {
+            parts.push((rp::Pose::IDENTITY, s));
+        }
+    }
+    if parts.is_empty() {
+        let all: Vec<rp::Vector> = hulls
+            .iter()
+            .flat_map(|h| h.iter())
+            .filter_map(|p| clean_vec3(*p))
+            .map(|p| rp::Vector::new(p.x * size.x, p.y * size.y, p.z * size.z))
+            .collect();
+        return safe_convex_hull(&all);
+    }
     match parts.len() {
         0 => None,
         1 => parts.pop().map(|(_, s)| s),
@@ -502,70 +634,21 @@ pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
     }
 }
 
-/// Each piece's convex hull at unit size (pieces with no volume left out),
-/// kept per hull set. The set is held with its entry, so its address isn't
-/// reused while listed.
-type UnitPieces = Arc<Vec<rapier3d::parry::shape::ConvexPolyhedron>>;
-fn unit_pieces(hulls: &Hulls) -> UnitPieces {
-    thread_local! {
-        static DONE: std::cell::RefCell<HashMap<usize, (Hulls, UnitPieces)>> = Default::default();
-    }
-    let key = Arc::as_ptr(hulls) as usize;
-    if let Some(out) = DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
-        return out;
-    }
-    let out: UnitPieces = Arc::new(
-        hulls
-            .iter()
-            .filter_map(|h| {
-                let pts: Vec<rp::Vector> = h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect();
-                rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(&pts)
-            })
-            .collect(),
-    );
-    DONE.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= 4096 {
-            m.clear();
-        }
-        m.insert(key, (hulls.clone(), out.clone()));
-    });
-    out
+/// Direct sanitized convex hull from a mesh's vertices stretched to `size`.
+pub fn hull_shape(id: &str, size: Vec3) -> Option<rp::SharedShape> {
+    let size = sanitize_size(size);
+    let pts: Vec<rp::Vector> = mesh_points(id)?
+        .into_iter()
+        .map(|p| rp::Vector::new(p.x * size.x, p.y * size.y, p.z * size.z))
+        .collect();
+    safe_convex_hull(&pts)
 }
 
 /// A convex hull reduced to its extreme points along 50 fixed directions
 /// (the 26 of a cube's faces, edges and corners plus 24 between them): the
 /// touch shape of a moving non-colliding mesh, which is re-bounded every
 /// step. Hulls with few points are returned as they are.
-///
-/// Each input's result is kept: the same (cached) mesh shape is reduced
-/// again whenever a body is built or a character's signature is checked,
-/// which for a character's non-colliding mesh accessories was every frame
-/// (measured: ~2 % of a large game's gameplay thread). The input is held
-/// with its entry, so its address isn't reused while listed.
-type TouchHullDone = HashMap<usize, (rp::SharedShape, rp::SharedShape)>;
-thread_local! {
-    static TOUCH_HULL_DONE: std::cell::RefCell<TouchHullDone> = Default::default();
-}
-
 pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
-    let key = Arc::as_ptr(&s.0) as *const () as usize;
-    if let Some(out) = TOUCH_HULL_DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
-        return out;
-    }
-    let out = touch_hull_uncached(s);
-    TOUCH_HULL_DONE.with(|m| {
-        let mut m = m.borrow_mut();
-        let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
-        if m.len() >= cap {
-            m.clear();
-        }
-        m.insert(key, (s.clone(), out.clone()));
-    });
-    out
-}
-
-fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
     let Some(c) = s.as_convex_polyhedron() else { return s.clone() };
     let pts = c.points();
     if pts.len() <= 50 {
@@ -598,36 +681,40 @@ fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
             }
         }
     }
-    rp::SharedShape::convex_hull(&keep).unwrap_or_else(|| s.clone())
+    safe_convex_hull(&keep).unwrap_or_else(|| s.clone())
 }
 
-/// The mesh's own triangles stretched to a part's size (an anchored part's
-/// shape while its decomposition is being computed). The mesh is welded
-/// and its tree built once at unit size; each size stretches a copy (a
-/// tree stretched per axis still bounds its triangles), where welding and
-/// building it again for every part size cost ~15-25 ms a streamed batch.
+/// The mesh's own sanitized triangles stretched to a part's size (used for
+/// anchored PreciseConvexDecomposition static geometry and as an interim or
+/// fallback collider for anchored meshes).
 pub fn trimesh(id: &str, size: Vec3) -> Option<rp::SharedShape> {
-    use rapier3d::parry::shape::TriMesh;
-    thread_local! {
-        static UNIT: std::cell::RefCell<HashMap<String, TriMesh>> = Default::default();
+    use rapier3d::parry::shape::TriMeshFlags;
+    let size = sanitize_size(size);
+    let (verts, raw_faces) = mesh_geometry(id)?;
+    let verts: Vec<rp::Vector> = verts
+        .iter()
+        .map(|v| rp::Vector::new(v.x * size.x, v.y * size.y, v.z * size.z))
+        .collect();
+    let faces: Vec<[u32; 3]> = raw_faces
+        .into_iter()
+        .filter(|f| {
+            let a = verts[f[0] as usize];
+            let b = verts[f[1] as usize];
+            let c = verts[f[2] as usize];
+            is_nondegenerate_tri(a, b, c)
+        })
+        .collect();
+    if faces.is_empty() {
+        return None;
     }
-    let unit = match UNIT.with(|m| m.borrow().get(id).cloned()) {
-        Some(u) => u,
-        None => {
-            // (no entry while the bytes aren't here: asked again next time)
-            let (verts, faces) = mesh_geometry(id)?;
-            let u = TriMesh::new(verts, faces).ok()?;
-            UNIT.with(|m| {
-                let mut m = m.borrow_mut();
-                if m.len() >= 1024 {
-                    m.clear();
-                }
-                m.insert(id.to_string(), u.clone());
-            });
-            u
-        }
-    };
-    Some(rp::SharedShape::new(unit.scaled(rp::Vector::new(size.x, size.y, size.z))))
+    let flags = TriMeshFlags::FIX_INTERNAL_EDGES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+    rustudio_core::crash::recoverable(|| {
+        rp::SharedShape::trimesh_with_flags(verts.clone(), faces.clone(), flags)
+            .or_else(|_| rp::SharedShape::trimesh(verts, faces))
+            .ok()
+    })
+    .ok()
+    .flatten()
 }
 
 /// An L-shaped prism as OBJ text (our own geometry, for the tests): the
@@ -675,74 +762,6 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A part's shape from the pieces made once at unit size and stretched
-    /// (`shape_from_hulls`, `trimesh`) is the shape made from the stretched
-    /// points as it was: the same volume, box, inside and face normals.
-    #[test]
-    fn stretched_unit_shapes_match_shapes_of_stretched_points() {
-        let id = "rbxtemp://rustudio/test/l-shape-stretch.obj";
-        rustudio_core::assets::register_generated(id, l_prism_obj().into_bytes());
-        std::env::set_var("RUSTUDIO_CACHE_DIR", std::env::temp_dir().join("rustudio-collision-test"));
-        let Lookup::Ready(dec) = wait_ready(id, FIDELITY_PRECISE, std::time::Duration::from_secs(60)) else {
-            panic!("decomposition")
-        };
-        let iso = rp::Pose::IDENTITY;
-        for size in [Vec3::new(3.0, 1.0, 7.0), Vec3::new(0.2, 12.0, 1.5), Vec3::splat(2.0)] {
-            let s = rp::Vector::new(size.x, size.y, size.z);
-            let old: Vec<(rp::Pose, rp::SharedShape)> = dec
-                .iter()
-                .filter_map(|h| rp::SharedShape::convex_hull(&h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z) * s).collect::<Vec<_>>()))
-                .map(|sh| (iso, sh))
-                .collect();
-            let old = rp::SharedShape::compound(old);
-            // Each stretched piece's face normals are its faces' own: the
-            // plane along a normal through the farthest point holds a face's
-            // three or more corners.
-            for unit in unit_pieces(&dec).iter() {
-                let stretched = unit.clone().scaled(s).unwrap();
-                for f in stretched.faces() {
-                    let d: Vec<f32> = stretched.points().iter().map(|p| p.dot(f.normal)).collect();
-                    let top = d.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let on = d.iter().filter(|x| **x > top - 1e-4 * size.max_element()).count();
-                    assert!(on >= 3, "{size}: face normal {} touches {on} corners", f.normal);
-                }
-            }
-            // (twice: the second from the kept pieces)
-            // QuickHull drops points within its epsilon of a face, which isn't
-            // the same set at unit size and stretched: the volumes agree to
-            // well under 1 % (the L's exact one is 0.75 × the box), and points
-            // clear of the surface are inside or out alike.
-            for _ in 0..2 {
-                let new = shape_from_hulls(&dec, size).unwrap();
-                let (va, vb) = (old.mass_properties(1.0).mass(), new.mass_properties(1.0).mass());
-                assert!((va - vb).abs() < 1e-2 * va, "{size}: volume {vb} vs {va}");
-                let (a, b) = (old.compute_local_aabb(), new.compute_local_aabb());
-                assert!((a.mins - b.mins).length() < 1e-4 && (a.maxs - b.maxs).length() < 1e-4, "{size}: box");
-                for k in 0..200u32 {
-                    let f = |i: u32| ((k * 7919 + i * 104729) % 1000) as f32 / 1000.0 - 0.5;
-                    let q = rp::Vector::new(f(1), f(2), f(3)) * s;
-                    if old.distance_to_local_point(q, true) < 0.05 * size.min_element() {
-                        continue;
-                    }
-                    assert_eq!(old.contains_local_point(q), new.contains_local_point(q), "{size}: {q}");
-                }
-            }
-            let (verts, faces) = mesh_geometry(id).unwrap();
-            let old = rp::SharedShape::trimesh(verts.iter().map(|v| *v * s).collect(), faces).unwrap();
-            for _ in 0..2 {
-                let new = trimesh(id, size).unwrap();
-                let (a, b) = (old.compute_local_aabb(), new.compute_local_aabb());
-                assert!((a.mins - b.mins).length() < 1e-4 && (a.maxs - b.maxs).length() < 1e-4, "{size}: mesh box");
-                for k in 0..50u32 {
-                    let f = |i: u32| ((k * 7919 + i * 104729) % 1000) as f32 / 1000.0 - 0.5;
-                    let ray = rp::Ray::new(rp::Vector::new(f(1), f(2), -1.0) * s, rp::Vector::new(0.0, 0.0, 1.0));
-                    let (ta, tb) = (old.cast_local_ray(&ray, 100.0, true), new.cast_local_ray(&ray, 100.0, true));
-                    assert!(ta.zip(tb).map_or(ta.is_none() && tb.is_none(), |(x, y)| (x - y).abs() < 1e-4), "{size}: ray {ta:?} vs {tb:?}");
-                }
-            }
-        }
-    }
 
     /// A moving sensor's touch hull: at most 50 points, the same extent
     /// along the axes, and inside the full hull.
@@ -853,5 +872,257 @@ mod tests {
         // Above the slope stays out.
         let above = rp::Vector::new(0.0, 0.2 * size.y, -0.3 * size.z);
         assert!(!shape.contains_local_point(above));
+    }
+
+    #[test]
+    fn sanitize_strips_nan_inf_and_degenerate_triangles() {
+        let tris = vec![
+            // Valid triangle
+            [Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.0, 0.5, 0.0)],
+            // NaN vertex
+            [Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            // Inf vertex
+            [Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            // Collinear zero-area triangle
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.25, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0)],
+            // Duplicate vertex triangle
+            [Vec3::new(0.1, 0.1, 0.0), Vec3::new(0.1, 0.1, 0.0), Vec3::new(0.2, 0.3, 0.0)],
+        ];
+        let (verts, faces) = sanitize_triangles(&tris).expect("one valid triangle remains");
+        assert_eq!(faces.len(), 1);
+        assert_eq!(verts.len(), 3);
+        assert!(verts.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()));
+    }
+
+    #[test]
+    fn thin_coplanar_and_nan_hull_never_returns_none() {
+        // Flat triangle in XY plane plus NaN, Inf, and duplicate points.
+        let pts = vec![
+            rp::Vector::new(-2.0, -1.0, 0.0),
+            rp::Vector::new(2.0, -1.0, -0.0),
+            rp::Vector::new(0.0, 2.0, 0.0),
+            rp::Vector::new(-2.0, -1.0, 0.0), // duplicate
+            rp::Vector::new(f32::NAN, 0.0, 0.0),
+            rp::Vector::new(0.0, f32::INFINITY, 0.0),
+        ];
+        let shape = safe_convex_hull(&pts).expect("thin coplanar triangle must produce a thickened hull");
+        // Center of triangle should be inside; far outside corner of its AABB should be outside!
+        assert!(shape.contains_local_point(rp::Vector::new(0.0, 0.0, 0.0)));
+        assert!(
+            !shape.contains_local_point(rp::Vector::new(-1.9, 1.9, 0.0)),
+            "thickened triangle hull must preserve triangular silhouette instead of turning into a full AABB"
+        );
+    }
+
+    #[test]
+    fn hollow_room_mesh_has_open_interior_under_precise_and_default() {
+        // A hollow cube room with a doorway on +Z: 5 walls (floor, ceiling, -X, +X, -Z).
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        let mut add_box = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let v = [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ];
+            for p in v {
+                obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
+            }
+            let faces = [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [3, 7, 6], [3, 6, 2],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ];
+            for f in faces {
+                obj += &format!("f {} {} {}\n", vi + f[0], vi + f[1], vi + f[2]);
+            }
+            vi += 8;
+        };
+        add_box(0.0, 0.0, 0.0, 4.0, 0.4, 4.0); // floor
+        add_box(0.0, 3.6, 0.0, 4.0, 4.0, 4.0); // ceiling
+        add_box(0.0, 0.4, 0.0, 0.4, 3.6, 4.0); // -X wall
+        add_box(3.6, 0.4, 0.0, 4.0, 3.6, 4.0); // +X wall
+        add_box(0.0, 0.4, 0.0, 4.0, 3.6, 0.4); // -Z back wall
+
+        let id = "rbxtemp://rustudio/import/fbx/hollow_room_test.obj";
+        rustudio_core::assets::register_generated(id, obj.into_bytes());
+        std::env::set_var(
+            "RUSTUDIO_CACHE_DIR",
+            std::env::temp_dir().join("rustudio-collision-room-test"),
+        );
+
+        let size = Vec3::splat(10.0);
+        // Trimesh (anchored Precise)
+        let tri = trimesh(id, size).expect("hollow room trimesh");
+        let pose = rp::Pose::IDENTITY;
+        // Ray from outside doorway (+Z) into room center must NOT hit an invisible wall at z = +5;
+        // it should travel all the way through the room and hit the back wall at z ≈ -4.
+        let ray_in = rp::Ray::new(rp::Vector::new(0.0, 0.0, 8.0), rp::Vector::NEG_Z);
+        let toi = tri
+            .cast_ray(&pose, &ray_in, 20.0, true)
+            .expect("ray entering doorway should hit back wall");
+        assert!(
+            toi > 11.0 && toi < 13.0,
+            "expected ray to pass doorway (toi ≈ 12.0 to back wall), got {toi}"
+        );
+
+        // VHACD decomposition (Default / dynamic Precise)
+        let Lookup::Ready(dec) = wait_ready(id, FIDELITY_PRECISE, std::time::Duration::from_secs(60)) else {
+            panic!("hollow room decomposition failed");
+        };
+        let dec_shape = shape_from_hulls(&dec, size).expect("hollow room hull shape");
+        assert!(
+            !dec_shape.contains_local_point(rp::Vector::ZERO),
+            "center of hollow room must be empty under PreciseConvexDecomposition"
+        );
+        // Solid back wall (local z = -4.5) must be solid.
+        assert!(
+            dec_shape.contains_local_point(rp::Vector::new(0.0, 0.0, -4.5)),
+            "back wall of hollow room must be solid"
+        );
+    }
+
+    #[test]
+    fn tiny_scale_mesh_triangles_are_not_over_stripped() {
+        // High-detail unit-box triangles with edge length 0.0005 (area2 ≈ 4.7e-14 < old 1e-12 cutoff)
+        // alongside genuinely collinear and NaN triangles.
+        let tris = vec![
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0005, 0.0, 0.0),
+                Vec3::new(0.0, 0.0005, 0.0),
+            ],
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0005, 0.0, 0.0),
+                Vec3::new(0.001, 0.0, 0.0), // collinear
+            ],
+            [
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(0.0, 0.5, 0.0),
+            ],
+        ];
+        let (verts, faces) = sanitize_triangles(&tris).expect("small valid triangle must survive");
+        assert_eq!(faces.len(), 1);
+        assert_eq!(verts.len(), 3);
+
+        // Simulated tiny-scale imported mesh (e.g. scaled to 0.02 studs) with fine triangles.
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        for ix in 0..20 {
+            for iy in 0..20 {
+                let x0 = ix as f32 * 0.005;
+                let y0 = iy as f32 * 0.005;
+                let x1 = x0 + 0.005;
+                let y1 = y0 + 0.005;
+                obj += &format!(
+                    "v {x0} {y0} 0.0
+v {x1} {y0} 0.0
+v {x1} {y1} 0.0
+v {x0} {y1} 0.0
+"
+                );
+                obj += &format!("f {} {} {}
+f {} {} {}
+", vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
+                vi += 4;
+            }
+        }
+        let id = "rbxtemp://rustudio/import/glb/tiny_scale_002_test.obj";
+        rustudio_core::assets::register_generated(id, obj.into_bytes());
+        let tri = trimesh(id, Vec3::splat(0.02))
+            .expect("0.02-scale imported mesh must keep its valid triangles");
+        let tm = tri.as_trimesh().expect("trimesh shape");
+        assert!(
+            tm.num_triangles() >= 400,
+            "expected fine triangles to survive at 0.02 scale, got {}",
+            tm.num_triangles()
+        );
+    }
+
+    #[test]
+    fn open_tunnel_stays_passable_and_walls_stay_solid_under_precise_and_trimesh() {
+        // 4-wall square tunnel open at both -Z and +Z ends.
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        let mut add_box = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let v = [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ];
+            for p in v {
+                obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
+            }
+            let faces = [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [3, 7, 6], [3, 6, 2],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ];
+            for f in faces {
+                obj += &format!("f {} {} {}\n", vi + f[0], vi + f[1], vi + f[2]);
+            }
+            vi += 8;
+        };
+        add_box(0.0, 0.0, 0.0, 4.0, 0.5, 8.0); // floor
+        add_box(0.0, 3.5, 0.0, 4.0, 4.0, 8.0); // ceiling
+        add_box(0.0, 0.5, 0.0, 0.5, 3.5, 8.0); // -X wall
+        add_box(3.5, 0.5, 0.0, 4.0, 3.5, 8.0); // +X wall
+
+        let id = "rbxtemp://rustudio/import/gltf/open_tunnel_test.obj";
+        rustudio_core::assets::register_generated(id, obj.into_bytes());
+        let size = Vec3::new(10.0, 10.0, 20.0);
+        let pose = rp::Pose::IDENTITY;
+        let ray_through = rp::Ray::new(rp::Vector::new(0.0, 0.0, -15.0), rp::Vector::Z);
+
+        // Anchored Precise trimesh: ray flies completely through tunnel.
+        let tri = trimesh(id, size).expect("tunnel trimesh");
+        assert!(tri.cast_ray(&pose, &ray_through, 40.0, true).is_none());
+
+        // Dynamic Precise VHACD: center stays open and side wall stays solid.
+        let Lookup::Ready(dec) = wait_ready(id, FIDELITY_PRECISE, std::time::Duration::from_secs(60))
+        else {
+            panic!("tunnel decomposition failed");
+        };
+        let shape = shape_from_hulls(&dec, size).expect("tunnel shape");
+        assert!(
+            !shape.contains_local_point(rp::Vector::ZERO),
+            "open tunnel center must stay passable"
+        );
+        assert!(
+            shape.contains_local_point(rp::Vector::new(-4.5, 0.0, 0.0)),
+            "tunnel side wall must remain solid"
+        );
+    }
+
+    #[test]
+    fn rbxtemp_mesh_skips_persistent_disk_cache() {
+        let dir = std::env::temp_dir().join("rustudio-rbxtemp-nocache-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("RUSTUDIO_CACHE_DIR", &dir);
+        let id = "rbxtemp://rustudio/import/stl/ephemeral_test.obj";
+        rustudio_core::assets::register_generated(id, l_prism_obj().into_bytes());
+        let Lookup::Ready(_) = hulls(id, FIDELITY_HULL) else {
+            panic!("hull");
+        };
+        assert!(
+            !cache_file(id, FIDELITY_HULL).exists(),
+            "ephemeral rbxtemp:// meshes must not pollute persistent disk cache"
+        );
+    }
+}
+
+/// Evicts completed V-HACD convex-hull decompositions from the process-wide cache
+/// to reclaim RAM on place switch or Android memory pressure.
+pub fn clear_cache() {
+    let s = store();
+    if let Ok(mut states) = s.states.lock() {
+        states.retain(|_, v| matches!(v, State::Pending));
+        states.shrink_to_fit();
     }
 }

@@ -7,7 +7,7 @@
 //! finished. `take()` hands the bench the per-label milliseconds and each
 //! finished frame's total (the sum of its spans: the timed encoders only, not
 //! egui's own pass or the present). Results lag the frame they measure by a
-//! frame or two (OpenGL: three more, `RESOLVE_AFTER`). Needs the adapter's TIMESTAMP_QUERY and
+//! frame or two. Needs the adapter's TIMESTAMP_QUERY and
 //! TIMESTAMP_QUERY_INSIDE_ENCODERS. Automatic quality uses the scene's
 //! encoder start and end timestamps in both timing modes.
 
@@ -21,15 +21,11 @@ const RING: usize = 4;
 const FREE: u8 = 0;
 const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
-/// Recorded and submitted, its queries not resolved yet (OpenGL: see
-/// `RESOLVE_AFTER`).
-const RECORDED: u8 = 3;
-/// OpenGL: frames a slot waits before its queries are resolved. wgpu-hal's
-/// GL resolve reads each query with `glGetQueryObject(GL_QUERY_RESULT)`,
-/// which blocks until the GPU has finished that frame: resolved at once it
-/// held every frame's CPU until its GPU work was done (16.5 ms a frame in
-/// Play on an Intel HD 4000, bench `gpu_timing_end_frame`). A driver queues
-/// up to three frames, so three frames on the results are there.
+const MAP_FAILED: u8 = 3;
+/// Recorded and submitted, its queries not resolved yet (OpenGL: see `RESOLVE_AFTER`).
+const RECORDED: u8 = 4;
+/// OpenGL: frames a slot waits before its queries are resolved so `glGetQueryObject`
+/// does not stall the CPU waiting for the current frame's GPU work to finish.
 const RESOLVE_AFTER: u64 = 3;
 
 fn benchmark_enabled() -> bool {
@@ -43,8 +39,7 @@ pub(crate) fn set_automatic(enabled: bool) {
     AUTOMATIC.store(enabled, Ordering::Relaxed);
 }
 
-/// Whether GPU spans are timed now (`end_frame` does nothing otherwise).
-pub fn on() -> bool {
+fn on() -> bool {
     benchmark_enabled() || AUTOMATIC.load(Ordering::Relaxed) || rustudio_core::profiler::gpu_wanted()
 }
 
@@ -77,7 +72,7 @@ struct Slot {
     /// The profiler's clock when the frame's work was submitted (where its
     /// GPU spans are placed on the timeline).
     cpu_ns: u64,
-    /// The `State::frame` it was recorded in (RECORDED).
+    /// The `State::frame` it was recorded in (`RECORDED`).
     recorded_at: u64,
 }
 
@@ -109,7 +104,6 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
     rustudio_core::bench::set_gpu_timing(take);
     let bytes = MAX_QUERIES as u64 * 8;
     let late_resolve = device.adapter_info().backend == wgpu::Backend::Gl;
-    // (late, the slots waiting to be resolved add to the ring)
     let ring = if late_resolve { RING + RESOLVE_AFTER as usize } else { RING };
     let slots = (0..ring)
         .map(|_| Slot {
@@ -197,8 +191,7 @@ pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
 }
 
 /// Once per frame, after the frame's work is submitted: resolve this frame's
-/// queries (OpenGL: those of the frame `RESOLVE_AFTER` back) and collect
-/// earlier frames that finished.
+/// queries and collect earlier frames that finished.
 pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     if !on() {
         return;
@@ -237,7 +230,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             slot.state.store(MAPPING, Ordering::Release);
             let state = slot.state.clone();
             slot.read.slice(..slot.used as u64 * 8).map_async(wgpu::MapMode::Read, move |r| {
-                state.store(if r.is_ok() { MAPPED } else { FREE }, Ordering::Release);
+                state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
             });
         }
     }
@@ -246,7 +239,15 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     let _ = device.poll(wgpu::PollType::Poll);
     let period = st.period_ns;
     for slot in st.slots.iter_mut() {
-        if slot.state.load(Ordering::Acquire) != MAPPED {
+        let state = slot.state.load(Ordering::Acquire);
+        if state == MAP_FAILED {
+            slot.used = 0;
+            slot.spans.clear();
+            slot.scene_span = None;
+            slot.state.store(FREE, Ordering::Release);
+            continue;
+        }
+        if state != MAPPED {
             continue;
         }
         if let Ok(data) = slot.read.slice(..slot.used as u64 * 8).get_mapped_range() {
@@ -323,12 +324,18 @@ pub fn take() -> (Vec<(&'static str, f64)>, Vec<f64>) {
     }
 }
 
-/// The timestamp encoders around a submit timed as `label`: (before,
-/// after), None with the switch off. Doesn't disturb a `begin`/`mark` run
-/// being recorded in another encoder meanwhile.
-fn bracket(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> Option<(wgpu::CommandEncoder, wgpu::CommandEncoder)> {
+/// `queue.submit(bufs)`, timed as `label` (a timestamp before and after,
+/// in their own command buffers) with the switch on. Doesn't disturb a
+/// `begin`/`mark` run being recorded in another encoder meanwhile.
+pub fn submit(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    bufs: impl IntoIterator<Item = wgpu::CommandBuffer>,
+) {
     if !detailed() || UNSUPPORTED.get().is_some() {
-        return None;
+        queue.submit(bufs);
+        return;
     }
     let saved = STATE.lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().map(|s| (s.last, s.encoder_start));
@@ -339,35 +346,5 @@ fn bracket(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> O
     if let Some(st) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         (st.last, st.encoder_start) = saved.unwrap_or_default();
     }
-    Some((a, b))
-}
-
-/// `encoders` finished and submitted on the render thread (render_thread.rs),
-/// timed as `label` (a timestamp before and after, in their own command
-/// buffers) with the switch on.
-pub fn submit(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &'static str,
-    encoders: impl IntoIterator<Item = wgpu::CommandEncoder>,
-) {
-    let all = match bracket(device, queue, label) {
-        Some((a, b)) => std::iter::once(a).chain(encoders).chain(std::iter::once(b)).collect(),
-        None => encoders.into_iter().collect(),
-    };
-    crate::render_thread::perform(queue, all, None);
-}
-
-/// `queue.submit(bufs)` here and now, timed as `label` (after
-/// `render_thread::wait`: egui's paint offscreen).
-pub fn submit_finished(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &'static str,
-    bufs: impl IntoIterator<Item = wgpu::CommandBuffer>,
-) {
-    match bracket(device, queue, label) {
-        Some((a, b)) => queue.submit(std::iter::once(a.finish()).chain(bufs).chain(std::iter::once(b.finish()))),
-        None => queue.submit(bufs),
-    };
+    queue.submit(std::iter::once(a.finish()).chain(bufs).chain(std::iter::once(b.finish())));
 }

@@ -100,13 +100,6 @@ struct Transport {
     rx:mpsc::Receiver<serde_json::Value>,
 }
 pub fn install_backend(lua:&Lua,local:bool)->mlua::Result<()> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (lua, local);
-        return Ok(());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     if local{return Ok(())}
     let remote:Table=lua.named_registry_value("rustudio_messaging_remote")?;
     let wire:Table=lua.named_registry_value("rustudio_data_wire")?;
@@ -155,7 +148,6 @@ pub fn install_backend(lua:&Lua,local:bool)->mlua::Result<()> {
         serde_json::to_string(&frames).map_err(mlua::Error::external)
     })?;
     lua.load(REMOTE_SOURCE).set_name("=rustudio.data.csm").call::<()>((remote,wire,submit,poll))
-    }
 }
 const REMOTE_SOURCE:&str=r###"
 local remote,wire,submit,poll=...

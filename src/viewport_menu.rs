@@ -1,119 +1,89 @@
 //! Studio's viewport menu. Commands share the ribbon's availability and dispatch.
 use crate::app::Editor;
-use egui::{Key, Layout, PointerButton, Popup, PopupAnchor, PopupCloseBehavior, PopupKind, Response, Ui};
+use egui::{PointerButton, Rect, Response, Sense, Stroke, Ui, Vec2};
+
+fn viewport_menu_item(
+    ui: &mut Ui,
+    pal: &crate::studio_ui::theme::ThemePalette,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: Option<bool>,
+    col: f32,
+    w: f32,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(r, 4.0, pal.hover);
+    }
+    let c = if enabled { pal.text } else { pal.text_dim };
+    if checked == Some(true) {
+        let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
+        rustudio_engine::ti::paint(p, cr, "check", if enabled { pal.accent } else { pal.text_dim });
+    }
+    let font = egui::FontId::proportional(13.0);
+    p.text(egui::pos2(r.min.x + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), c);
+    if !shortcut.is_empty() {
+        let shortcut = crate::studio_ui::shortcut_label(shortcut);
+        let sc_col = if enabled { pal.text_muted } else { pal.text_dim };
+        p.text(egui::pos2(r.min.x + col, r.center().y), egui::Align2::LEFT_CENTER, shortcut, font, sc_col);
+    }
+    resp
+}
 
 impl Editor {
     pub(crate) fn viewport_context_menu(&mut self, ui: &mut Ui, response: &Response) {
-        if self.game.is_playing() {
-            self.ui.viewport_menu_pos = None;
-            self.ui.viewport_menu_rect = None;
-            return;
-        }
-
-        let ctx = ui.ctx().clone();
-        let (
-            esc_pressed,
-            focused,
-            primary_pressed,
-            middle_pressed,
-            secondary_pressed,
-            press_pos,
-        ) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::Escape),
-                i.focused,
-                i.pointer.primary_pressed(),
-                i.pointer.button_pressed(PointerButton::Middle),
-                i.pointer.secondary_pressed(),
-                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-            )
-        });
-
-        let prev_rect = self.ui.viewport_menu_rect;
-        let was_open = self.ui.viewport_menu_pos.is_some();
-
-        // Dismiss immediately on Escape, focus loss, any secondary press (so rapid
-        // right-click spamming or right-drag camera look never leaves the menu stuck),
-        // or a primary/middle press outside the open menu rect.
-        if was_open {
-            let press_inside_menu = press_pos
-                .zip(prev_rect)
-                .is_some_and(|(p, r)| r.contains(p));
-            if esc_pressed
-                || !focused
-                || secondary_pressed
-                || ((primary_pressed || middle_pressed) && !press_inside_menu)
-            {
-                self.ui.viewport_menu_pos = None;
-                self.ui.viewport_menu_rect = None;
-            }
-        }
-
-        // Open (or cleanly reposition) on a non-drag secondary click release on the viewport.
-        if response.clicked_by(PointerButton::Secondary)
-            && self.game.look_grab.is_none()
-            && self.drag.is_none()
-            && self.part_drag.is_none()
-        {
-            if let Some(p) = response.interact_pointer_pos().or_else(|| response.hover_pos()) {
-                let clicked_old_menu = was_open && prev_rect.is_some_and(|r| r.contains(p));
-                if !clicked_old_menu {
-                    let hit = self
-                        .ui
-                        .show_gui
-                        .then(|| self.game.gui.object_at(p))
-                        .flatten()
-                        .or_else(|| self.pick(response.rect, p, ctx.input(|i| i.modifiers.alt)));
-                    match hit {
-                        Some(r) if !self.game.doc.selection.contains(&r) => self.select(vec![r]),
-                        None => self.select(Vec::new()),
-                        _ => {}
-                    }
-                    self.ui.viewport_menu_pos = Some(p);
-                    self.ui.viewport_menu_rect = None;
+        if self.game.is_playing() { return; }
+        if response.clicked_by(PointerButton::Secondary) {
+            if let Some(p) = response.interact_pointer_pos() {
+                let hit = self
+                    .game
+                    .gui
+                    .object_at(p)
+                    .or_else(|| self.pick(response.rect, p, ui.input(|i| i.modifiers.alt)));
+                match hit {
+                    Some(r) if !self.game.doc.selection.contains(&r) => self.select(vec![r]),
+                    None => self.select(Vec::new()),
+                    _ => {}
                 }
             }
         }
-
-        let Some(anchor_pos) = self.ui.viewport_menu_pos else {
-            return;
-        };
-
-        let group_label = if self.game.doc.should_group_as_frame(&self.game.doc.selection) {
-            "Group as Frame"
-        } else {
-            "Group as Model"
-        };
         let mut action = None;
-        let popup_id = response.id.with("viewport_context_menu");
-        let popup_resp = Popup::new(
-            popup_id,
-            ctx.clone(),
-            PopupAnchor::Position(anchor_pos),
-            response.layer_id,
-        )
-        .kind(PopupKind::Menu)
-        .layout(Layout::top_down_justified(egui::Align::Min))
-        .style(egui::containers::menu::menu_style)
-        .gap(0.0)
-        .open(true)
-        .close_behavior(PopupCloseBehavior::IgnoreClicks)
-        .show(|ui| {
+        response.context_menu(|ui| {
+            let pal = crate::studio_ui::theme::current();
+            {
+                let v = ui.visuals_mut();
+                v.window_fill = pal.popup_bg;
+                v.panel_fill = pal.popup_bg;
+                v.window_stroke = Stroke::new(1.0, pal.border);
+                v.window_corner_radius = egui::CornerRadius::same(8);
+                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.divider);
+                v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_dim);
+                v.widgets.inactive.bg_fill = pal.popup_bg;
+                v.widgets.inactive.weak_bg_fill = pal.popup_bg;
+                v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+                v.widgets.hovered.bg_fill = pal.hover;
+                v.widgets.hovered.weak_bg_fill = pal.hover;
+                v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text);
+                v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+            }
             ui.set_min_width(254.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
             let mut item = |ui: &mut Ui, label: &str, shortcut: &str, command: &'static str| {
                 let enabled = match command {
                     "parents" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some())),
                     "children" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| !i.children().is_empty())),
                     "focus" => self.selection_bounds().is_some(),
-                    "comment" => !self.game.doc.selection.is_empty(),
+                    "gui_to_scale" | "gui_to_offset" | "gui_z_up" | "gui_z_down" | "gui_center" | "gui_fill" => !self.selected_gui_objects().is_empty(),
                     _ => self.action_state(command).0,
                 };
                 // Checkable items (Align Dragged Objects) show their tick.
                 let checked = if command == "align_dragged" { self.action_state(command).1 } else { None };
-                let eff_sc = self.ui.shortcuts.menu_display_shortcut(command, shortcut);
-                if crate::studio_actions::menu_item_at(ui, label, &eff_sc, enabled, checked, 182.0, 254.0).clicked() {
+                if viewport_menu_item(ui, &pal, label, shortcut, enabled, checked, 182.0, 254.0).clicked() {
                     action = Some(command);
+                    ui.close();
                 }
             };
             item(ui,"Cut","Ctrl+X","cut");
@@ -125,8 +95,17 @@ impl Editor {
             item(ui,"Paste into at Original Location","","paste_into_original");
             item(ui,"Duplicate","Ctrl+D","duplicate");
             item(ui,"Delete","Del","delete");
+            if !self.selected_gui_objects().is_empty() {
+                ui.separator();
+                item(ui,"Convert to Scale","","gui_to_scale");
+                item(ui,"Convert to Offset","","gui_to_offset");
+                item(ui,"Bring Forward","","gui_z_up");
+                item(ui,"Send Backward","","gui_z_down");
+                item(ui,"Center in Parent","","gui_center");
+                item(ui,"Fill Parent","","gui_fill");
+            }
             ui.separator();
-            item(ui,group_label,"Ctrl+G","group");
+            item(ui,"Group as Model","Ctrl+G","group");
             item(ui,"Group as Folder","Ctrl+Alt+G","group_folder");
             item(ui,"Ungroup","Ctrl+U","ungroup");
             item(ui,"Union","Ctrl+Shift+G","union");
@@ -137,7 +116,6 @@ impl Editor {
             item(ui,"Select Parent(s)","","parents");
             item(ui,"Select Children","","children");
             item(ui,"Zoom to","F","focus");
-            item(ui,"Add Comment…","","comment");
             item(ui,"Show Orientation Indicator","","orientation_indicator");
             item(ui,"Align Dragged Objects","","align_dragged");
             ui.separator();
@@ -155,13 +133,64 @@ impl Editor {
             ui.separator();
             item(ui,"Help","","documentation");
         });
-        if let Some(ir) = popup_resp {
-            self.ui.viewport_menu_rect = Some(ir.response.rect);
-        }
         if let Some(action) = action {
-            self.ui.viewport_menu_pos = None;
-            self.ui.viewport_menu_rect = None;
             match action {
+                "gui_to_scale" => self.convert_gui_scale_offset(true),
+                "gui_to_offset" => self.convert_gui_scale_offset(false),
+                "gui_z_up" => self.bump_gui_zindex(1),
+                "gui_z_down" => self.bump_gui_zindex(-1),
+                "gui_center" => {
+                    let targets = self.selected_gui_objects();
+                    let mut changes = Vec::new();
+                    let pos_k = rbx_dom_weak::ustr("Position");
+                    let ap_k = rbx_dom_weak::ustr("AnchorPoint");
+                    for r in targets {
+                        let old_ap = self.game.doc.prop(r, "AnchorPoint");
+                        let old_pos = self.game.doc.prop(r, "Position");
+                        let new_ap = rbx_dom_weak::types::Variant::Vector2(rbx_dom_weak::types::Vector2::new(0.5, 0.5));
+                        let new_pos = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(0.5, 0),
+                            rbx_dom_weak::types::UDim::new(0.5, 0),
+                        ));
+                        self.game.doc.set_prop_live(r, ap_k, new_ap.clone());
+                        self.game.doc.set_prop_live(r, pos_k, new_pos.clone());
+                        changes.push((r, ap_k, old_ap, new_ap));
+                        changes.push((r, pos_k, old_pos, new_pos));
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.record_props("Center in Parent", changes);
+                    }
+                }
+                "gui_fill" => {
+                    let targets = self.selected_gui_objects();
+                    let mut changes = Vec::new();
+                    let pos_k = rbx_dom_weak::ustr("Position");
+                    let size_k = rbx_dom_weak::ustr("Size");
+                    let ap_k = rbx_dom_weak::ustr("AnchorPoint");
+                    for r in targets {
+                        let old_ap = self.game.doc.prop(r, "AnchorPoint");
+                        let old_pos = self.game.doc.prop(r, "Position");
+                        let old_size = self.game.doc.prop(r, "Size");
+                        let new_ap = rbx_dom_weak::types::Variant::Vector2(rbx_dom_weak::types::Vector2::new(0.0, 0.0));
+                        let new_pos = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                        ));
+                        let new_size = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(1.0, 0),
+                            rbx_dom_weak::types::UDim::new(1.0, 0),
+                        ));
+                        self.game.doc.set_prop_live(r, ap_k, new_ap.clone());
+                        self.game.doc.set_prop_live(r, pos_k, new_pos.clone());
+                        self.game.doc.set_prop_live(r, size_k, new_size.clone());
+                        changes.push((r, ap_k, old_ap, new_ap));
+                        changes.push((r, pos_k, old_pos, new_pos));
+                        changes.push((r, size_k, old_size, new_size));
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.record_props("Fill Parent", changes);
+                    }
+                }
                 "parents" | "children" => {
                     let mut refs = Vec::new();
                     for r in &self.game.doc.selection {
@@ -176,173 +205,8 @@ impl Editor {
                     self.select(refs);
                 }
                 "focus" => self.focus_selection(),
-                "comment" => {
-                    if let Some(&r) = self.game.doc.selection.first() {
-                        self.part_comments.open_composer(r);
-                    }
-                }
-                _ => self.ui_action(&ctx, action),
+                _ => self.ui_action(ui.ctx(), action),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::{Event, Modifiers, Pos2, RawInput, Rect, Sense, pos2, vec2};
-
-    fn run_frame(ctx: &egui::Context, ed: &mut Editor, events: Vec<Event>, time: f64) {
-        let mut raw = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
-            time: Some(time),
-            focused: true,
-            events,
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(std::mem::take(&mut raw), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-                let vp_layer = ui.layer_id();
-                let over_ui = ctx
-                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
-                    .is_some_and(|p| {
-                        ctx.layer_id_at(p)
-                            .is_some_and(|l| l != vp_layer && l.order != egui::Order::Background)
-                    });
-                let resp = ui.allocate_rect(
-                    rect,
-                    if over_ui { Sense::hover() } else { Sense::click_and_drag() },
-                );
-                ed.viewport_context_menu(ui, &resp);
-            });
-        });
-        out.textures_delta.clear();
-    }
-
-    fn right_click(ctx: &egui::Context, ed: &mut Editor, pos: Pos2, t: &mut f64) {
-        *t += 0.05;
-        run_frame(
-            ctx,
-            ed,
-            vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Secondary,
-                    pressed: true,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-            *t,
-        );
-        *t += 0.05;
-        run_frame(
-            ctx,
-            ed,
-            vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Secondary,
-                    pressed: false,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-            *t,
-        );
-    }
-
-    #[test]
-    fn right_click_reopens_cleanly_on_spam_and_closes_on_drag_or_outside_click() {
-        let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
-            &ctx,
-            None,
-            None,
-            None,
-            crate::app::Harness::test_empty(),
-            false,
-        );
-        let ed = &mut app.ed;
-        let mut t = 1.0;
-
-        // Warm-up frame so viewport area exists.
-        run_frame(&ctx, ed, vec![], t);
-        assert!(ed.ui.viewport_menu_pos.is_none());
-
-        // 1. Right-click at P1 opens menu at P1.
-        let p1 = pos2(200.0, 200.0);
-        right_click(&ctx, ed, p1, &mut t);
-        assert_eq!(ed.ui.viewport_menu_pos, Some(p1));
-
-        // 2. Spam right-click rapidly at 6 different spots outside the menu:
-        //    every click must cleanly reposition to the new spot (never close or stick).
-        for i in 0..6 {
-            let p = pos2(800.0 - (i as f32) * 90.0, 120.0 + (i as f32) * 40.0);
-            right_click(&ctx, ed, p, &mut t);
-            assert_eq!(
-                ed.ui.viewport_menu_pos,
-                Some(p),
-                "right-click #{i} at {p:?} should reopen menu at {p:?}"
-            );
-        }
-
-        // 3. Right-click-drag outside the menu dismisses it immediately and keeps it closed.
-        t += 0.05;
-        let d_start = pos2(900.0, 300.0);
-        let d_end = pos2(980.0, 340.0);
-        run_frame(
-            &ctx,
-            ed,
-            vec![
-                Event::PointerMoved(d_start),
-                Event::PointerButton {
-                    pos: d_start,
-                    button: PointerButton::Secondary,
-                    pressed: true,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-            t,
-        );
-        assert!(ed.ui.viewport_menu_pos.is_none(), "secondary press must close old menu");
-        t += 0.05;
-        run_frame(
-            &ctx,
-            ed,
-            vec![
-                Event::PointerMoved(d_end),
-                Event::PointerButton {
-                    pos: d_end,
-                    button: PointerButton::Secondary,
-                    pressed: false,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-            t,
-        );
-        assert!(ed.ui.viewport_menu_pos.is_none(), "drag release must not reopen menu");
-
-        // 4. Open again, then left-click outside dismisses immediately.
-        right_click(&ctx, ed, pos2(150.0, 150.0), &mut t);
-        assert_eq!(ed.ui.viewport_menu_pos, Some(pos2(150.0, 150.0)));
-        t += 0.05;
-        let outside = pos2(900.0, 600.0);
-        run_frame(
-            &ctx,
-            ed,
-            vec![
-                Event::PointerMoved(outside),
-                Event::PointerButton {
-                    pos: outside,
-                    button: PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-            t,
-        );
-        assert!(ed.ui.viewport_menu_pos.is_none(), "primary press outside must dismiss menu");
     }
 }

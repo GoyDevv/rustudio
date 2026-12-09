@@ -11,8 +11,7 @@
 //! (the harness writes no picture, only the log and frame times).
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
-//! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
-//! without it, which measures unpaced.
+//! gets from gamescope) except under --bench, which measures unpaced.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,13 +128,7 @@ pub fn run<A: eframe::App>(
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let start = Instant::now();
-    // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
-    let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|hz| hz.is_finite() && *hz > 1e-6)
-        .unwrap_or(60.0);
-    let period = Duration::from_secs_f64(1.0 / hz);
+    let period = Duration::from_secs_f64(1.0 / 60.0);
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
@@ -145,7 +138,7 @@ pub fn run<A: eframe::App>(
                 egui::vec2(size[0] as f32, size[1] as f32),
             )),
             time: Some(start.elapsed().as_secs_f64()),
-            predicted_dt: period.as_secs_f32(),
+            predicted_dt: 1.0 / 60.0,
             max_texture_side: font_limit,
             focused: true,
             events: std::mem::take(&mut events),
@@ -194,9 +187,6 @@ pub fn run<A: eframe::App>(
         if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
             let jobs = ctx.tessellate(out.shapes, ppp);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
-            // (egui shows the viewport texture the frame drew: its commands
-            // are submitted first)
-            rustudio_render::render_thread::wait();
             let mut renderer = rs.renderer.write();
             for (id, deltas) in &textures_delta.set {
                 for delta in deltas {
@@ -221,7 +211,7 @@ pub fn run<A: eframe::App>(
                 });
                 renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
             }
-            rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
+            rustudio_render::gpu_timing::submit(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
             for id in &textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -255,17 +245,11 @@ pub fn run<A: eframe::App>(
             return 0;
         }
         if opts.paced {
-            // RunService:setThrottleFramerateEnabled(true): at most APP_THROTTLE_FPS.
-            let step = if rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed) {
-                period.max(Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS))
-            } else {
-                period
-            };
-            next += step;
+            next += period;
             let now = Instant::now();
             if next > now {
                 std::thread::sleep(next - now);
-            } else if now - next > step * 4 {
+            } else if now - next > period * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;
             }
@@ -279,7 +263,24 @@ pub fn interactive_mailbox() -> bool {
     rustudio_core::rustudio_settings::performance_value("present") != "fifo"
 }
 
+/// eframe's wgpu setup, shared by the desktop window, the player and the
+/// Android activity: the renderer samples up to 24 textures in one draw
+/// (render.rs), vsync unless measuring. On Android the backends are Vulkan
+/// first, then OpenGL ES (devices without a working Vulkan driver), chosen
+/// by wgpu in that order; the surface is created from the activity's window
+/// on Resumed, so the instance starts without a display handle everywhere.
 pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
+    wgpu_options_with(bench_mode, egui_wgpu::WgpuSetup::CreateNew)
+}
+
+/// `wgpu_options` with the last word on the setup: `finish` takes the
+/// configured `WgpuSetupCreateNew` and answers the setup eframe runs with
+/// (the studio hands a Snapdragon phone's Turnip driver its own objects:
+/// `rustudio::wgpu_setup`).
+pub fn wgpu_options_with(
+    bench_mode: bool,
+    finish: impl FnOnce(egui_wgpu::WgpuSetupCreateNew) -> egui_wgpu::WgpuSetup,
+) -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: {
             let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
@@ -287,9 +288,16 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // in every debug-assertions build (the dev profile): it checked
             // every GPU call on the render thread and tore the device down
             // under it at exit (a SIGSEGV in libVkLayer_khronos_validation
-            // while the render thread freed a buffer).
+            // while the render thread freed a buffer, a coredump's stack).
             // WGPU_VALIDATION=1 / WGPU_DEBUG=1 still turn them on.
             setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
+            setup.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
+                .unwrap_or(egui_wgpu::wgpu::PowerPreference::HighPerformance);
+            #[cfg(target_os = "android")]
+            {
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::from_env()
+                    .unwrap_or(egui_wgpu::wgpu::Backends::VULKAN | egui_wgpu::wgpu::Backends::GL);
+            }
             let descriptor = setup.device_descriptor.clone();
             // A real GPU before a software one, a native API before
             // OpenGL (gpu_caps::rank_adapters): on Windows an HD 4600's GL
@@ -308,16 +316,13 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 // the like get the renderer's reduced binding set.
                 d.required_limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
-                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                d.required_features |= adapter.features() & (egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | egui_wgpu::wgpu::Features::RG11B10UFLOAT_RENDERABLE);
                 // RUSTUDIO_GPU_TIMING: timestamp queries (gpu_timing.rs).
                 d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
                 // The driver's pipeline cache, kept between runs (Vulkan;
                 // pipeline_cache.rs): a second start skips the shader compiles
-                // of its first. Skipped on PowerVR / low-limit Android Vulkan
-                // drivers whose pipeline-cache IO crashes on launch.
-                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter.get_info(), &adapter.limits()) {
-                    d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
-                }
+                // of its first.
+                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
                 // GPU memory in blocks sized for memory use (8-64 MB), not
                 // wgpu's default 128-256 MB device blocks: the allocator keeps
                 // its last empty block, so a 1440 island settled 2.18-2.19 GB
@@ -330,46 +335,160 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 }
                 d
             });
-            egui_wgpu::WgpuSetup::CreateNew(setup)
+            finish(setup)
         },
         surface: egui_wgpu::SurfaceConfig {
             // No vsync when measuring or driven for captures: a shot waits
             // for a few frames after each camera move.
-            present_mode: if bench_mode || std::env::var_os("RUSTUDIO_CONTROL").is_some() {
-                egui_wgpu::wgpu::PresentMode::AutoNoVsync
-            } else if interactive_mailbox() {
-                // Studio presents without waiting for the refresh (its
-                // D3D11 frames run past the display rate with a higher
-                // TaskSchedulerTargetFps) and paces them with its own
-                // frame cap; composited, so nothing tears. Mailbox is the
-                // tear-free equivalent; the vendored egui-wgpu falls back
-                // to Fifo on a surface without it, and native_loop.rs
-                // paces redraws. FIFO blocked a low-end laptop's main thread on
-                // the GPU (a test place 24.6 -> 30.5 fps with mailbox).
-                egui_wgpu::wgpu::PresentMode::Mailbox
-            } else {
-                egui_wgpu::wgpu::PresentMode::AutoVsync
-            },
-            ..egui_wgpu::SurfaceConfig::LOW_LATENCY
+            present_mode: present_mode(bench_mode || std::env::var_os("RUSTUDIO_CONTROL").is_some()),
+            desired_maximum_frame_latency: Some(frame_latency()),
         },
         ..Default::default()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    /// A debug-assertions build (the dev profile, these tests) creates its
-    /// GPU instance without the validation layer and debug labels; only
-    /// WGPU_VALIDATION / WGPU_DEBUG turn them on.
-    #[test]
-    fn dev_builds_create_the_gpu_without_validation() {
-        if std::env::var_os("WGPU_VALIDATION").is_some() || std::env::var_os("WGPU_DEBUG").is_some() {
-            return;
+/// Explicit Presentation override from `RUSTUDIO_PERF_PRESENT` or the saved
+/// `"present"` setting in `rustudio-settings.json`.
+fn perf_present_override() -> Option<String> {
+    std::env::var("RUSTUDIO_PERF_PRESENT")
+        .ok()
+        .or_else(|| {
+            rustudio_core::rustudio_settings::saved_value("present")
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// The swapchain's present mode: `RUSTUDIO_PRESENT_MODE` overrides for
+/// measuring (`fifo`, `relaxed`, `mailbox`, `immediate`, `vsync`, `novsync`).
+/// Otherwise, explicit `RUSTUDIO_PERF_PRESENT` / saved `"present"` settings
+/// (`novsync`, `immediate`, `mailbox`, `fifo`, `vsync`, `relaxed`) are honored
+/// on all platforms including Android. When not explicitly set to `"fifo"` or
+/// `"vsync"`, Android defaults to `PresentMode::AutoNoVsync` (selecting
+/// `Immediate` -> `Mailbox` -> `Fifo` safely based on driver support so FPS is
+/// uncapped without crashing on Fifo-only drivers), and `no_vsync` also uses
+/// `PresentMode::AutoNoVsync`. Desktop defaults to `PresentMode::Mailbox` when
+/// interactive_mailbox() is active, or `PresentMode::AutoVsync` for "Wait for
+/// vsync".
+pub fn present_mode(no_vsync: bool) -> egui_wgpu::wgpu::PresentMode {
+    use egui_wgpu::wgpu::PresentMode;
+    if let Some(env_mode) = std::env::var("RUSTUDIO_PRESENT_MODE").ok().as_deref().map(str::trim) {
+        match env_mode.to_ascii_lowercase().as_str() {
+            "fifo" => return PresentMode::Fifo,
+            "relaxed" => return PresentMode::FifoRelaxed,
+            "mailbox" => return PresentMode::Mailbox,
+            "immediate" => return PresentMode::Immediate,
+            "vsync" => return PresentMode::AutoVsync,
+            "novsync" => return PresentMode::AutoNoVsync,
+            _ => {}
         }
-        let egui_wgpu::WgpuSetup::CreateNew(setup) = super::wgpu_options(false).wgpu_setup else {
-            panic!("the player creates its own GPU instance");
-        };
-        let checks = egui_wgpu::wgpu::InstanceFlags::VALIDATION | egui_wgpu::wgpu::InstanceFlags::DEBUG;
-        assert!(!setup.instance_descriptor.flags.intersects(checks), "{:?}", setup.instance_descriptor.flags);
     }
+    if let Some(pref) = perf_present_override() {
+        match pref.as_str() {
+            "fifo" => return PresentMode::Fifo,
+            "vsync" => return PresentMode::AutoVsync,
+            "relaxed" => return PresentMode::FifoRelaxed,
+            "mailbox" => return PresentMode::Mailbox,
+            "immediate" => return PresentMode::Immediate,
+            "novsync" => return PresentMode::AutoNoVsync,
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "android")]
+    if is_android_powervr_gles() {
+        return PresentMode::Fifo;
+    }
+    if no_vsync {
+        return PresentMode::AutoNoVsync;
+    }
+    #[cfg(target_os = "android")]
+    {
+        return match rustudio_core::rustudio_settings::performance_value("present") {
+            "fifo" | "vsync" => PresentMode::Fifo,
+            "novsync" => PresentMode::AutoNoVsync,
+            "immediate" => PresentMode::Immediate,
+            "mailbox" => PresentMode::Mailbox,
+            "relaxed" => PresentMode::FifoRelaxed,
+            _ => PresentMode::AutoNoVsync,
+        };
+    }
+    match rustudio_core::rustudio_settings::performance_value("present") {
+        "fifo" | "vsync" => PresentMode::AutoVsync,
+        "novsync" => PresentMode::AutoNoVsync,
+        "immediate" => PresentMode::Immediate,
+        "mailbox" => PresentMode::Mailbox,
+        _ if interactive_mailbox() => PresentMode::Mailbox,
+        _ => PresentMode::AutoVsync,
+    }
+}
+
+/// Frames the presentation engine may hold ahead of the one being drawn:
+/// the swapchain gets one image more than this. 1 (two images) on a
+/// computer, egui's low-latency default. On Android it is 2: the
+/// compositor keeps the image on screen until it has latched the next
+/// one, so with two images every frame first waits for that — a vsync of
+/// nothing, half the refresh rate at best (the first phone measurements:
+/// ~31 ms waited per frame at 60 Hz whether the camera moved or not; egui
+/// notes the same halving on iOS). Three images let the next frame start
+/// while the last one is still queued. `RUSTUDIO_FRAME_LATENCY` (1 to 3)
+/// overrides, for measuring.
+#[cfg(target_os = "android")]
+fn is_android_powervr_gles() -> bool {
+    const POWERVR_PATHS: &[&str] = &[
+        "/vendor/lib64/egl/libGLES_powervr.so",
+        "/vendor/lib64/hw/vulkan.powervr.so",
+        "/vendor/lib64/hw/vulkan.mt6765.so",
+        "/vendor/lib64/hw/vulkan.mt6762.so",
+        "/vendor/lib64/hw/vulkan.mt6761.so",
+        "/vendor/lib64/hw/vulkan.mt6739.so",
+        "/vendor/lib64/hw/vulkan.mt8766.so",
+        "/vendor/lib64/hw/vulkan.mt8768.so",
+    ];
+    if POWERVR_PATHS.iter().any(|p| std::path::Path::new(p).exists()) {
+        return true;
+    }
+    extern "C" {
+        fn __system_property_get(
+            name: *const std::os::raw::c_char,
+            value: *mut std::os::raw::c_char,
+        ) -> std::os::raw::c_int;
+    }
+    const PROPS: &[&str] = &[
+        "ro.hardware.egl",
+        "ro.hardware.vulkan",
+        "ro.board.platform",
+        "ro.hardware",
+        "ro.soc.model",
+    ];
+    const TOKENS: &[&str] = &[
+        "powervr", "rogue", "imagination", "ge8320", "ge8300", "ge8100", "gm9446",
+        "bxm", "dxt",
+        "mt6765", "mt6762", "mt6761", "mt6739", "mt8766", "mt8768",
+    ];
+    for prop in PROPS {
+        let Ok(c_name) = std::ffi::CString::new(*prop) else { continue };
+        let mut buf = [0u8; 92];
+        let n = unsafe {
+            __system_property_get(c_name.as_ptr(), buf.as_mut_ptr() as *mut std::os::raw::c_char)
+        };
+        if n > 0 {
+            let val = String::from_utf8_lossy(&buf[..n as usize]).to_ascii_lowercase();
+            if TOKENS.iter().any(|t| val.contains(t)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn frame_latency() -> u32 {
+    #[cfg(target_os = "android")]
+    let default = if is_android_powervr_gles() { 1 } else { 2 };
+    #[cfg(not(target_os = "android"))]
+    let default = 1;
+    std::env::var("RUSTUDIO_FRAME_LATENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(default, |n| n.clamp(1, 3))
 }

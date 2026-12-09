@@ -20,17 +20,7 @@
 use super::*;
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::sync::{LazyLock, Mutex, OnceLock};
-
-/// Process-global interner for `sim_access::Deny` entries (replaces per-thread
-/// `Box::leak` so repeated thread creation never leaks memory).
-fn intern_deny(d: super::sim_access::Deny) -> &'static super::sim_access::Deny {
-    static TABLE: OnceLock<Mutex<FxHashMap<(&'static str, &'static str), &'static super::sim_access::Deny>>> =
-        OnceLock::new();
-    let mut map = TABLE.get_or_init(|| Mutex::new(FxHashMap::default())).lock().unwrap();
-    *map.entry((d.class, d.member)).or_insert_with(|| Box::leak(Box::new(d)))
-}
+use std::sync::LazyLock;
 
 // ------------------------------------------------------------- atoms
 
@@ -124,9 +114,6 @@ pub(super) enum Special {
 pub(super) struct PropInfo {
     pub canon: rbx_dom_weak::Ustr,
     pub enum_name: Option<&'static str>,
-    /// `prop_hidden_from_scripts` for the instance's own class (a reflection
-    /// lookup by name, once per route instead of on every read).
-    pub hidden: bool,
 }
 
 /// Who answers a method call (`call_method`): the core runtime, the
@@ -192,23 +179,9 @@ pub(super) struct Route {
     /// The member writes Parent, runtime_ext doesn't take it and no gate
     /// applies (claiming domains are still asked first).
     pub plain_parent_write: bool,
-    /// Inside a simulation callback (sim_access.rs): a write of this
-    /// property, or a call of this method, is refused (Some: the member as
-    /// the message names it).
-    /// (A reference: Route is copied on every member access, so it stays
-    /// small.)
-    pub sim_write: Option<&'static super::sim_access::Deny>,
-    pub sim_call: Option<&'static super::sim_access::Deny>,
 }
 
 fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
-    // Every class is an Instance: one the reflection database and the API
-    // dump don't list (a place from a newer Studio, an internal class) still
-    // has IsA, FindFirstChild, … [Roblox docs: Instance].
-    let known = rustudio_core::doc::db().classes.contains_key(class.as_str())
-        || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()));
-    let hidden = prop_hidden_from_scripts(class.as_str(), key);
-    let class = if known { class } else { ustr("Instance") };
     let c = class.as_str();
     let special = match key {
         "Name" | "name" => Special::Name,
@@ -218,11 +191,11 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         _ => Special::None,
     };
     let core_special = (c == "Bone" && matches!(key, "TransformedCFrame" | "TransformedWorldCFrame"))
-        || (key == "Font" && crate::font_enum::has_font_view(c))
         || (doc::is_a(c, "Attachment")
             && matches!(
                 key,
-                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position" | "Orientation"
+                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "WorldRotation"
+                    | "Position" | "Orientation" | "Rotation"
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ))
         || (doc::is_a(c, "BasePart")
@@ -236,7 +209,6 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             DataType::Enum(e) => Some(ustr(e).as_str()),
             _ => None,
         },
-        hidden,
     });
     let set = prop_desc(c, key).map(|(canon, dt, read_only)| SetInfo {
         canon: ustr(canon),
@@ -273,17 +245,6 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         Disp::Method(m, _) => m,
         _ => key,
     };
-    let sim_write = match special {
-        Special::Name => super::sim_access::deny_write(c, "Name"),
-        Special::Parent => super::sim_access::deny_write(c, "Parent"),
-        _ => super::sim_access::deny_write(c, key),
-    }
-    .map(intern_deny);
-    let sim_call = match d {
-        Disp::Method(m, _) | Disp::LuaMethod(m, _) => super::sim_access::deny_call(c, m),
-        _ => None,
-    }
-    .map(intern_deny);
     Route {
         special,
         disp: d,
@@ -299,12 +260,12 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         set_attachment: doc::is_a(c, "Attachment")
             && matches!(
                 key,
-                "CFrame" | "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position"
-                    | "Orientation" | "Rotation" | "WorldRotation"
+                "WorldCFrame" | "WorldPosition" | "WorldOrientation"
+                    | "Position" | "Orientation" | "Rotation"
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ),
         set_part: doc::is_a(c, "BasePart")
-            && matches!(key, "Position" | "Orientation" | "Rotation" | "BrickColor" | "brickColor" | "AssemblyLinearVelocity" | "Velocity"),
+            && matches!(key, "Position" | "Orientation" | "Rotation" | "BrickColor" | "AssemblyLinearVelocity" | "Velocity"),
         set,
         // (a script-hidden property may yield to a child: the full path)
         plain: plain && !restricted && !prop_hidden_from_scripts(c, key),
@@ -319,8 +280,6 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             && !capitalized(key).is_some_and(|k| real_member(c, &k)),
         quiet: quiet && !restricted,
         plain_parent_write: special == Special::Parent && !ni_ext && !restricted,
-        sim_write,
-        sim_call,
     }
 }
 
@@ -336,106 +295,75 @@ pub(super) fn method_route(class: rbx_dom_weak::Ustr, name: &str) -> MethodRoute
 
 const ROUTE_SLOTS: usize = 64;
 
-// (Routes are shared, one per class and member: a Route is a few hundred
-// bytes, and copying it out of each cache level was a measurable part of
-// every property read.)
-const ISA_SLOTS: usize = 64;
-const TRAVERSAL_SLOTS: usize = 64;
-
 thread_local! {
-    static RECENT: [Cell<Option<(usize, i32, Rc<Route>)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
-    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Rc<Route>>> = RefCell::new(FxHashMap::default());
-    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Rc<Route>>>> = RefCell::new(FxHashMap::default());
+    static RECENT: [Cell<Option<(usize, i32, Route)>>; ROUTE_SLOTS] = const { [const { Cell::new(None) }; ROUTE_SLOTS] };
+    static BY_ATOM: RefCell<FxHashMap<(usize, i32), Route>> = RefCell::new(FxHashMap::default());
+    static BY_NAME: RefCell<FxHashMap<usize, FxHashMap<Box<str>, Route>>> = RefCell::new(FxHashMap::default());
     static ISA: RefCell<FxHashMap<(usize, i32), bool>> = RefCell::new(FxHashMap::default());
-    static ISA_RECENT: [Cell<(usize, i32, bool)>; ISA_SLOTS] = const { [const { Cell::new((0, -1, false)) }; ISA_SLOTS] };
+    static LAST_ISA: Cell<Option<(rbx_dom_weak::Ustr, i32, bool)>> = const { Cell::new(None) };
     static TRAVERSAL_ROUTES: RefCell<FxHashMap<rbx_dom_weak::Ustr, TraversalRoutes>> =
         RefCell::new(FxHashMap::default());
-    static TRAVERSAL_RECENT: [Cell<(usize, TraversalRoutes)>; TRAVERSAL_SLOTS] =
-        const { [const { Cell::new((0, TraversalRoutes::EMPTY)) }; TRAVERSAL_SLOTS] };
+    static LAST_TRAVERSAL: Cell<Option<(rbx_dom_weak::Ustr, TraversalRoutes)>> = const { Cell::new(None) };
 }
 
 /// Class arguments use the same VM atoms as members. Keep the result by
-/// interned class and atom in a 64-slot direct-mapped cache so mixed-class
-/// Workspace walks stay out of `RefCell<FxHashMap>`.
+/// interned class and atom so a scan doesn't hash both class names per node.
 pub(super) fn is_a(class: rbx_dom_weak::Ustr, base: &str, base_atom: i32) -> bool {
     if base_atom < 0 {
         return doc::is_a(class.as_str(), base);
     }
-    let cid = class.as_str().as_ptr() as usize;
-    let slot = ((cid >> 4) ^ (base_atom as usize).wrapping_mul(0x9E37)) & (ISA_SLOTS - 1);
-    if let Some(hit) = ISA_RECENT.with(|cache| {
-        let (k, a, v) = cache[slot].get();
-        (k == cid && a == base_atom).then_some(v)
-    }) {
-        return hit;
-    }
-    let result = ISA.with(|cache| {
-        *cache.borrow_mut().entry((cid, base_atom)).or_insert_with(|| doc::is_a(class.as_str(), base))
-    });
-    ISA_RECENT.with(|cache| cache[slot].set((cid, base_atom, result)));
-    result
+    LAST_ISA.with(|last| {
+        if let Some((known_class, known_atom, result)) = last.get() {
+            if class == known_class && base_atom == known_atom {
+                return result;
+            }
+        }
+        let key = (class.as_str().as_ptr() as usize, base_atom);
+        let result = ISA.with(|cache| {
+            *cache.borrow_mut().entry(key).or_insert_with(|| doc::is_a(class.as_str(), base))
+        });
+        last.set(Some((class, base_atom, result)));
+        result
+    })
 }
 
 #[derive(Clone, Copy)]
 struct TraversalRoutes {
     is_a: bool,
     get_children: bool,
-    find_first_child: bool,
-    class_name: bool,
 }
 
-impl TraversalRoutes {
-    const EMPTY: Self = Self { is_a: false, get_children: false, find_first_child: false, class_name: false };
-}
-
-/// Cache the core traversal route decisions together in a 64-slot direct-mapped
-/// table so mixed-class recursive walks don't thrash a 1-entry cache.
+/// Cache the two core route decisions together. Recursive walks ask both
+/// questions about each node and usually visit many nodes of the same class.
 fn traversal_routes(class: rbx_dom_weak::Ustr) -> TraversalRoutes {
-    let cid = class.as_str().as_ptr() as usize;
-    let slot = (cid >> 4) & (TRAVERSAL_SLOTS - 1);
-    if let Some(hit) = TRAVERSAL_RECENT.with(|cache| {
-        let (k, v) = cache[slot].get();
-        (k == cid).then_some(v)
-    }) {
-        return hit;
-    }
-    let flags = TRAVERSAL_ROUTES.with(|cache| {
-        *cache.borrow_mut().entry(class).or_insert_with(|| {
-            let core = |name: &str| {
-                let atom = ATOMS.by_name.get(name.as_bytes()).copied().unwrap_or(-1);
-                let rt = route(class, name, i32::from(atom));
-                matches!(rt.disp, Disp::Method(method, _) if method == name)
-                    && rt.method.core
-                    && rt.method.domains == 0
-                    && !rt.restricted
-                    && !rt.overridable
-            };
-            let class_name = {
-                let atom = ATOMS.by_name.get(b"ClassName".as_slice()).copied().unwrap_or(-1);
-                let rt = route(class, "ClassName", i32::from(atom));
-                !rt.restricted && rt.plain && matches!(rt.special, Special::ClassName) && is_instance_class(class)
-            };
-            TraversalRoutes {
-                is_a: core("IsA"),
-                get_children: core("GetChildren"),
-                find_first_child: core("FindFirstChild"),
-                class_name,
+    LAST_TRAVERSAL.with(|last| {
+        if let Some((known, flags)) = last.get() {
+            if class == known {
+                return flags;
             }
-        })
-    });
-    TRAVERSAL_RECENT.with(|cache| cache[slot].set((cid, flags)));
-    flags
-}
-
-/// Whether `class`'s FindFirstChild is the core one (no domain, override
-/// or gate): what the Lua WaitForChild's first lookup reaches.
-pub(super) fn find_first_child_core(class: rbx_dom_weak::Ustr) -> bool {
-    traversal_routes(class).find_first_child
+        }
+        let flags = TRAVERSAL_ROUTES.with(|cache| {
+            *cache.borrow_mut().entry(class).or_insert_with(|| {
+                let core = |name: &str| {
+                    let atom = ATOMS.by_name.get(name.as_bytes()).copied().unwrap_or(-1);
+                    let rt = route(class, name, i32::from(atom));
+                    matches!(rt.disp, Disp::Method(method, _) if method == name)
+                        && rt.method.core
+                        && rt.method.domains == 0
+                        && !rt.restricted
+                        && !rt.overridable
+                };
+                TraversalRoutes { is_a: core("IsA"), get_children: core("GetChildren") }
+            })
+        });
+        last.set(Some((class, flags)));
+        flags
+    })
 }
 
 /// The route for `class.key`; `atom` is the key's Luau atom (or negative:
 /// none, looked up by its text).
-pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Rc<Route> {
+pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Route {
     let cid = class.as_str().as_ptr() as usize;
     if atom >= 0 {
         // A direct-mapped cache in front of the map: a script's loop reads
@@ -443,49 +371,43 @@ pub(super) fn route(class: rbx_dom_weak::Ustr, key: &str, atom: i32) -> Rc<Route
         // Transform of Bone and Motor6D), each lookup otherwise a RefCell
         // borrow and a hash probe.
         let slot = ((cid >> 4) ^ (atom as usize).wrapping_mul(0x9E37)) & (ROUTE_SLOTS - 1);
-        if let Some(r) = RECENT.with(|c| {
-            let e = c[slot].take();
-            let hit = match &e {
-                Some((k, a, r)) if *k == cid && *a == atom => Some(r.clone()),
-                _ => None,
-            };
-            c[slot].set(e);
-            hit
+        if let Some(r) = RECENT.with(|c| match c[slot].get() {
+            Some((k, a, r)) if k == cid && a == atom => Some(r),
+            _ => None,
         }) {
             return r;
         }
-        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).cloned()) {
+        let r = match BY_ATOM.with(|m| m.borrow().get(&(cid, atom)).copied()) {
             Some(r) => r,
             None => {
-                let r = Rc::new(compute(class, key));
-                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r.clone()));
+                let r = compute(class, key);
+                BY_ATOM.with(|m| m.borrow_mut().insert((cid, atom), r));
                 r
             }
         };
-        RECENT.with(|c| c[slot].set(Some((cid, atom, r.clone()))));
+        RECENT.with(|c| c[slot].set(Some((cid, atom, r))));
         return r;
     }
-    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).cloned())) {
+    if let Some(r) = BY_NAME.with(|m| m.borrow().get(&cid).and_then(|t| t.get(key).copied())) {
         return r;
     }
-    let r = Rc::new(compute(class, key));
-    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r.clone()));
+    let r = compute(class, key);
+    BY_NAME.with(|m| m.borrow_mut().entry(cid).or_default().insert(key.into(), r));
     r
 }
 
 // ------------------------------------------------- the fast read path
 
 /// mlua's userdata block for an `LInst` / `LObj`: its length, its first
-/// word (the storage variant), and where `(Ref, Ustr)` sits (behind the
+/// word (the storage variant), and where the `Ref` sits (behind the
 /// pointer at +8, at +16 in the box). Read off a probe userdata at start
 /// (`probe_layout`); the fast path is off unless the probe matched.
 const UD_LEN: usize = 32;
 const UD_REF_AT: usize = 16;
-const UD_CLASS_AT: usize = UD_REF_AT + std::mem::offset_of!(LInst, 1);
 static UD_WORD0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The `(Ref, class)` in the instance userdata at `p` (UD_LEN bytes).
-unsafe fn ud_ref_class(p: *const u8) -> Option<(Ref, rbx_dom_weak::Ustr)> {
+/// The `Ref` in the instance userdata at `p` (UD_LEN bytes).
+unsafe fn ud_ref(p: *const u8) -> Option<Ref> {
     unsafe {
         let w = p as *const u64;
         if w.read_unaligned() != UD_WORD0.load(std::sync::atomic::Ordering::Relaxed) {
@@ -495,15 +417,8 @@ unsafe fn ud_ref_class(p: *const u8) -> Option<(Ref, rbx_dom_weak::Ustr)> {
         if rc.is_null() {
             return None;
         }
-        let r = (rc.add(UD_REF_AT) as *const Ref).read_unaligned();
-        let class = (rc.add(UD_CLASS_AT) as *const rbx_dom_weak::Ustr).read_unaligned();
-        Some((r, class))
+        Some((rc.add(UD_REF_AT) as *const Ref).read_unaligned())
     }
-}
-
-/// The `Ref` in the instance userdata at `p` (UD_LEN bytes).
-unsafe fn ud_ref(p: *const u8) -> Option<Ref> {
-    unsafe { ud_ref_class(p).map(|(r, _)| r) }
 }
 
 /// Checks the layout on probe userdata: returns the LInst and LObj
@@ -511,12 +426,11 @@ unsafe fn ud_ref(p: *const u8) -> Option<Ref> {
 fn probe_layout(lua: &Lua) -> Option<[Value; 2]> {
     use mlua::ffi;
     let refs = [Ref::new(), Ref::new()];
-    let classes = [ustr("Part"), ustr("Object")];
-    let a = lua.create_userdata(LInst(refs[0], classes[0])).ok()?;
-    let b = lua.create_userdata(LObj(refs[1], classes[1])).ok()?;
+    let a = lua.create_userdata(LInst(refs[0])).ok()?;
+    let b = lua.create_userdata(LObj(refs[1])).ok()?;
     let mut ok = true;
     let mut mts = Vec::new();
-    for (u, want_r, want_c) in [(&a, refs[0], classes[0]), (&b, refs[1], classes[1])] {
+    for (u, want) in [(&a, refs[0]), (&b, refs[1])] {
         PROBE.with(|c| c.set(None));
         let mt = unsafe {
             lua.exec_raw::<Value>(u, |l| {
@@ -526,8 +440,7 @@ fn probe_layout(lua: &Lua) -> Option<[Value; 2]> {
                     let rc = p.add(1).read_unaligned() as *const u8;
                     if !rc.is_null() && (rc as usize) % 8 == 0 {
                         let r = (rc.add(UD_REF_AT) as *const Ref).read_unaligned();
-                        let cls = (rc.add(UD_CLASS_AT) as *const rbx_dom_weak::Ustr).read_unaligned();
-                        PROBE.with(|c| c.set(Some((w0, r, cls))));
+                        PROBE.with(|c| c.set(Some((w0, r))));
                     }
                 }
                 if ffi::lua_getmetatable(l, -1) == 0 {
@@ -539,7 +452,7 @@ fn probe_layout(lua: &Lua) -> Option<[Value; 2]> {
             .ok()?
         };
         match PROBE.with(|c| c.take()) {
-            Some((w0, r, cls)) if r == want_r && cls == want_c && matches!(mt, Value::Table(_)) => {
+            Some((w0, r)) if r == want && matches!(mt, Value::Table(_)) => {
                 let prev = UD_WORD0.swap(w0, std::sync::atomic::Ordering::Relaxed);
                 ok &= prev == 0 || prev == w0;
             }
@@ -556,7 +469,7 @@ fn probe_layout(lua: &Lua) -> Option<[Value; 2]> {
 }
 
 thread_local! {
-    static PROBE: std::cell::Cell<Option<(u64, Ref, rbx_dom_weak::Ustr)>> = const { std::cell::Cell::new(None) };
+    static PROBE: std::cell::Cell<Option<(u64, Ref)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The Instance `__index` fast path (cmeta `Fast`) and its data: the
@@ -569,9 +482,18 @@ pub(super) fn fast_index_fn(lua: &Lua) -> Option<(crate::cmeta::Fast, [Value; 4]
     let [a, b] = probe_layout(lua)?;
     // A registry slot mlua owns (its registry accessors take no protected
     // call), for moving values between mlua and the calling thread's
-    // stack. Kept for the VM's life.
-    let key: &'static mut mlua::RegistryKey = Box::leak(Box::new(lua.create_registry_value(true).ok()?));
-    let slot = Value::LightUserData(mlua::LightUserData(key as *mut mlua::RegistryKey as *mut std::ffi::c_void));
+    // stack. Stored in Lua app data (stable heap address via Box) so it is
+    // freed when the Lua VM drops instead of leaking permanently.
+    struct FastIndexSlot(Box<mlua::RegistryKey>);
+    let key_ptr: *mut mlua::RegistryKey = if let Some(mut existing) = lua.app_data_mut::<FastIndexSlot>() {
+        existing.0.as_mut() as *mut mlua::RegistryKey
+    } else {
+        let mut boxed = Box::new(lua.create_registry_value(true).ok()?);
+        let ptr = boxed.as_mut() as *mut mlua::RegistryKey;
+        lua.set_app_data(FastIndexSlot(boxed));
+        ptr
+    };
+    let slot = Value::LightUserData(mlua::LightUserData(key_ptr as *mut std::ffi::c_void));
     // The instance cache's weak table: cached Instance userdata pushed
     // straight from it.
     let weak = lua.app_data_ref::<Cache>().and_then(|c| c.weak.clone()).map(Value::Table).unwrap_or(Value::Nil);
@@ -683,30 +605,18 @@ unsafe fn push_instances(
         // For the usual unrestricted array, check the whole list together.
         let has_cache = ffi::lua_type(l, weak_table) == ffi::LUA_TTABLE
             && !domains::assets_cloud::scene::any_access_blocked(lua, refs);
-        // Every child's slot under one borrow of the cache, using a stack
-        // buffer for small child lists (<= 16) to avoid heap allocations.
-        let mut stack_slots = [0i64; 16];
-        let mut heap_slots = Vec::new();
-        let slots: &[i64] = if has_cache {
+        // Every child's slot under one borrow of the cache (in list order:
+        // the same slots a borrow per child assigned), and the new wrappers
+        // recorded together after the loop. A Workspace walk of GetChildren
+        // (a test place's HumanoidList, ~17k instances every 3 s) spent ~4% of
+        // its time re-borrowing the cache per child.
+        let slots: Vec<i64> = if has_cache {
             let mut c = cache(lua)?;
-            if refs.len() <= stack_slots.len() {
-                for (slot, &r) in stack_slots.iter_mut().zip(refs.iter()) {
-                    *slot = c.instance_slot(r);
-                }
-                &stack_slots[..refs.len()]
-            } else {
-                heap_slots.reserve(refs.len());
-                heap_slots.extend(refs.iter().map(|&r| c.instance_slot(r)));
-                &heap_slots
-            }
+            refs.iter().map(|&r| c.instance_slot(r)).collect()
         } else {
-            &[]
+            Vec::new()
         };
         let mut fresh: Vec<Ref> = Vec::new();
-        // Lazily borrow World at most once across all weak-table misses in
-        // this list so cold scans don't re-borrow World per child.
-        let mut world_ref: Option<mlua::AppDataRef<'_, World>> = None;
-        let mut world_checked = false;
         let mut ok = true;
         for (i, &r) in refs.iter().enumerate() {
             if has_cache {
@@ -716,25 +626,16 @@ unsafe fn push_instances(
                     continue;
                 }
                 ffi::lua_pop(l, 1);
-                if !world_checked {
-                    world_checked = true;
-                    world_ref = lua.app_data_ref::<World>();
-                }
-                let class = world_ref
-                    .as_ref()
-                    .and_then(|w| w.doc.as_ref().and_then(|d| d.class_any(r)))
-                    .unwrap_or_default();
                 // Create the same userdata as inst_value on the caller's
                 // stack and update the weak table and orphan collector.
-                let pushed = if !class.is_empty() && !is_instance_class(class) {
-                    lua.push_userdata_unref(l, LObj(r, class))
+                let pushed = if instance_is_object(lua, r) {
+                    lua.push_userdata_unref(l, LObj(r))
                 } else {
-                    lua.push_userdata_unref(l, LInst(r, class))
+                    lua.push_userdata_unref(l, LInst(r))
                 };
                 let pushed = match pushed {
                     Ok(p) => p,
                     Err(e) => {
-                        drop(world_ref);
                         if !fresh.is_empty() {
                             cache(lua)?.fresh.extend(fresh);
                         }
@@ -749,8 +650,6 @@ unsafe fn push_instances(
                     continue;
                 }
             }
-            drop(world_ref.take());
-            world_checked = false;
             if !fresh.is_empty() {
                 // (inst_value records its own wrapper: keep the order)
                 cache(lua)?.fresh.extend(fresh.drain(..));
@@ -761,7 +660,6 @@ unsafe fn push_instances(
             }
             ffi::lua_rawseti(l, -2, (i + 1) as _);
         }
-        drop(world_ref);
         if !fresh.is_empty() {
             cache(lua)?.fresh.extend(fresh);
         }
@@ -790,7 +688,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
         if !ours || ffi::lua_objlen(l, 1) as usize != UD_LEN {
             return -1;
         }
-        let Some((r, class)) = ud_ref_class(ffi::lua_touserdata(l, 1) as *const u8) else { return -1 };
+        let Some(r) = ud_ref(ffi::lua_touserdata(l, 1) as *const u8) else { return -1 };
         if rustudio_core::bench::call_probes_on() {
             return -1;
         }
@@ -799,6 +697,9 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
             let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
             key
         } else {
+            if ffi::lua_type(l, 2) != ffi::LUA_TSTRING {
+                return -1;
+            }
             let mut len = 0usize;
             let p = ffi::lua_tolstring(l, 2, &mut len);
             if p.is_null() {
@@ -809,46 +710,37 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                 Err(_) => return -1,
             }
         };
-        if key == "ClassName"
-            && !class.is_empty()
-            && !domains::route_check_on()
-            && traversal_routes(class).class_name
-        {
-            rustudio_core::bench::api_timed("index", key, || {
-                rustudio_core::telemetry::touch(class.as_str(), key);
-            });
-            let s = class.as_str();
-            ffi::lua_pushlstring(l, s.as_ptr() as *const _, s.len());
-            return 1;
-        }
         let slot = slot_key(l, 9);
         let lua = Lua::get_or_init_from_ptr(l);
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (v, quiet) = rustudio_core::bench::api_timed("index", key, || index_entry_fast(lua, r, key, atom));
-                if !quiet {
-                    signal_timing::flush_immediate(lua);
-                }
-                v
+                rustudio_core::bench::api_timed("index", key, || index_entry_fast(lua, r, key, atom))
             }));
             match r {
-                Ok(Ok(v)) => match push_fv(lua, l, slot, 10, v) {
+                Ok((res, quiet)) => {
+                    if !quiet {
+                        signal_timing::flush_immediate(lua);
+                    }
+                    match res {
+                        Ok(v) => match push_fv(lua, l, slot, 10, v) {
                     Ok(true) => 1,
                     Ok(false) => {
                         ffi::lua_pushstring(l, c"internal error (stack)".as_ptr());
                         -2
                     }
-                    Err(e) => {
-                        let m = raw_error_message(&e);
-                        ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
-                        -2
+                            Err(e) => {
+                                let m = raw_error_message(&e);
+                                ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                                -2
+                            }
+                        },
+                        Err(e) => {
+                            let m = raw_error_message(&e);
+                            ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                            -2
+                        }
                     }
-                },
-                Ok(Err(e)) => {
-                    let m = raw_error_message(&e);
-                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
-                    -2
                 }
                 // A panic: the full path runs it again under mlua's handler.
                 Err(_) => -1,
@@ -908,8 +800,8 @@ unsafe fn arg_ref(l: *mut mlua::ffi::lua_State, i: std::ffi::c_int, mt: std::ffi
 }
 
 /// Self at 1 is exactly an Instance / Object of this VM (metatables in
-/// upvalues `mt` and `mt + 1`): its `(Ref, class)`.
-unsafe fn self_ref_class(l: *mut mlua::ffi::lua_State, mt: std::ffi::c_int) -> Option<(Ref, rbx_dom_weak::Ustr)> {
+/// upvalues `mt` and `mt + 1`): its Ref.
+unsafe fn self_ref(l: *mut mlua::ffi::lua_State, mt: std::ffi::c_int) -> Option<Ref> {
     use mlua::ffi;
     unsafe {
         if ffi::lua_getmetatable(l, 1) == 0 {
@@ -921,14 +813,8 @@ unsafe fn self_ref_class(l: *mut mlua::ffi::lua_State, mt: std::ffi::c_int) -> O
         if !ours || ffi::lua_objlen(l, 1) as usize != UD_LEN {
             return None;
         }
-        ud_ref_class(ffi::lua_touserdata(l, 1) as *const u8)
+        ud_ref(ffi::lua_touserdata(l, 1) as *const u8)
     }
-}
-
-/// Self at 1 is exactly an Instance / Object of this VM (metatables in
-/// upvalues `mt` and `mt + 1`): its Ref.
-unsafe fn self_ref(l: *mut mlua::ffi::lua_State, mt: std::ffi::c_int) -> Option<Ref> {
-    unsafe { self_ref_class(l, mt).map(|(r, _)| r) }
 }
 
 /// The Instance `__newindex` as `fast_index`: the routed
@@ -981,13 +867,6 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 let val = match ffi::lua_type(l, 3) {
                     ffi::LUA_TNUMBER => Some(FastVal::Num(ffi::lua_tonumber(l, 3))),
                     ffi::LUA_TBOOLEAN => Some(FastVal::Bool(ffi::lua_toboolean(l, 3) != 0)),
-                    // (the string stays on the stack for the whole write;
-                    // Name is newindex_routed's own)
-                    ffi::LUA_TSTRING if key != "Name" => {
-                        let mut len = 0usize;
-                        let p = ffi::lua_tolstring(l, 3, &mut len);
-                        Some(FastVal::Str(std::slice::from_raw_parts(p as *const u8, len)))
-                    }
                     ffi::LUA_TVECTOR => {
                         let v = ffi::lua_tovector(l, 3);
                         Some(FastVal::Vec3(glam::Vec3::new(*v, *v.add(1), *v.add(2))))
@@ -1037,14 +916,22 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                     }
                 }
             }
+            let value = match stack_value(lua, l, 3, slot) {
+                Ok(v) => v,
+                Err(e) => {
+                    let m = raw_error_message(&e);
+                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                    return -2;
+                }
+            };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let value = stack_value(lua, l, 3, slot)?;
-                let v = rustudio_core::bench::api_timed("newindex", key, || newindex_entry(lua, r, key, value, atom));
-                signal_timing::flush_immediate(lua);
-                v
+                rustudio_core::bench::api_timed("newindex", key, || newindex_entry(lua, r, key, value, atom))
             }));
             match res {
-                Ok(Ok(())) => 0,
+                Ok(Ok(())) => {
+                    signal_timing::flush_immediate(lua);
+                    0
+                }
                 Ok(Err(e)) => {
                     let m = raw_error_message(&e);
                     ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
@@ -1056,49 +943,6 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 }
             }
         })
-    }
-}
-
-/// The member write and method call fast paths, turned off while
-/// simulation callbacks run (`Runtime::sim_binds`) so every write and call
-/// takes the full path, which checks simulation access (sim_access.rs).
-/// Switching them off and on is a few upvalue writes per call of
-/// `sim_binds`; the fast paths themselves never test for it, so classic
-/// places pay nothing (a test of the flag in them cost ~4 % of a
-/// write-and-call loop).
-pub(super) struct FastPaths {
-    newindex: Value,
-    namecall: Value,
-}
-
-impl FastPaths {
-    /// Upvalue of the `__newindex` trampoline holding its `Fast`
-    /// (cmeta::set_fast) and of `__namecall` holding its `FastCall`
-    /// (cmeta::set_fast_call).
-    const NEWINDEX_SLOT: std::ffi::c_int = 6;
-    const NAMECALL_SLOT: std::ffi::c_int = 3;
-
-    pub(super) fn off(lua: &Lua) -> Option<FastPaths> {
-        let ni: Function = lua.named_registry_value("rs_inst_newindex").ok()?;
-        let nc: Function = lua.named_registry_value("rs_inst_namecall").ok()?;
-        let newindex = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, Value::Nil).ok()?;
-        let namecall = match crate::cmeta::swap_upvalue(lua, &nc, Self::NAMECALL_SLOT, Value::Nil) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, newindex);
-                return None;
-            }
-        };
-        Some(FastPaths { newindex, namecall })
-    }
-
-    pub(super) fn on(self, lua: &Lua) {
-        if let Ok(ni) = lua.named_registry_value::<Function>("rs_inst_newindex") {
-            let _ = crate::cmeta::swap_upvalue(lua, &ni, Self::NEWINDEX_SLOT, self.newindex);
-        }
-        if let Ok(nc) = lua.named_registry_value::<Function>("rs_inst_namecall") {
-            let _ = crate::cmeta::swap_upvalue(lua, &nc, Self::NAMECALL_SLOT, self.namecall);
-        }
     }
 }
 
@@ -1125,39 +969,17 @@ unsafe fn fast_namecall(
         if n < 1 {
             return -1;
         }
-        let Some((r, inline_class)) = self_ref_class(l, 4) else { return -1 };
+        let Some(r) = self_ref(l, 4) else { return -1 };
         if rustudio_core::bench::call_probes_on() {
             return -1;
         }
         let Some(&name) = ATOMS.names.get(atom as usize) else { return -1 };
-        let check_routes = domains::route_check_on();
-        // Fast inline IsA: reads the immutable class directly from the
-        // userdata without borrowing World or probing WeakDom.
-        if !check_routes && name == "IsA" && n == 2 {
-            let mut base_atom = -1;
-            ffi::lua_tostringatom(l, 2, &mut base_atom);
-            if let Some(&base) = ATOMS.names.get(base_atom as usize) {
-                if !inline_class.is_empty() && traversal_routes(inline_class).is_a {
-                    let value = rustudio_core::bench::api_timed("call", name, || {
-                        rustudio_core::telemetry::touch(inline_class.as_str(), name);
-                        is_a(inline_class, base, base_atom)
-                    });
-                    ffi::lua_pushboolean(l, value as _);
-                    return 1;
-                }
-            }
-        }
         let lua = Lua::get_or_init_from_ptr(l);
+        let check_routes = domains::route_check_on();
         // These methods read native data first. An IsA boolean and an
         // empty array can be pushed without switching mlua's current
-        // state to the caller. A populated array uses a stack buffer for
-        // small child lists (<= 16) to avoid heap allocations.
-        enum FastChildren {
-            Empty,
-            Small([Ref; 16], usize),
-            Many(Vec<Ref>),
-        }
-        let mut children: Option<FastChildren> = None;
+        // state to the caller. A populated array may need new userdata.
+        let mut children = None;
         if !check_routes {
             if name == "IsA" && n == 2 {
                 let mut base_atom = -1;
@@ -1196,20 +1018,11 @@ unsafe fn fast_namecall(
                             return None;
                         }
                         rustudio_core::telemetry::touch(instance.class.as_str(), name);
-                        let kids = instance.children();
-                        Some(if kids.is_empty() {
-                            FastChildren::Empty
-                        } else if kids.len() <= 16 {
-                            let mut buf = [Ref::none(); 16];
-                            buf[..kids.len()].copy_from_slice(kids);
-                            FastChildren::Small(buf, kids.len())
-                        } else {
-                            FastChildren::Many(kids.to_vec())
-                        })
+                        Some(child_result(instance.children()))
                     })
                 }));
                 match result {
-                    Ok(Some(FastChildren::Empty)) => {
+                    Ok(Some(Fv::NoChildren)) => {
                         ffi::lua_createtable(l, 0, 0);
                         return 1;
                     }
@@ -1221,29 +1034,6 @@ unsafe fn fast_namecall(
         let slot = slot_key(l, 6);
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
-            if let Some(fast_kids) = children {
-                let slice: &[Ref] = match &fast_kids {
-                    FastChildren::Empty => &[],
-                    FastChildren::Small(buf, len) => &buf[..*len],
-                    FastChildren::Many(v) => v.as_slice(),
-                };
-                return match push_instances(lua, l, slot, 7, slice) {
-                    Ok(true) => 1,
-                    Ok(false) => {
-                        ffi::lua_settop(l, n);
-                        ffi::lua_pushboolean(l, 0);
-                        ffi::lua_pushstring(l, c"internal error (stack)".as_ptr());
-                        0
-                    }
-                    Err(e) => {
-                        let m = raw_error_message(&e);
-                        ffi::lua_settop(l, n);
-                        ffi::lua_pushboolean(l, 0);
-                        ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
-                        0
-                    }
-                };
-            }
             // EditableMesh:SetColor(id, Color3): thousands a frame from a
             // vertex painter (Studio: ~0.1 µs each), answered here.
             static SET_COLOR: LazyLock<i32> = LazyLock::new(|| ATOMS.by_name.get(&b"SetColor"[..]).copied().unwrap_or(-1) as i32);
@@ -1289,9 +1079,12 @@ unsafe fn fast_namecall(
                         _ => NArg::Other,
                     };
                 }
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rustudio_core::bench::api_timed("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
-                }));
+                let res = match children {
+                    Some(value) => Ok(Some(Ok((value, true)))),
+                    None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        rustudio_core::bench::api_timed("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
+                    })),
+                };
                 match res {
                     Ok(None) => {}
                     Ok(Some(Ok((v, quiet)))) => {
@@ -1325,11 +1118,19 @@ unsafe fn fast_namecall(
                     Err(_) => return -1,
                 }
             }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut args = MultiValue::with_capacity(n as usize);
-                for i in 1..=n {
-                    args.push_back(stack_value(lua, l, i, slot)?);
+            let mut args = MultiValue::with_capacity(n as usize);
+            for i in 1..=n {
+                match stack_value(lua, l, i, slot) {
+                    Ok(v) => args.push_back(v),
+                    Err(e) => {
+                        let m = describe_error(&e);
+                        ffi::lua_pushboolean(l, 0);
+                        ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                        return 0;
+                    }
                 }
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 namecall(lua, name, atom, args)
             }));
             let out = match res {
@@ -1364,78 +1165,4 @@ unsafe fn fast_namecall(
 pub(super) fn fast_namecall_fn(lua: &Lua) -> Option<(crate::cmeta::FastCall, [Value; 4])> {
     let (_, data) = fast_index_fn(lua)?;
     Some((fast_namecall as crate::cmeta::FastCall, data))
-}
-
-#[cfg(test)]
-mod fast_traversal_tests {
-    use super::*;
-    use rbx_dom_weak::InstanceBuilder;
-    use rustudio_core::{doc::Document, log::Level};
-
-    #[test]
-    fn inline_class_probe_and_fast_traversal_match_studio() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().expect("Workspace");
-        // Small parent (<= 16 children, stack path) and large parent (> 16, heap path).
-        let small = d.insert(ws, InstanceBuilder::new("Folder").with_name("Small"));
-        for i in 0..5 {
-            let m = d.insert(small, InstanceBuilder::new("Model").with_name(format!("M{i}")));
-            d.insert(m, InstanceBuilder::new("Humanoid"));
-            d.insert(m, InstanceBuilder::new("Part"));
-            d.insert(m, InstanceBuilder::new("Weld"));
-        }
-        let large = d.insert(ws, InstanceBuilder::new("Folder").with_name("Large"));
-        for i in 0..24 {
-            d.insert(large, InstanceBuilder::new(if i % 3 == 0 { "Part" } else { "IntValue" }));
-        }
-        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
-        let script = d.insert(
-            sss,
-            InstanceBuilder::new("Script").with_property(
-                "Source",
-                r#"
-                    local hums, parts, total = 0, 0, 0
-                    local function walk(obj)
-                        total += 1
-                        assert(type(obj.ClassName) == "string" and #obj.ClassName > 0)
-                        if obj:IsA("Humanoid") then
-                            hums += 1
-                            assert(obj.ClassName == "Humanoid")
-                        elseif obj:IsA("BasePart") then
-                            parts += 1
-                        end
-                        for _, child in pairs(obj:GetChildren()) do
-                            walk(child)
-                        end
-                    end
-                    walk(workspace.Small)
-                    assert(hums == 5 and parts == 5 and total == 21, string.format("small %d %d %d", hums, parts, total))
-                    local lk = workspace.Large:GetChildren()
-                    assert(#lk == 24)
-                    local lp = 0
-                    for i = 1, #lk do
-                        if lk[i]:IsA("BasePart") then lp += 1 end
-                    end
-                    assert(lp == 8)
-                    -- Destroyed instance keeps its immutable ClassName / IsA.
-                    local tmp = Instance.new("Part", workspace)
-                    tmp:Destroy()
-                    assert(tmp.ClassName == "Part" and tmp:IsA("BasePart") and not tmp:IsA("Humanoid"))
-                    print("fast traversal ok")
-                "#
-                .to_string(),
-            ),
-        );
-        let rt = Runtime::new().unwrap();
-        assert!(probe_layout(&rt.lua).is_some(), "LInst/LObj inline class userdata layout must match probe_layout");
-        rt.enter(World::new(d, RunMode::Run));
-        rt.bind_globals().unwrap();
-        rt.run_script(script);
-        for _ in 0..3 {
-            rt.step(1.0 / 60.0);
-        }
-        let out = rt.leave().output;
-        assert!(out.iter().all(|(lvl, _)| *lvl != Level::Error), "{out:?}");
-        assert!(out.iter().any(|(_, s)| s.starts_with("fast traversal ok")), "{out:?}");
-    }
 }

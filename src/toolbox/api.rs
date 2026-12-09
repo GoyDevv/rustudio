@@ -10,6 +10,7 @@ use super::categories::Kind;
 use super::model::{self, Asset, Page};
 
 pub const APIS: &str = "https://apis.roblox.com";
+pub const CATALOG_SEARCH: &str = "https://catalog.roblox.com/v1/search/items/details";
 pub const PAGE_SIZE: usize = 30;
 /// Studio asks items/details for at most 30 ids a call.
 pub const DETAILS_CHUNK: usize = 30;
@@ -56,7 +57,6 @@ impl Failure {
 
 /// The transport: GET bytes / POST text. The session, anonymous, or a
 /// test's recorded replies.
-#[cfg(not(target_arch = "wasm32"))]
 pub trait Http: Send + Sync {
     fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String>;
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<(u16, String), String>;
@@ -73,10 +73,8 @@ pub trait Http: Send + Sync {
 }
 
 /// The signed-in session (a copy that doesn't hold the account lock).
-#[cfg(not(target_arch = "wasm32"))]
 pub struct SessionHttp(pub rustudio_account::session::Session);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Http for SessionHttp {
     fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String> {
         self.0.fetch_bytes(url, cookie).map_err(|e| e.0)
@@ -97,10 +95,8 @@ impl Http for SessionHttp {
 
 /// The network down (signed in, every call fails as offline):
 /// `RUSTUDIO_TOOLBOX_OFFLINE=1` for the error / retry states.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct OfflineHttp(pub u64);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Http for OfflineHttp {
     fn get(&self, _url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
         Err("network unreachable".into())
@@ -117,10 +113,8 @@ impl Http for OfflineHttp {
 }
 
 /// Signed out: only public calls (thumbnails, CDN).
-#[cfg(not(target_arch = "wasm32"))]
 pub struct AnonHttp;
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Http for AnonHttp {
     fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
         anon_get(url)
@@ -137,7 +131,6 @@ impl Http for AnonHttp {
 }
 
 /// A GET without the session (thumbnails CDN, signed-out browsing).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read;
     let a = rustudio_account::api::agent();
@@ -158,7 +151,6 @@ pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 pub const BACKOFF: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
 /// GET with retries on 429 and transient 5xx; `cancel` is polled between tries.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let mut tries = 0;
     loop {
@@ -178,100 +170,8 @@ pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> boo
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn get_json(h: &dyn Http, url: &str, cancel: &dyn Fn() -> bool) -> Result<Value, Failure> {
     let b = get_bytes(h, url, true, cancel)?;
-    serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))
-}
-
-/// Browser (`wasm32`) async HTTP transport over `/__rbx/<host>/<path>`.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Default)]
-pub struct WebHttp {
-    session: Option<rustudio_account::session::Session>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl WebHttp {
-    pub fn anon() -> Self {
-        Self { session: None }
-    }
-
-    pub fn from_session(s: rustudio_account::session::Session) -> Self {
-        Self { session: Some(s) }
-    }
-
-    pub fn user_id(&self) -> u64 {
-        self.session.as_ref().map(|s| s.profile.id).unwrap_or(0)
-    }
-
-    pub fn signed_in(&self) -> bool {
-        self.session.is_some()
-    }
-
-    pub async fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String> {
-        if let Some(s) = &self.session {
-            s.fetch_bytes_async(url, cookie).await.map_err(|e| e.0)
-        } else {
-            let r = rustudio_account::web::web_http::rbx_fetch("GET", url, None, None, None, None)
-                .await
-                .map_err(|e| e.0)?;
-            let mut b = r.bytes;
-            if b.starts_with(&[0x1f, 0x8b]) {
-                use std::io::Read;
-                let mut out = Vec::new();
-                flate2::read::GzDecoder::new(&b[..]).read_to_end(&mut out).map_err(|e| e.to_string())?;
-                b = out;
-            }
-            Ok((r.status, b))
-        }
-    }
-
-    pub async fn post(&self, url: &str, ct: &str, body: &[u8]) -> Result<(u16, String), String> {
-        self.send("POST", url, ct, body).await
-    }
-
-    pub async fn send(&self, method: &str, url: &str, ct: &str, body: &[u8]) -> Result<(u16, String), String> {
-        let Some(s) = &self.session else {
-            return Ok((401, String::new()));
-        };
-        s.send_csrf_async(method, url, ct, body).await.map_err(|e| e.0)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn get_bytes_async(
-    h: &WebHttp,
-    url: &str,
-    cookie: bool,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<u8>, Failure> {
-    use std::sync::atomic::Ordering;
-    let mut tries = 0;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-        let (st, body) = h.get(url, cookie).await.map_err(Failure::Offline)?;
-        if (st == 429 || st == 503 || st == 502) && tries < BACKOFF.len() {
-            rustudio_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
-            tries += 1;
-            continue;
-        }
-        if (200..300).contains(&st) {
-            return Ok(body);
-        }
-        return Err(Failure::from_status(st, &String::from_utf8_lossy(&body)));
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn get_json_async(
-    h: &WebHttp,
-    url: &str,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Value, Failure> {
-    let b = get_bytes_async(h, url, true, cancel).await?;
     serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))
 }
 
@@ -343,6 +243,8 @@ pub enum Source {
     Creations { group: Option<u64> },
     /// "More From <creator>" on the detail page.
     Creator { id: u64, group: bool },
+    /// Roblox Avatar Marketplace / Catalog accessories (`catalog.roblox.com`).
+    Catalog { subcategory: Option<u32> },
 }
 
 /// Everything that decides a list's contents: its cache key.
@@ -360,6 +262,59 @@ impl ListReq {
     pub fn store(kind: Kind, query: &str) -> ListReq {
         ListReq { source: Source::Store, kind, query: query.to_string(), category_path: None, sub_type: None, filters: Filters::default() }
     }
+
+    pub fn catalog(subcategory: Option<u32>, query: &str) -> ListReq {
+        ListReq {
+            source: Source::Catalog { subcategory },
+            kind: Kind::Accessory,
+            query: query.trim().to_string(),
+            category_path: None,
+            sub_type: None,
+            filters: Filters::default(),
+        }
+    }
+}
+
+/// Builds the Roblox public Catalog search URL for accessories (`Category=11`).
+pub fn catalog_search_url(subcategory: Option<u32>, keyword: &str, cursor: Option<&str>) -> String {
+    let mut u = format!("{CATALOG_SEARCH}?Category=11&Limit={PAGE_SIZE}");
+    if let Some(sub) = subcategory {
+        u.push_str(&format!("&Subcategory={sub}"));
+    }
+    let kw = keyword.trim();
+    if !kw.is_empty() {
+        u.push_str(&format!("&Keyword={}", enc(kw)));
+    }
+    if let Some(c) = cursor.filter(|c| !c.is_empty()) {
+        u.push_str(&format!("&Cursor={}", enc(c)));
+    }
+    u
+}
+
+/// Parses a direct numeric Roblox Catalog Asset ID pasted into the search bar
+/// (plain digits, `rbxassetid://<id>`, or a `roblox.com/catalog/<id>` URL).
+pub fn parse_catalog_asset_id(input: &str) -> Option<u64> {
+    let t = input.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    if let Some(rest) = t.strip_prefix("rbxassetid://") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    for marker in ["/catalog/", "/library/", "/asset/?id=", "id="] {
+        if let Some(idx) = t.find(marker) {
+            let rest = &t[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Some(id) = digits.parse::<u64>().ok().filter(|&id| id > 0) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// The first or next page's URL. `user_id` for the account routes.
@@ -396,15 +351,7 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
                 }
             }
             for c in &f.contains {
-                let api_type = match c.as_str() {
-                    "Scripts" => "Script",
-                    "MeshParts" => "MeshPart",
-                    "Decals" => "Decal",
-                    "Tools" => "Tool",
-                    "Animations" => "Animation",
-                    other => other,
-                };
-                u.push_str(&format!("&includedInstanceTypes={}", enc(api_type)));
+                u.push_str(&format!("&includedInstanceTypes={}", enc(c)));
             }
             match &r.source {
                 Source::Creator { id, group } => u.push_str(&format!("&{}={id}", if *group { "groupId" } else { "userId" })),
@@ -436,29 +383,31 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             }
             u
         }
-        Source::Store | Source::Creator { .. } => {
-            // Animations (and anything else the v2 search refuses): the v1 marketplace route.
-            let mut u = format!("{tb}/v1/marketplace/{}?keyword={q}&limit={PAGE_SIZE}&sortType={}&includeOnlyVerifiedCreators={}",
-                r.kind.asset_type(), if f.sort == Sort::Ratings { "Ratings" } else { "Relevance" }, !f.include_unverified);
-            if let Source::Creator { id, group } = &r.source {
-                u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
-            }
-            push_cursor(&mut u, cursor);
-            u
-        }
+        Source::Store | Source::Creator { .. } => v1_marketplace_url(r, cursor),
         Source::Home(section) => {
             let mut u = format!("{tb}/v1/home/{}/section/{}/assets?limit={PAGE_SIZE}", r.kind.asset_type(), enc(section));
             push_cursor(&mut u, cursor);
             u
         }
         Source::Inventory { group } => {
-            let owner = match group {
-                Some(g) => format!("group/{g}"),
-                None => format!("user/{user_id}"),
-            };
-            let mut u = format!("{tb}/v1/inventory/{owner}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=true&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
-            push_cursor(&mut u, cursor);
-            u
+            if let Some(g) = group {
+                // Roblox's /v1/inventory/ endpoint only exists for `user/{id}` (calling
+                // `/v1/inventory/group/{g}/...` returns 404 "This asset doesn't exist").
+                // Group inventory categories route through `/v1/creations/group/{g}/{type}`.
+                let mut u = format!(
+                    "{tb}/v1/creations/group/{g}/{}?limit=25&separateModelsAndPackages=true",
+                    r.kind.creations_name()
+                );
+                if !q.is_empty() {
+                    u.push_str(&format!("&keyword={q}"));
+                }
+                push_cursor(&mut u, cursor);
+                u
+            } else {
+                let mut u = format!("{tb}/v1/inventory/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=true&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
+                push_cursor(&mut u, cursor);
+                u
+            }
         }
         Source::Recent => {
             let mut u = format!("{tb}/v1/recent/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}", r.kind.api());
@@ -474,7 +423,32 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             push_cursor(&mut u, cursor);
             u
         }
+        Source::Catalog { subcategory } => catalog_search_url(*subcategory, &r.query, cursor),
     }
+}
+
+pub fn v1_marketplace_url(r: &ListReq, cursor: Option<&str>) -> String {
+    let tb = format!("{APIS}/toolbox-service");
+    let q = enc(r.query.trim());
+    let f = &r.filters;
+    let mut u = format!(
+        "{tb}/v1/marketplace/{}?keyword={q}&limit={PAGE_SIZE}&sortType={}&includeOnlyVerifiedCreators={}",
+        r.kind.asset_type(),
+        if f.sort == Sort::Ratings { "Ratings" } else { "Relevance" },
+        !f.include_unverified
+    );
+    match &r.source {
+        Source::Creator { id, group } => {
+            u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
+        }
+        _ => {
+            if f.creators == CreatorFilter::Roblox {
+                u.push_str("&creatorTargetId=1&creatorType=1");
+            }
+        }
+    }
+    push_cursor(&mut u, cursor);
+    u
 }
 
 fn push_cursor(u: &mut String, cursor: Option<&str>) {
@@ -499,20 +473,54 @@ pub fn thumbnails_url(ids: &[u64], size: u32) -> String {
 
 pub const GROUPS_URL: &str = "https://apis.roblox.com/creator-home-api/v1/groups?surface=StudioToolboxCreations";
 
+fn check_api_errors(v: Value) -> Result<Value, Failure> {
+    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
+        Err(Failure::Other(model::error_message(400, &v.to_string())))
+    } else {
+        Ok(v)
+    }
+}
+
 /// One page: the list call, then items/details for the rows that came
 /// without details (v1 routes), keeping the list's order.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_page(h: &dyn Http, r: &ListReq, cursor: Option<&str>, cancel: &dyn Fn() -> bool) -> Result<Page, Failure> {
-    if !h.signed_in() {
+    let is_catalog = matches!(r.source, Source::Catalog { .. });
+    if !h.signed_in() && !is_catalog {
         return Err(Failure::SignedOut);
     }
     let url = list_url(r, h.user_id(), cursor);
-    let v = get_json(h, &url, cancel)?;
-    let v2 = url.contains("/v2/assets:search");
-    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
-        return Err(Failure::Other(model::error_message(400, &v.to_string())));
+    let mut is_v2 = url.contains("/v2/assets:search");
+    let v = if is_catalog {
+        let b = get_bytes(h, &url, h.signed_in(), cancel)?;
+        let parsed = serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))?;
+        check_api_errors(parsed)?
+    } else {
+        match get_json(h, &url, cancel).and_then(check_api_errors) {
+            Ok(v) => v,
+            Err(err) => {
+                let can_fallback = is_v2
+                    && matches!(r.source, Source::Store | Source::Creator { .. })
+                    && !r.query.trim().is_empty()
+                    && !matches!(err, Failure::SignedOut | Failure::Cancelled | Failure::RateLimited);
+                if can_fallback {
+                    let fb_url = v1_marketplace_url(r, cursor);
+                    match get_json(h, &fb_url, cancel).and_then(check_api_errors) {
+                        Ok(fb_v) => {
+                            is_v2 = false;
+                            fb_v
+                        }
+                        Err(_) => return Err(err),
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+    if is_catalog {
+        return Ok(model::parse_catalog_search(&v));
     }
-    let mut page = if v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
+    let mut page = if is_v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
     let missing: Vec<u64> = page.ids.iter().copied().filter(|id| !page.assets.iter().any(|a| a.id == *id && a.detailed)).collect();
     if !missing.is_empty() {
         let details = fetch_details(h, &missing, cancel)?;
@@ -534,7 +542,6 @@ pub fn fetch_page(h: &dyn Http, r: &ListReq, cursor: Option<&str>, cancel: &dyn 
 
 /// items/details in chunks of 30. Missing ids (removed / private assets)
 /// simply aren't in the reply.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_details(h: &dyn Http, ids: &[u64], cancel: &dyn Fn() -> bool) -> Result<Vec<Asset>, Failure> {
     let mut out = Vec::new();
     for chunk in ids.chunks(DETAILS_CHUNK) {
@@ -553,7 +560,6 @@ pub fn fetch_details(h: &dyn Http, ids: &[u64], cancel: &dyn Fn() -> bool) -> Re
     Ok(out)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_suggestions(h: &dyn Http, kind: Kind, prefix: &str) -> Vec<String> {
     if prefix.trim().is_empty() || !h.signed_in() {
         return Vec::new();
@@ -561,128 +567,24 @@ pub fn fetch_suggestions(h: &dyn Http, kind: Kind, prefix: &str) -> Vec<String> 
     get_json(h, &autocomplete_url(kind, prefix.trim(), 8), &|| false).map(|v| model::parse_autocomplete(&v)).unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_groups(h: &dyn Http) -> Result<Vec<(u64, String)>, Failure> {
     Ok(model::parse_groups(&get_json(h, GROUPS_URL, &|| false)?))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn owns(h: &dyn Http, asset_id: u64) -> Result<bool, Failure> {
     let url = format!("https://inventory.roblox.com/v1/users/{}/items/Asset/{asset_id}/is-owned", h.user_id());
     let b = get_bytes(h, &url, true, &|| false)?;
     Ok(String::from_utf8_lossy(&b).trim() == "true")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn favorite_count(h: &dyn Http, asset_id: u64) -> Option<u64> {
     let b = get_bytes(h, &format!("https://catalog.roblox.com/v1/favorites/assets/{asset_id}/count"), true, &|| false).ok()?;
     String::from_utf8_lossy(&b).trim().parse().ok()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn is_favorited(h: &dyn Http, asset_id: u64) -> Option<bool> {
     let url = format!("https://catalog.roblox.com/v1/favorites/users/{}/assets/{asset_id}/favorite", h.user_id());
     let b = get_bytes(h, &url, true, &|| false).ok()?;
-    let t = String::from_utf8_lossy(&b);
-    Some(t.trim() != "null" && !t.trim().is_empty())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_page_async(
-    h: &WebHttp,
-    r: &ListReq,
-    cursor: Option<&str>,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Page, Failure> {
-    if !h.signed_in() {
-        return Err(Failure::SignedOut);
-    }
-    let url = list_url(r, h.user_id(), cursor);
-    let v = get_json_async(h, &url, cancel).await?;
-    let v2 = url.contains("/v2/assets:search");
-    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
-        return Err(Failure::Other(model::error_message(400, &v.to_string())));
-    }
-    let mut page = if v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
-    let missing: Vec<u64> = page.ids.iter().copied().filter(|id| !page.assets.iter().any(|a| a.id == *id && a.detailed)).collect();
-    if !missing.is_empty() {
-        let details = fetch_details_async(h, &missing, cancel).await?;
-        let named: Vec<Asset> = std::mem::take(&mut page.assets);
-        page.assets = page
-            .ids
-            .iter()
-            .map(|id| {
-                let mut a = details.iter().find(|d| d.id == *id).cloned().unwrap_or_else(|| Asset { id: *id, ..Default::default() });
-                if let Some(n) = named.iter().find(|n| n.id == *id) {
-                    a.merge(n);
-                }
-                a
-            })
-            .collect();
-    }
-    Ok(page)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_details_async(
-    h: &WebHttp,
-    ids: &[u64],
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<Asset>, Failure> {
-    let mut out = Vec::new();
-    for chunk in ids.chunks(DETAILS_CHUNK) {
-        match get_json_async(h, &details_url(chunk), cancel).await {
-            Ok(v) => out.extend(model::parse_details(&v)),
-            Err(Failure::NotFound) | Err(Failure::Other(_)) => {
-                let list = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-                if let Ok(v) = get_json_async(h, &format!("https://develop.roblox.com/v1/assets?assetIds={list}"), cancel).await {
-                    out.extend(model::parse_develop(&v));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_suggestions_async(h: &WebHttp, kind: Kind, prefix: &str) -> Vec<String> {
-    if prefix.trim().is_empty() || !h.signed_in() {
-        return Vec::new();
-    }
-    let never = std::sync::atomic::AtomicBool::new(false);
-    get_json_async(h, &autocomplete_url(kind, prefix.trim(), 8), &never)
-        .await
-        .map(|v| model::parse_autocomplete(&v))
-        .unwrap_or_default()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_groups_async(h: &WebHttp) -> Result<Vec<(u64, String)>, Failure> {
-    let never = std::sync::atomic::AtomicBool::new(false);
-    Ok(model::parse_groups(&get_json_async(h, GROUPS_URL, &never).await?))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn owns_async(h: &WebHttp, asset_id: u64) -> Result<bool, Failure> {
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let url = format!("https://inventory.roblox.com/v1/users/{}/items/Asset/{asset_id}/is-owned", h.user_id());
-    let b = get_bytes_async(h, &url, true, &never).await?;
-    Ok(String::from_utf8_lossy(&b).trim() == "true")
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn favorite_count_async(h: &WebHttp, asset_id: u64) -> Option<u64> {
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let b = get_bytes_async(h, &format!("https://catalog.roblox.com/v1/favorites/assets/{asset_id}/count"), true, &never).await.ok()?;
-    String::from_utf8_lossy(&b).trim().parse().ok()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn is_favorited_async(h: &WebHttp, asset_id: u64) -> Option<bool> {
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let url = format!("https://catalog.roblox.com/v1/favorites/users/{}/assets/{asset_id}/favorite", h.user_id());
-    let b = get_bytes_async(h, &url, true, &never).await.ok()?;
     let t = String::from_utf8_lossy(&b);
     Some(t.trim() != "null" && !t.trim().is_empty())
 }
@@ -721,8 +623,11 @@ pub fn report_url(asset_id: u64) -> String {
 }
 
 pub fn store_url(asset_id: u64, kind: Kind) -> String {
+    if kind == Kind::Accessory {
+        return format!("https://www.roblox.com/catalog/{asset_id}");
+    }
     let seg = match kind {
-        Kind::Model | Kind::Package | Kind::Animation => "models",
+        Kind::Model | Kind::Package | Kind::Animation | Kind::Accessory => "models",
         Kind::Plugin => "plugins",
         Kind::Audio => "audio",
         Kind::Font => "fonts",
@@ -749,7 +654,6 @@ pub fn acquire_body(asset_id: u64, kind: Kind) -> Option<Value> {
 
 /// Takes a free asset into the account (only when the details say it is
 /// free and the account doesn't own it).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
     if !asset.price.is_free() {
@@ -772,7 +676,7 @@ pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 pub mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -839,17 +743,20 @@ pub mod tests {
         r.filters.include_unverified = true;
         r.filters.facets = vec!["pine".into()];
         r.filters.free_only = true;
-        r.filters.contains = vec!["Decals".into(), "Scripts".into(), "Audio".into()];
         r.category_path = Some("3d__nature".into());
         let u = list_url(&r, 1, Some("abc="));
-        assert!(u.contains("&sortCategory=Ratings&includeOnlyVerifiedCreators=false&categoryPath=3d__nature&facets=pine&maxPriceCents=0&includedInstanceTypes=Decal&includedInstanceTypes=Script&includedInstanceTypes=Audio&pageToken=abc%3D"), "{u}");
-        let a = ListReq::store(Kind::Animation, "walk");
+        assert!(u.contains("&sortCategory=Ratings&includeOnlyVerifiedCreators=false&categoryPath=3d__nature&facets=pine&maxPriceCents=0&pageToken=abc%3D"), "{u}");
+        let mut a = ListReq::store(Kind::Animation, "walk");
         assert!(list_url(&a, 1, None).starts_with("https://apis.roblox.com/toolbox-service/v1/marketplace/24?keyword=walk&limit=30"));
+        a.filters.creators = CreatorFilter::Roblox;
+        assert!(list_url(&a, 1, None).contains("&creatorTargetId=1&creatorType=1"));
         let inv = ListReq { source: Source::Inventory { group: None }, ..ListReq::store(Kind::Audio, "") };
         assert!(list_url(&inv, 77, Some("c")).starts_with("https://apis.roblox.com/toolbox-service/v1/inventory/user/77/audio?keyword=&sortType=Relevance&limit=30"));
         assert!(list_url(&inv, 77, Some("c")).ends_with("&cursor=c"));
         let g = ListReq { source: Source::Creations { group: Some(5) }, ..ListReq::store(Kind::MeshPart, "") };
         assert_eq!(list_url(&g, 77, None), "https://apis.roblox.com/toolbox-service/v1/creations/group/5/MeshPart?limit=25&separateModelsAndPackages=true");
+        let ginv = ListReq { source: Source::Inventory { group: Some(5) }, kind: Kind::Audio, query: String::new(), ..r.clone() };
+        assert_eq!(list_url(&ginv, 77, None), "https://apis.roblox.com/toolbox-service/v1/creations/group/5/Audio?limit=25&separateModelsAndPackages=true");
         let rec = ListReq { source: Source::Recent, ..ListReq::store(Kind::Model, "") };
         assert!(list_url(&rec, 77, None).starts_with("https://apis.roblox.com/toolbox-service/v1/recent/user/77/model?"));
         let home = ListReq { source: Source::Home("trending".into()), ..ListReq::store(Kind::Model, "") };
@@ -926,5 +833,115 @@ pub mod tests {
         let m = Mock::default().raw("is-owned", 200, "true");
         assert_eq!(acquire_free(&m, &a), Ok(false));
         assert!(!m.calls.lock().unwrap().iter().any(|c| c.starts_with("POST")));
+    }
+
+    #[test]
+    fn catalog_urls_and_parsing() {
+        // Base All Accessories URL (Category=11, Limit=30)
+        assert_eq!(
+            catalog_search_url(None, "", None),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30"
+        );
+        // Subcategory + Keyword encoding + Cursor pagination
+        assert_eq!(
+            catalog_search_url(Some(24), "dark cape & wings", Some("2_1_abc=")),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30&Subcategory=24&Keyword=dark%20cape%20%26%20wings&Cursor=2_1_abc%3D"
+        );
+        // Through ListReq::catalog -> list_url
+        let req = ListReq::catalog(Some(20), "anime hair");
+        assert_eq!(
+            list_url(&req, 0, Some("NEXT_CUR")),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30&Subcategory=20&Keyword=anime%20hair&Cursor=NEXT_CUR"
+        );
+        // All required subcategory pills map cleanly
+        let sub_ids: Vec<(&str, Option<u32>)> = super::super::categories::CATALOG_SUBCATS.iter().map(|s| (s.label, s.id)).collect();
+        assert_eq!(
+            sub_ids,
+            vec![
+                ("All", None),
+                ("Hair", Some(20)),
+                ("Back / Capes", Some(24)),
+                ("Hat", Some(9)),
+                ("Face", Some(21)),
+                ("Neck", Some(22)),
+                ("Shoulder", Some(23)),
+                ("Front", Some(25)),
+                ("Waist", Some(26)),
+            ]
+        );
+        // Direct Asset ID parsing
+        assert_eq!(parse_catalog_asset_id("1234567890"), Some(1234567890));
+        assert_eq!(parse_catalog_asset_id("  987654  "), Some(987654));
+        assert_eq!(parse_catalog_asset_id("rbxassetid://445566"), Some(445566));
+        assert_eq!(parse_catalog_asset_id("https://www.roblox.com/catalog/11223344/Cool-Cape"), Some(11223344));
+        assert_eq!(parse_catalog_asset_id("black cape"), None);
+        assert_eq!(parse_catalog_asset_id("0"), None);
+
+        // Catalog JSON response parsing (data array + nextPageCursor + Robux/Free/Group creator)
+        let body = r#"{
+            "keyword": "cape",
+            "previousPageCursor": null,
+            "nextPageCursor": "2_1_page2",
+            "data": [
+                {
+                    "id": 6543210,
+                    "itemType": "Asset",
+                    "assetType": 46,
+                    "name": "Shadow Cape",
+                    "description": "Flowing back cape",
+                    "creatorTargetId": 42,
+                    "creatorName": "UGCStudio",
+                    "creatorType": "Group",
+                    "creatorHasVerifiedBadge": true,
+                    "price": 120
+                },
+                {
+                    "id": 7654321,
+                    "itemType": "Asset",
+                    "assetType": 20,
+                    "name": "Free Spiky Hair",
+                    "creatorTargetId": 1,
+                    "creatorName": "Roblox",
+                    "creatorType": "User",
+                    "price": 0,
+                    "priceStatus": "Free"
+                },
+                {
+                    "id": 9999999,
+                    "itemType": "Bundle",
+                    "name": "Skipped Bundle"
+                }
+            ]
+        }"#;
+        let m = Mock::default().raw("catalog.roblox.com/v1/search/items/details", 200, body);
+        let page = fetch_page(&m, &ListReq::catalog(Some(24), "cape"), None, &|| false).unwrap();
+        assert_eq!(page.next.as_deref(), Some("2_1_page2"));
+        assert_eq!(page.ids, vec![6543210, 7654321]);
+        assert_eq!(page.assets.len(), 2);
+        assert_eq!(page.assets[0].name, "Shadow Cape");
+        assert_eq!(page.assets[0].type_id, 46);
+        assert_eq!(page.assets[0].creator.name, "UGCStudio");
+        assert_eq!(page.assets[0].creator.kind, 2);
+        assert!(page.assets[0].creator.verified);
+        assert_eq!(page.assets[0].price, model::Price::Robux(120));
+        assert_eq!(page.assets[0].price.label(true), "R$ 120");
+        assert!(page.assets[0].detailed);
+        assert_eq!(page.assets[1].price, model::Price::Free);
+        assert_eq!(m.calls.lock().unwrap().len(), 1, "catalog search does not call items/details");
+        assert_eq!(store_url(6543210, Kind::Accessory), "https://www.roblox.com/catalog/6543210");
+    }
+
+    #[test]
+    fn v2_search_error_falls_back_to_v1_marketplace() {
+        let m = Mock::default()
+            .raw("v2/assets:search", 403, r#"{"errors":[{"code":0,"message":"Forbidden"}]}"#)
+            .raw("/v1/marketplace/10?", 200, r#"{"data":[{"id":123456}],"nextPageCursor":"NEXT1"}"#)
+            .raw("items/details", 200, r#"{"data":[{"asset":{"id":123456,"name":"Fallback Tree","typeId":10}}]}"#);
+        let page = fetch_page(&m, &ListReq::store(Kind::Model, "tree"), None, &|| false).unwrap();
+        assert_eq!(page.ids, vec![123456]);
+        assert_eq!(page.next.as_deref(), Some("NEXT1"));
+        assert_eq!(page.assets.len(), 1);
+        assert_eq!(page.assets[0].name, "Fallback Tree");
+        assert!(m.calls.lock().unwrap().iter().any(|c| c.contains("/v1/marketplace/10?keyword=tree")));
     }
 }

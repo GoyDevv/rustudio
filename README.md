@@ -2,166 +2,120 @@
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>
 
-<h1 align="center">rustudio</h1>
+<h1 align="center">rustudio (Android)</h1>
 
 <p align="center">
-  <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Rustudio Web"></a>
-  <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
-  <a href="https://ko-fi.com/beebit"><img src="https://img.shields.io/badge/Ko--fi-support%20rustudio-FF5E5B?logo=ko-fi&logoColor=white" alt="Support rustudio on Ko-fi"></a>
+  <a href="https://discord.gg/8EX6cpgsRx"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
 
-**A native Linux/Windows/macOS & Web Roblox Studio, written in Rust.** Open, edit and save
-Roblox places, press Play and run them with real Luau, physics, characters
-and GUIs, without Wine.
+> Thanks to https://github.com/rippelz/ for his awesome re work in Pc. please check out his repo and support him too, He is bringing it to iOS https://github.com/rustudio-org/rustudio/
 
-> **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for rustudio. For mobile (iOS & Android) and browser access, use [web.rustudio.org](https://web.rustudio.org). Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
+**A native Android Roblox Studio, written in Rust.** Open, edit and save
+Roblox places, press Play and run them with real Luau, physics, characters,
+touch controls, and GUIs, directly on your Android device.
 
-![Editing a place in rustudio](docs/images/editor.png)
 
-![Playing a test place in rustudio](docs/images/play-mode.png)
+Rustudio is very much a beta/prototype on Android, but provides a portable Roblox Studio experience in your pocket.
 
-![The rustudio home screen](docs/images/home.png)
+![Editing a place in rustudio on Android](docs/images/android-editor.jpg)
 
-> This project is still early, so please please help!! Contributions are super welcome. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/pdVZpADpWr), or support development on [Ko-fi](https://ko-fi.com/beebit).
+![Playing a test place in rustudio](docs/images/play.png)
+
+> Contributions are super welcome — **please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing** so your PR follows our architecture, mobile rules, and test checklist. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/8EX6cpgsRx).
 
 ## Features
 
-- **Editor:** Explorer, Properties, Output, script tabs, move/scale/rotate
-  tools, terrain brushes, pop-out panels, undo/redo, and Studio's menus and
-  shortcuts.
-- **Files:** `.rbxl` / `.rbxlx` places, `.rbxm` / `.rbxmx` models, and
-  Rojo/Argon-style project folders (File > Save as Project Folder…).
-- **File Sync:** attach a Rojo or Argon project to any open place, live Team
-  Create sessions included.
-- **Play / Run:** separate server and client, remotes, physics that follows
-  Studio's solver, R15/R6 characters, sounds, tweens, 2D and 3D GUIs, and
-  teleports between places of the same experience.
-- **Luau:** the real Luau VM with most of the engine API real games use
-  ([what's missing](docs/ENGINE-GAPS.md)).
-- **Rendering:** wgpu, with lighting, shadows, sky, atmosphere, materials,
-  meshes and terrain tuned against Studio, plus FBX import.
-- **Plugins and Toolbox:** Studio plugins run in the editor (local or from
-  the Creator Store), and the Toolbox searches the Creator Store and your
-  inventory.
-- **Roblox account:** open, save and publish your places, load assets and
-  avatars, use DataStores, and join Team Create.
-- **MCP server:** AI agents can read and edit an open place, run Luau, press
-  Play and send input (`rustudio mcp`).
-- **Profiler:** a MicroProfiler window (Ctrl+F6) and command-line captures
-  ([docs/PROFILING.md](docs/PROFILING.md)).
+- **Android Mobile UI (`com.logosforgestudios.rustudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
+- **Touch Controls:** Edit-mode virtual joystick, touch-look camera controls, and pinch-to-zoom gestures with clean multi-touch isolation so UI panels never leak into 3D navigation.
+- **Graphics & Performance:** Full user-controlled graphics settings with native Vulkan 1.1+ and OpenGL ES 3.0+ backends, tile-memory optimized render passes, SSAO, shadows, and a live performance overlay (see [docs/ANDROID.md](docs/ANDROID.md)).
+- **Editor:** Explorer, Properties, Output, script tabs, move/scale/rotate tools with drag duplication and selection rotation, pop-out panels, terrain brushes, threaded generation, and undo/redo.
+- **Files:** `.rbxl` / `.rbxlx` places and `.rbxm` / `.rbxmx` models, plus project folders (`*.project.json` with Rojo/Argon sync rules, `sourcemap.json`).
+- **Roblox Destinations:** Save to Roblox As and Publish As using your signed-in account. Browse personal, shared and group experiences in a searchable grid.
+- **Toolbox & Plugins:** Search the Creator Store, your Inventory, Recent, and Creations; insert models, meshes, images, audio, and run Roblox Studio plugins.
+- **Play / Run:** Run places with separate server and client, remotes, physics solver, R15/R6 characters with climbing and held jump, sounds, tweens, and 2D/3D GUIs.
+- **Luau:** Real Luau VM with extensive engine API coverage (see [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md)).
+- **Roblox Account:** Open your cloud places, load assets and avatars, use DataStores, and join Team Create sessions.
 
-## Install
+## Download & Install
 
-Download the latest build from the
-[releases page](https://github.com/rustudio-org/rustudio/releases):
+Prebuilt APKs are available on the [Releases page](https://github.com/GoyDevv/Rustudio-Android/releases). The universal APK carries `arm64-v8a` (64-bit phones and tablets), `armeabi-v7a` (32-bit ARM devices), `x86_64` (emulators and Chromebooks) and `x86` (32-bit x86 emulators and devices); Android installs the best match for the device.
 
-- **Linux (x86_64 & ARM64):** extract the archive for your architecture and run `./install.sh`. It installs
-  into `~/.local` and adds rustudio to your app launcher. Run it again from a
-  newer archive to upgrade; `./install.sh --uninstall` removes it.
-- **Windows (x64):** extract the ZIP and double-click `install.cmd` (no admin
-  rights needed), or run `rustudio.exe` directly as a portable copy.
-  `uninstall.cmd` in the install folder removes it.
-- **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
-  Applications, and the first time right-click it > **Open** (it isn't
-  notarized).
-- **iOS / iPadOS (16+):** download the unsigned `.ipa` and sideload it with
-  AltStore, SideStore, or Sideloadly.
-- **Web (desktop & mobile browsers):** try it at
-  [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
-  and run `./start.sh` to self-host ([docs/WEB.md](docs/WEB.md)).
-- **Android:** see the recommended Android fork,
-  [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android).
+### Installing the APK
 
-Uninstalling keeps your projects, settings, sign-in and downloaded content.
-Downloaded copies check for updates on start (verified against the release's
-`SHA256SUMS`); set `RUSTUDIO_NO_UPDATE_CHECK=1` to turn that off.
+- **On Device:** Download `rustudio-android-arm64-v8a.apk` to your phone or tablet and open it to install.
+- **Via ADB:**
+  ```bash
+  adb install rustudio-android-arm64-v8a.apk
+  ```
+- For Android emulators on PC, install `rustudio-android-x86_64.apk` (or the universal APK, which also covers 32-bit `x86` images).
 
-### Build from source
 
-You need Rust 1.95 or newer and a GPU with Vulkan or OpenGL (Metal on macOS).
+### Building from Source
 
-```sh
-git clone https://github.com/rustudio-org/rustudio
-cd rustudio
-cargo build --release
-./target/release/rustudio --demo           # sample scene
-./target/release/rustudio my_place.rbxl    # open a place
+To build the Android APK from source, you need a stable Rust toolchain (1.95+) and Android NDK/SDK setup:
+
+```bash
+# Add Android target
+rustup target add aarch64-linux-android
+
+# Install xbuild
+cargo install xbuild
+
+# Build release APK
+CARGO_PROFILE_RELEASE_LTO=thin x build -p rustudio-android --platform android --arch arm64 --format apk --release
 ```
 
-On Linux, `./install.sh` builds and installs it for your user
-(`--no-build` installs an existing `target/release/rustudio`; `--help` for
-more). On macOS, `tools/macos/bundle.sh` builds the `.app`. The standalone
-player isn't in the downloads; build it with `cargo build -p rustudio-player`.
+xbuild builds `arm64` and `x64` only. The 32-bit libraries (`armeabi-v7a`, `x86`) are built with the NDK directly and added to that APK:
 
-### Studio content
-
-On first launch rustudio downloads Roblox Studio's built-in content (default
-characters, player scripts, fonts, textures, sounds; about 60 MB) from
-Roblox's CDN. Run `rustudio --install-studio-content` to fetch or update it
-ahead of time. If you already have Studio installed (e.g. through
-[Vinegar](https://vinegarhq.org), or `RobloxStudio.app` on a Mac), rustudio
-can use that instead:
-
-```sh
-export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/versions/version-XXXX
+```bash
+export ANDROID_NDK_HOME=/path/to/android-ndk
+APK=target/x/release/android/rustudio-android.apk tools/android/build-32bit.sh armeabi-v7a x86
 ```
+
+The script writes `librustudio_android.so` for each ABI under `target/android-32bit/<abi>/` and, with `APK` set, a `*-multiabi-unsigned.apk` that still has to be zip-aligned and signed ([docs/ANDROID.md](docs/ANDROID.md)).
+
+Detailed instructions for Android NDK/SDK setup, touch input architecture, and device debugging can be found in [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Platforms
 
-| Platform | Status |
-|---|---|
-| Linux x86_64 (Wayland or X11) | Supported |
-| Linux ARM64 (Wayland or X11) | Supported (CI-built & packaged) |
-| macOS 11+ (Apple Silicon and Intel) | Builds and runs (tested on Apple Silicon) |
-| iOS / iPadOS 16+ | Sideloadable `.ipa` (CI-built) |
-| Windows x86_64 (MSVC) | Builds and runs (tested on Windows 11) |
-| Web (WASM — WebGPU / WebGL2) | Supported ([web.rustudio.org](https://web.rustudio.org) & self-hosted; desktop + mobile browsers) |
-| Android | Recommended fork: [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android) |
-
-CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (ARM and Intel), iOS, and Web (`wasm32`).
-
-- **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
-  in `%APPDATA%\rustudio`. Video playback is off, and native crashes don't
-  write a crash report (panics do).
-- **macOS:** data and settings live in `~/Library/Application Support/rustudio`,
-  caches in `~/Library/Caches/rustudio`. Shortcuts follow Studio for Mac.
-  Video playback needs `brew install libvpx opus`.
+| Platform | Target Architecture | Graphics API | Status |
+|---|---|---|---|
+| Android Physical Devices | `arm64-v8a` | Vulkan 1.1+ / OpenGL ES 3.0+ | Supported |
+| Android Physical Devices (32-bit) | `armeabi-v7a` | Vulkan 1.1+ / OpenGL ES 3.0+ | Supported (no Turnip/PanVK driver swap, no Luau native code) |
+| Android Emulator | `x86_64` | Vulkan / OpenGL ES 3.0+ | Supported |
+| Android Emulator / Devices (32-bit) | `x86` | Vulkan / OpenGL ES 3.0+ | Supported (no Luau native code) |
 
 ## Signing in
 
-Everything above works signed out. To open your own places or private
-assets, use the account button at the top right and choose **Sign in with
-your browser**, or paste your `.ROBLOSECURITY` cookie. On desktop, rustudio
-keeps the session in your system keyring (the Keychain on macOS); on hosted
-[web.rustudio.org](https://web.rustudio.org), sign in with `.ROBLOSECURITY`
-(stored locally in browser storage). See [docs/AUTH.md](docs/AUTH.md) and
-[docs/WEB.md](docs/WEB.md).
+Everything works signed out. To open your cloud places or load private assets, sign in with your Roblox session: tap the account button at the top right and choose **Sign in with your browser** (rustudio displays a code that you confirm on roblox.com in your mobile browser) or supply a `.ROBLOSECURITY` cookie. Details are in [docs/AUTH.md](docs/AUTH.md).
+
+## Credits & Acknowledgements
+
+- See [CREDITS.md](CREDITS.md) for full asset attributions, licenses, and vendored crate references.
+
+## Contributing
+
+Interested in contributing? **Please read [CONTRIBUTING.md](CONTRIBUTING.md) first** — it covers Android build setup, mobile engineering rules, required test checklists, and pull request guidelines.
 
 ## Docs
 
-- [WEB.md](docs/WEB.md): browser build (WASM), self-hosting, and `web.rustudio.org` architecture
-- [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
-- [MECHANICS.md](docs/MECHANICS.md): every tuning number and where it comes from
-- [ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing
-- [TEAMCREATE.md](docs/TEAMCREATE.md): Team Create
-- [PROFILING.md](docs/PROFILING.md): profiler captures and the CLI that reads them
-- [MATERIALS.md](docs/MATERIALS.md): where material textures come from
-- [STUDIO-PANELS.md](docs/STUDIO-PANELS.md): panels and pop-out windows
-- [UI-PARITY.md](docs/UI-PARITY.md): how the UI was matched to Studio
+- [docs/ANDROID.md](docs/ANDROID.md): Android build, touch controls, and mobile architecture.
+- [CONTRIBUTING.md](CONTRIBUTING.md): How to contribute, mobile/graphics rules, and PR checklist.
+- [docs/DEVELOPING.md](docs/DEVELOPING.md): Workspace layout, command-line options, and tests.
+- [docs/MECHANICS.md](docs/MECHANICS.md): Every tuning number and where it comes from.
+- [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md): Missing Luau engine API tracker.
+- [docs/TEAMCREATE.md](docs/TEAMCREATE.md): Team Create protocol and networking.
+
+## Roblox Terms of Use & Compliance Policy
+
+We strictly respect Roblox's Terms of Use and **do not tolerate** rule-breaking, unauthorized live-server Roblox clients, game ripping (`saveinstance`), or anti-cheat/DRM circumvention. This repository is strictly for legitimate local editing, local Play testing, and authorized Roblox Cloud / Team Create workflows. We do not support or associate with forks or contributors that violate Roblox's Terms of Use.
 
 ## Not affiliated with Roblox
 
-rustudio is an independent project. It is not made, endorsed or supported
-by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox
-Corporation.
+rustudio is an independent project. It is not made, endorsed or supported by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox Corporation.
 
-This repository doesn't redistribute Roblox Studio or its content. Studio's
-built-in content is downloaded from Roblox's own CDN onto your machine on
-first launch.
+This repository doesn't redistribute Roblox Studio or its content. Studio's built-in content (fonts, textures, avatar parts, `ReflectionMetadata.xml`) is downloaded from Roblox's CDN on first launch and is never redistributed here.
 
 ## License
 
-Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
-Forks and derivative works must remain under GPL-3.0, preserve copyright and
-license notices, and clearly state any changes made. Vendored crates in
-`vendor/` keep their own licences.
+GNU General Public License v3.0 (`GPL-3.0-only`, see [LICENSE](LICENSE)), matching upstream [rustudio-org/rustudio](https://github.com/rustudio-org/rustudio). **Rustudio-Android is not dual-licensed under MIT**: all Rustudio-Android modifications, Android port code, and distributed builds are governed strictly by `GPL-3.0-only`. [LICENSE-MIT](LICENSE-MIT) is retained solely to satisfy the original upstream MIT copyright and permission notice requirement for the pre-fork baseline; vendored crates in `vendor/` keep their own licenses.

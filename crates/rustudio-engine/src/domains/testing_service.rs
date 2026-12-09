@@ -79,13 +79,13 @@ pub fn report_test_run(value: &str, log: &[rustudio_core::log::LogLine]) {
                 Level::Info => "info",
                 Level::Warn => "warning",
                 Level::Error => "error",
-                Level::System => "system",
             };
             serde_json::json!([lv, l.text])
         })
         .collect();
     let j = serde_json::json!({ "ended": "EndTest", "value": value, "output": output });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&j).unwrap_or_default());
+    #[cfg(not(target_os = "android"))]
     std::process::exit(0);
 }
 
@@ -645,14 +645,14 @@ fn begin_run(lua: &Lua) -> mlua::Result<()> {
             rendering_done: false,
         });
     }
+    let shared: Table = lua.named_registry_value("rustudio_shared")?;
     for r in scripts {
         out(lua, Level::Warn, "TestService macro parser is not supported anymore.")?;
         if !world(lua)?.started.insert(r) {
             continue;
         }
-        match compile_script(lua, r, None).and_then(|f| lua.create_thread(f)) {
+        match compile_script(lua, r, &shared).and_then(|f| lua.create_thread(f)) {
             Ok(th) => {
-                crate::runtime::security::set_script(lua, &th, Some(r));
                 resume(lua, &th, vec![]);
                 if let Some(run) = st(lua)?.run.as_mut() {
                     run.threads.push(th);

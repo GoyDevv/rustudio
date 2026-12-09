@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use glam::{Mat3, Vec3};
-use rbx_dom_weak::types::{CFrame, Color3, Color3uint8, Enum, Ref, Variant, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
 use rustudio_core::body::{joint_frames, limb_of, Limb};
@@ -29,6 +29,12 @@ pub fn studio_collides(name: &str, rig: RigType) -> bool {
     }
 }
 
+/// Whether `name` is a part of Studio's R15 or R6 rig (a custom rig's other
+/// parts keep the collisions they were saved with).
+pub fn is_standard_part(name: &str) -> bool {
+    R15_PARTS.iter().chain(R6_PARTS).any(|p| p.name == name)
+}
+
 /// Body colours (Roblox BodyColors), as RGB.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyColors {
@@ -38,6 +44,11 @@ pub struct BodyColors {
     pub right_arm: [u8; 3],
     pub left_leg: [u8; 3],
     pub right_leg: [u8; 3],
+}
+
+/// A body colour as the Color3 BodyColors' *Color3 properties hold.
+fn body_color3(c: [u8; 3]) -> rbx_dom_weak::types::Color3 {
+    rbx_dom_weak::types::Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0)
 }
 
 impl Default for BodyColors {
@@ -639,15 +650,17 @@ pub fn build_default(
     let humanoid = humanoid
         .with_property("HipHeight", hip_height)
         .with_property("RigType", Enum::from_u32(rig_type));
-    let bc = |c: [u8; 3]| Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+    // (BodyColors' *Color3 are Color3 in the file format — a Color3uint8
+    // here fails the save: "Expected BodyColors.HeadColor3 to be of type
+    // Color3, but it was of type Color3uint8".)
     let body_colors = InstanceBuilder::new("BodyColors")
         .with_name("Body Colors")
-        .with_property("HeadColor3", bc(colors.head))
-        .with_property("TorsoColor3", bc(colors.torso))
-        .with_property("LeftArmColor3", bc(colors.left_arm))
-        .with_property("RightArmColor3", bc(colors.right_arm))
-        .with_property("LeftLegColor3", bc(colors.left_leg))
-        .with_property("RightLegColor3", bc(colors.right_leg));
+        .with_property("HeadColor3", body_color3(colors.head))
+        .with_property("TorsoColor3", body_color3(colors.torso))
+        .with_property("LeftArmColor3", body_color3(colors.left_arm))
+        .with_property("RightArmColor3", body_color3(colors.right_arm))
+        .with_property("LeftLegColor3", body_color3(colors.left_leg))
+        .with_property("RightLegColor3", body_color3(colors.right_leg));
     let mut model = InstanceBuilder::new("Model")
         .with_name(name)
         .with_property("PrimaryPart", Variant::Ref(refs["HumanoidRootPart"]))
@@ -731,7 +744,7 @@ pub fn studio_character_file(rig: RigType) -> Option<std::path::PathBuf> {
         RigType::R15 => dir.join("characterR15DynamicHeadV2.rbxm"),
         RigType::R6 => dir.join("character.rbxm"),
     };
-    (rustudio_core::studio_vfs::exists_vfs_path(&p) || p.exists()).then_some(p)
+    p.exists().then_some(p)
 }
 
 fn dom_child(dom: &rbx_dom_weak::WeakDom, parent: Ref, name: &str) -> Option<Ref> {
@@ -771,34 +784,9 @@ pub fn insert_character(
     scales: &Scales,
     humanoid: InstanceBuilder,
 ) -> Ref {
-    let model = match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
+    match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
         Ok(m) => m,
         Err(humanoid) => dom.insert(parent, build_default(name, rig, colors, scales, humanoid)),
-    };
-    if rig == RigType::R15 {
-        turn_r15_grips(dom, model);
-    }
-    model
-}
-
-/// R15 hands' grips are turned -90° about X (Studio 0.747's
-/// CreateHumanoidModelFromDescription, empty description R15:
-/// LeftGripAttachment / RightGripAttachment r(-90, 0, 0); the default body
-/// file and the blocky stand-in have them unturned). tool_grip keeps a
-/// turned grip as it is, so a held tool sits as before.
-fn turn_r15_grips(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
-    let child = |dom: &rbx_dom_weak::WeakDom, of: Ref, n: &str| {
-        dom.get_by_ref(of)?.children().iter().copied().find(|c| dom.get_by_ref(*c).is_some_and(|i| i.name == n))
-    };
-    for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
-        let Some(att) = child(dom, model, hand).and_then(|h| child(dom, h, grip)) else { continue };
-        let Some(inst) = dom.get_by_ref_mut(att) else { continue };
-        let pos = match inst.properties.get(&ustr("CFrame")) {
-            Some(Variant::CFrame(cf)) => Vec3::new(cf.position.x, cf.position.y, cf.position.z),
-            _ => Vec3::ZERO,
-        };
-        let cf = Xform { pos, rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2) }.to_cframe();
-        inst.properties.insert(ustr("CFrame"), Variant::CFrame(cf));
     }
 }
 
@@ -810,9 +798,7 @@ fn take_from_file(
     parent: Ref,
     class: &str,
 ) -> Option<Ref> {
-    let bytes = rustudio_core::studio_vfs::read_vfs_path(path)
-        .map(|b| b.as_ref().clone())
-        .or_else(|| std::fs::read(path).ok())?;
+    let bytes = std::fs::read(path).ok()?;
     let mut file = Document::decode(&bytes).ok()?;
     let root = file.root_ref();
     let top = dom_class_child(&file, root, class)?;
@@ -966,17 +952,16 @@ fn studio_character(
             set(dom, p, "Color", Color3uint8::new(c[0], c[1], c[2]));
         }
     }
-    let bc = |c: [u8; 3]| Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     dom.insert(
         m,
         InstanceBuilder::new("BodyColors")
             .with_name("Body Colors")
-            .with_property("HeadColor3", bc(colors.head))
-            .with_property("TorsoColor3", bc(colors.torso))
-            .with_property("LeftArmColor3", bc(colors.left_arm))
-            .with_property("RightArmColor3", bc(colors.right_arm))
-            .with_property("LeftLegColor3", bc(colors.left_leg))
-            .with_property("RightLegColor3", bc(colors.right_leg)),
+            .with_property("HeadColor3", body_color3(colors.head))
+            .with_property("TorsoColor3", body_color3(colors.torso))
+            .with_property("LeftArmColor3", body_color3(colors.left_arm))
+            .with_property("RightArmColor3", body_color3(colors.right_arm))
+            .with_property("LeftLegColor3", body_color3(colors.left_leg))
+            .with_property("RightLegColor3", body_color3(colors.right_leg)),
     );
     Ok(m)
 }
@@ -1163,6 +1148,7 @@ pub struct Attached {
     pub handle: Ref,
     pub part: Ref,
     pub offset: Xform,
+    pub bone_atts: Option<(Ref, Ref)>,
 }
 
 /// A character's joint tree, solved from its HumanoidRootPart.
@@ -1183,98 +1169,78 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     }
 }
 
-/// The classes `Rig::read` builds a rig's joints from.
-fn is_rig_joint(class: &str) -> bool {
-    matches!(class, "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
-}
-
-/// What `Rig::read` would build `model`'s joints from now, folded into one
-/// key: each rig joint that holds two parts, with its parts and frames. A
-/// key that changed means the rig read before is stale: a script rescaled
-/// the body (the joints' C0 / C1 or attachments moved), replaced a joint,
-/// or set an R15 AnimationConstraint's attachment after the character was
-/// taken (its Part0 / Part1 / C0 / C1 come from its attachments). Roblox
-/// reads joints as they are each step.
-pub fn joints_key(doc: &Document, model: Ref) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
-        if !rustudio_core::body::joint_enabled(doc, i.referent()) {
-            continue;
-        }
-        let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
-        (i.referent(), p0, p1).hash(&mut h);
-        for x in [c0, c1] {
-            for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
-                f.to_bits().hash(&mut h);
-            }
-        }
-    }
-    h.finish()
-}
-
-/// Resolves a rig model's root `BasePart` for joint solving:
-/// `HumanoidRootPart` → `Model.PrimaryPart` → `Torso` → `UpperTorso` → `LowerTorso`.
-pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
-    let is_part = |r: Ref| doc.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"));
-    if let Some(hrp) = doc.find_named(model, "HumanoidRootPart").filter(|&r| is_part(r)) {
-        return Some(hrp);
-    }
-    if let Some(Variant::Ref(pp)) = doc.prop(model, "PrimaryPart") {
-        if doc.exists(pp) && is_part(pp) {
-            return Some(pp);
-        }
-    }
-    for name in ["Torso", "UpperTorso", "LowerTorso"] {
-        if let Some(p) = doc.find_named(model, name).filter(|&r| is_part(r)) {
-            return Some(p);
-        }
-    }
-    None
-}
-
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
-        let root = rig_root(doc, model).unwrap_or_else(Ref::none);
-        let mut motors: Vec<(Joint, bool)> = doc
+        let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
-            .filter(|i| is_rig_joint(&i.class))
+            .filter(|i| {
+                matches!(i.class.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
+            })
             .filter_map(|i| {
                 let r = i.referent();
-                if !rustudio_core::body::joint_enabled(doc, r) {
-                    return None;
-                }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
-                let is_weld = matches!(i.class.as_str(), "Weld" | "ManualWeld");
-                Some((Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 }, is_weld))
+                Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
             })
             .collect();
-        // Order so every joint's Part0 is placed before it is used. For rigid
-        // Welds / ManualWelds (notably Roblox's AccessoryWeld where Part0 is
-        // Handle and Part1 is Head), also traverse the reverse direction by
-        // swapping (part0, c0) <-> (part1, c1), which preserves P0*C0 == P1*C1.
+        // Resolve root part in priority order:
+        // 1. HumanoidRootPart
+        // 2. Model.PrimaryPart
+        // 3. Topological root of Motor6D/AnimationConstraint graph (a Part0 that is never a Part1)
+        // 4. First BasePart hosting Bones
+        let root = doc
+            .find_named(model, "HumanoidRootPart")
+            .or_else(|| match doc.prop(model, "PrimaryPart") {
+                Some(Variant::Ref(r)) if r.is_some() && doc.exists(r) => Some(r),
+                _ => None,
+            })
+            .or_else(|| {
+                let anim_joints: Vec<&Joint> = motors
+                    .iter()
+                    .filter(|j| {
+                        matches!(
+                            doc.class_of(j.motor).as_deref(),
+                            Some("Motor6D" | "AnimationConstraint")
+                        )
+                    })
+                    .collect();
+                let part1s: std::collections::HashSet<Ref> =
+                    anim_joints.iter().map(|j| j.part1).collect();
+                anim_joints
+                    .iter()
+                    .find(|j| j.part0.is_some() && doc.exists(j.part0) && !part1s.contains(&j.part0))
+                    .map(|j| j.part0)
+            })
+            .or_else(|| {
+                doc.dom
+                    .descendants_of(model)
+                    .filter(|i| i.class == "Bone")
+                    .find_map(|bone| {
+                        let mut cur = bone.parent();
+                        while cur.is_some() && cur != model {
+                            if doc
+                                .class_of(cur)
+                                .is_some_and(|c| doc::is_a(&c, "BasePart"))
+                            {
+                                return Some(cur);
+                            }
+                            cur = doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+                        }
+                        None
+                    })
+            })
+            .unwrap_or_else(Ref::none);
+        // Order so every joint's Part0 is placed before it is used.
         let mut placed = vec![root];
         let mut ordered = Vec::new();
         while !motors.is_empty() {
             let before = motors.len();
             let mut i = 0;
             while i < motors.len() {
-                let p0_placed = placed.contains(&motors[i].0.part0);
-                let p1_placed = placed.contains(&motors[i].0.part1);
-                if p0_placed && !p1_placed {
-                    let (j, _) = motors.swap_remove(i);
-                    placed.push(j.part1);
-                    ordered.push(j);
-                } else if p0_placed && p1_placed {
-                    // Already connected by an earlier joint; drop duplicate/cycle.
-                    motors.swap_remove(i);
-                } else if motors[i].1 && p1_placed && !p0_placed {
-                    let (mut j, _) = motors.swap_remove(i);
-                    std::mem::swap(&mut j.part0, &mut j.part1);
-                    std::mem::swap(&mut j.c0, &mut j.c1);
+                if placed.contains(&motors[i].part0) {
+                    let j = motors.swap_remove(i);
                     placed.push(j.part1);
                     ordered.push(j);
                 } else {
@@ -1323,29 +1289,42 @@ impl Rig {
         let motors: std::collections::HashSet<Ref> =
             self.joints.iter().map(|j| j.motor).collect();
         // (Part0, Part1, Part0⁻¹ · Part1 as the joint holds it, if it says)
-        let mut edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
+        let mut edges: Vec<(Ref, Ref, Option<Xform>, Option<(Ref, Ref)>)> = Vec::new();
         for i in doc.dom.descendants_of(model) {
-            // (AnimationConstraint is the rig's own; the rest hold parts
-            // rigidly. Parts are read alias-aware: a live Team Create place
-            // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
             let j = i.referent();
             let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
             if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
                 continue;
             }
             if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
+                let mut bone_pair = None;
                 let held = match i.class.as_str() {
                     "WeldConstraint" => crate::runtime::weld_offset(doc, j),
                     "RigidConstraint" => {
-                        let att = |k: &str| match doc.prop(j, k) {
-                            Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
+                        let att_ref = |k: &str| match doc.prop(j, k) {
+                            Some(Variant::Ref(x)) if x.is_some() => Some(x),
                             _ => None,
                         };
-                        att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
+                        if let (Some(r0), Some(r1)) = (att_ref("Attachment0"), att_ref("Attachment1")) {
+                            let xf0 = rustudio_core::attachment::in_part(doc, r0, true)
+                                .map(|(_, xf)| xf)
+                                .unwrap_or_else(|| cf_prop(doc, r0, "CFrame"));
+                            let xf1 = rustudio_core::attachment::in_part(doc, r1, true)
+                                .map(|(_, xf)| xf)
+                                .unwrap_or_else(|| cf_prop(doc, r1, "CFrame"));
+                            if rustudio_core::attachment::has_bone_in_chain(doc, r0)
+                                || rustudio_core::attachment::has_bone_in_chain(doc, r1)
+                            {
+                                bone_pair = Some((r0, r1));
+                            }
+                            Some(cf_mul(&xf0, &cf_inv(&xf1)))
+                        } else {
+                            None
+                        }
                     }
                     _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
                 };
-                edges.push((a, b, held));
+                edges.push((a, b, held, bone_pair));
             }
         }
         // An equipped Tool's parts follow its grip (play_game::tool_pose).
@@ -1359,41 +1338,24 @@ impl Rig {
             }
             false
         };
-        let is_attachable = |r: Ref| {
-            if !doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart")) || in_tool(r) {
-                return false;
-            }
-            if doc.is_ancestor(model, r) {
-                return true;
-            }
-            // External unanchored part rigidly welded to the character (e.g. a
-            // carried prop or detached HeadModel in Workspace): carry it with
-            // the body without ever swallowing anchored world geometry or seats.
-            if matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
-                return false;
-            }
-            if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
-                return false;
-            }
-            !crate::runtime::domains::world::part::with_graph(doc, |g| g.grounded(doc, r))
+        let in_model = |r: Ref| {
+            doc.is_ancestor(model, r)
+                && doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart"))
+                && !in_tool(r)
         };
-        let mut seen_joints: std::collections::HashSet<Ref> = doc
-            .dom
-            .descendants_of(model)
-            .map(|i| i.referent())
-            .collect();
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
         let mut added = Vec::new();
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         loop {
             let mut grew = false;
-            let mut extra_edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
-            for (a, b, rel) in &edges {
-                // (rel is Part0⁻¹ · Part1: from Part1's side it is inverted)
-                for (held, free, step) in [(*a, *b, rel.map(|x| x)), (*b, *a, rel.map(|x| cf_inv(&x)))] {
-                    if placed.contains(&held) && !placed.contains(&free) && is_attachable(free) {
+            for (a, b, rel, bp) in &edges {
+                let bp_fwd = *bp;
+                let bp_rev = bp.map(|(r0, r1)| (r1, r0));
+                for (held, free, step, bpair) in [(*a, *b, rel.map(|x| x), bp_fwd), (*b, *a, rel.map(|x| cf_inv(&x)), bp_rev)] {
+                    if placed.contains(&held) && !placed.contains(&free) && in_model(free) {
                         let (body, to_held) = from.get(&held).copied().unwrap_or((held, ident));
+                        let direct = body == held;
                         let offset = match step {
                             Some(step) => cf_mul(&to_held, &step),
                             None => cf_mul(
@@ -1405,46 +1367,15 @@ impl Rig {
                             handle: free,
                             part: body,
                             offset,
+                            bone_atts: if direct { bpair } else { None },
                         });
                         from.insert(free, (body, offset));
                         placed.insert(free);
                         added.push(free);
                         grew = true;
-                        // For an external part (outside `model`), pull in its
-                        // own rigid-joint assembly edges so multi-part carried
-                        // models (e.g. a skull HeadModel with eyes/glow parts)
-                        // follow together.
-                        if !doc.is_ancestor(model, free) {
-                            let ext_joints = crate::runtime::domains::world::part::with_graph(doc, |g| g.joints_of(free));
-                            for j in ext_joints {
-                                if !seen_joints.insert(j) || motors.contains(&j) {
-                                    continue;
-                                }
-                                let Some(ji) = doc.dom.get_by_ref(j) else { continue };
-                                let rigid = ji.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&ji.class);
-                                if !rigid || !rustudio_core::body::joint_enabled(doc, j) {
-                                    continue;
-                                }
-                                if let Some((ja, jb)) = rustudio_core::body::joint_parts(doc, j) {
-                                    let jheld = match ji.class.as_str() {
-                                        "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-                                        "RigidConstraint" => {
-                                            let att = |k: &str| match doc.prop(j, k) {
-                                                Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                                                _ => None,
-                                            };
-                                            att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-                                        }
-                                        _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-                                    };
-                                    extra_edges.push((ja, jb, jheld));
-                                }
-                            }
-                        }
                     }
                 }
             }
-            edges.extend(extra_edges);
             if !grew {
                 break;
             }
@@ -1452,17 +1383,9 @@ impl Rig {
         added
     }
 
-    /// Accessory handles go where their existing AccessoryWeld /
-    /// AccessoryRigidConstraint places them, else where their attachment
-    /// matches a body attachment of the same name (as Humanoid:AddAccessory
-    /// does), else on Head using Accoutrement.AttachmentPoint (legacy hats).
+    /// Accessory handles go where their attachment matches a body
+    /// attachment of the same name (as Humanoid:AddAccessory does).
     fn attach_accessories(&mut self, doc: &Document, model: Ref) {
-        let already_placed: std::collections::HashSet<Ref> = self
-            .joints
-            .iter()
-            .flat_map(|j| [j.part0, j.part1])
-            .chain([self.root])
-            .collect();
         let body: Vec<Ref> = doc
             .dom
             .get_by_ref(model)
@@ -1474,17 +1397,21 @@ impl Rig {
                     .collect()
             })
             .unwrap_or_default();
-        let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
-        for p in &body {
-            for c in doc
-                .dom
-                .get_by_ref(*p)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-            {
-                if let Some(i) = doc.dom.get_by_ref(c) {
-                    if i.class == "Attachment" {
-                        body_atts.insert(i.name.clone(), (*p, cf_prop(doc, c, "CFrame")));
+        let mut body_atts: HashMap<String, (Ref, Ref, Xform)> = HashMap::new();
+        for &p in &body {
+            let mut stack = vec![p];
+            while let Some(cur) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(cur) else { continue };
+                for &c in inst.children() {
+                    let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                    if ci.class == "Attachment" {
+                        let xf = rustudio_core::attachment::in_part(doc, c, true)
+                            .map(|(_, x)| x)
+                            .unwrap_or_else(|| cf_prop(doc, c, "CFrame"));
+                        body_atts.entry(ci.name.clone()).or_insert((p, c, xf));
+                        stack.push(c);
+                    } else if ci.class == "Bone" {
+                        stack.push(c);
                     }
                 }
             }
@@ -1507,78 +1434,39 @@ impl Rig {
             let Some(handle) = doc.find_named(acc, "Handle") else {
                 continue;
             };
-            // Already posed by a Weld/Motor6D in `self.joints` (e.g. AccessoryWeld).
-            if already_placed.contains(&handle) {
-                continue;
-            }
-            // 1. Honor any explicit enabled Weld / ManualWeld / RigidConstraint
-            //    on Handle connecting it to a body part (e.g. AccessoryRigidConstraint
-            //    or a weld added after Rig::read).
-            let handle_kids: Vec<Ref> = doc
+            let atts: Vec<Ref> = doc
                 .dom
                 .get_by_ref(handle)
-                .map(|h| h.children().to_vec())
+                .map(|h| {
+                    h.children()
+                        .iter()
+                        .copied()
+                        .filter(|c| doc.class_of(*c).is_some_and(|k| k == "Attachment"))
+                        .collect()
+                })
                 .unwrap_or_default();
-            let found = handle_kids.iter().find_map(|&c| {
-                let i = doc.dom.get_by_ref(c)?;
-                if !rustudio_core::body::joint_enabled(doc, c) {
-                    return None;
-                }
-                match i.class.as_str() {
-                    "Weld" | "ManualWeld" => {
-                        let (p0, p1, c0, c1) = joint_frames(doc, c)?;
-                        if p0 == handle && body.contains(&p1) {
-                            Some((p1, cf_mul(&c1, &cf_inv(&c0))))
-                        } else if p1 == handle && body.contains(&p0) {
-                            Some((p0, cf_mul(&c0, &cf_inv(&c1))))
-                        } else {
-                            None
-                        }
-                    }
-                    "RigidConstraint" => {
-                        let a0 = match doc.prop(c, "Attachment0") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let a1 = match doc.prop(c, "Attachment1") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let p0 = doc.dom.get_by_ref(a0)?.parent();
-                        let p1 = doc.dom.get_by_ref(a1)?.parent();
-                        let cf0 = cf_prop(doc, a0, "CFrame");
-                        let cf1 = cf_prop(doc, a1, "CFrame");
-                        if p0 == handle && body.contains(&p1) {
-                            Some((p1, cf_mul(&cf1, &cf_inv(&cf0))))
-                        } else if p1 == handle && body.contains(&p0) {
-                            Some((p0, cf_mul(&cf0, &cf_inv(&cf1))))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
+            let found = atts.iter().find_map(|a| {
+                let name = doc.dom.get_by_ref(*a)?.name.clone();
+                let (part, body_att, body_cf) = body_atts.get(&name)?;
+                let h_cf = rustudio_core::attachment::in_part(doc, *a, true)
+                    .map(|(_, x)| x)
+                    .unwrap_or_else(|| cf_prop(doc, *a, "CFrame"));
+                let bone_atts = if rustudio_core::attachment::has_bone_in_chain(doc, *body_att)
+                    || rustudio_core::attachment::has_bone_in_chain(doc, *a)
+                {
+                    Some((*body_att, *a))
+                } else {
+                    None
+                };
+                Some((*part, cf_mul(body_cf, &cf_inv(&h_cf)), bone_atts))
             });
-            // 2. Match Attachment names on Handle against body Attachments.
-            let found = found.or_else(|| {
-                handle_kids
-                    .iter()
-                    .filter(|c| doc.class_of(**c).is_some_and(|k| k == "Attachment"))
-                    .find_map(|a| {
-                        let name = doc.dom.get_by_ref(*a)?.name.clone();
-                        let (part, body_cf) = body_atts.get(&name)?;
-                        Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
-                    })
-            });
-            // 3. Legacy hats without a matching attachment sit on Head via
-            //    Accoutrement.AttachmentPoint (matching avatar::weld_accessory).
             let found = found.or_else(|| {
                 let head = body
                     .iter()
                     .copied()
                     .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"))?;
                 let half = match doc.prop(head, "Size") {
-                    Some(Variant::Vector3(s)) => s.y * 0.5,
+                    Some(Variant::Vector3(sz)) => sz.y / 2.0,
                     _ => 0.5,
                 };
                 let c1 = Xform {
@@ -1586,13 +1474,14 @@ impl Rig {
                     rot: Mat3::IDENTITY,
                 };
                 let c0 = cf_prop(doc, acc, "AttachmentPoint");
-                Some((head, cf_mul(&c1, &cf_inv(&c0))))
+                Some((head, cf_mul(&c1, &cf_inv(&c0)), None))
             });
-            if let Some((part, offset)) = found {
+            if let Some((part, offset, bone_atts)) = found {
                 self.attached.push(Attached {
                     handle,
                     part,
                     offset,
+                    bone_atts,
                 });
             }
         }
@@ -1625,54 +1514,14 @@ impl Rig {
         out
     }
 
-    /// Like `solve`, writing directly into a reusable `FxHashMap` without
-    /// intermediate `Vec` or `HashMap` allocations.
-    pub fn solve_into_map<S: std::hash::BuildHasher>(
-        &self,
-        root: Xform,
-        transforms: &HashMap<Ref, Xform, S>,
-        out: &mut rustc_hash::FxHashMap<Ref, Xform>,
-    ) {
-        out.clear();
-        let need = self.joints.len() + self.attached.len() + 1;
-        if out.capacity() < need {
-            out.reserve(need - out.len());
-        }
-        out.insert(self.root, root);
-        for j in &self.joints {
-            let Some(p0) = out.get(&j.part0).copied() else {
-                continue;
-            };
-            let t = transforms.get(&j.motor).copied().unwrap_or(Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            });
-            let xf = cf_mul(&cf_mul(&cf_mul(&p0, &j.c0), &t), &cf_inv(&j.c1));
-            out.insert(j.part1, xf);
-        }
-        if !self.attached.is_empty() {
-            // Compute against body-part transforms before inserting handles so
-            // handle-to-handle chaining matches `solve`'s `world` map exactly.
-            let mut extras = [(Ref::none(), Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }); 8];
-            if self.attached.len() <= extras.len() {
-                let mut n = 0;
-                for a in &self.attached {
-                    if let Some(p) = out.get(&a.part) {
-                        extras[n] = (a.handle, cf_mul(p, &a.offset));
-                        n += 1;
-                    }
-                }
-                for &(h, xf) in &extras[..n] {
-                    out.insert(h, xf);
-                }
-            } else {
-                let extras: Vec<(Ref, Xform)> = self
-                    .attached
-                    .iter()
-                    .filter_map(|a| out.get(&a.part).map(|p| (a.handle, cf_mul(p, &a.offset))))
-                    .collect();
-                for (h, xf) in extras {
-                    out.insert(h, xf);
+    pub fn refresh_bone_attachments(&mut self, doc: &Document) {
+        for a in &mut self.attached {
+            if let Some((r0, r1)) = a.bone_atts {
+                if let (Some((_, xf0)), Some((_, xf1))) = (
+                    rustudio_core::attachment::in_part(doc, r0, true),
+                    rustudio_core::attachment::in_part(doc, r1, true),
+                ) {
+                    a.offset = cf_mul(&xf0, &cf_inv(&xf1));
                 }
             }
         }
@@ -1682,7 +1531,7 @@ impl Rig {
 /// Shared by native keyframe evaluation, NPC pose solving and its queries.
 /// Small groups stay on the caller to avoid waking workers for one avatar.
 pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
-    if cfg!(target_arch = "wasm32") || rigs < 32 {
+    if rigs < 32 {
         return None;
     }
     static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
@@ -1701,8 +1550,7 @@ pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPoo
 
 /// Writes solved part CFrames into a document.
 pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustudio_core::RefMap>) {
-    static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
-    let key = *CFRAME_KEY.get_or_init(|| ustr("CFrame"));
+    let key = ustr("CFrame");
     for (r, xf) in pose {
         let target = match map {
             Some(m) => match m.get(r) {
@@ -1713,33 +1561,12 @@ pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustud
         };
         if let Some(inst) = doc.dom.get_by_ref_mut(target) {
             let value = Variant::CFrame(xf.to_cframe());
-            match inst.properties.get_mut(&key) {
-                Some(slot) => {
-                    if *slot != value {
-                        *slot = value;
-                        doc.mark_prop(target, key);
-                    }
-                }
-                None => {
-                    inst.properties.insert(key, value);
-                    doc.mark_prop(target, key);
-                }
+            if inst.properties.get(&key) != Some(&value) {
+                inst.properties.insert(key, value);
+                doc.mark_prop(target, key);
             }
         }
     }
-}
-
-/// Moves `model`'s parts to where its joints put them from its rig root
-/// (`HumanoidRootPart` → `Model.PrimaryPart` → `Torso` / `UpperTorso` /
-/// `LowerTorso`), at rest. Studio's CreateHumanoidModelFromDescription
-/// R15 parts sit there (empty description, relative to the root: Head y
-/// 1.674, UpperTorso 0.250, feet -3.036, hands x ±1.472, all where the
-/// joints' attachments solve to; the file's own part CFrames are off).
-pub fn place_by_joints(doc: &mut Document, model: Ref) {
-    let Some(root_part) = rig_root(doc, model) else { return };
-    let root = cf_prop(doc, root_part, "CFrame");
-    let pose = Rig::read(doc, model).solve(root, &HashMap::new());
-    write_pose(doc, &pose, None);
 }
 
 
@@ -1762,37 +1589,6 @@ mod tests {
             ),
         );
         (d, m)
-    }
-
-    #[test]
-    fn disabled_duplicate_hip_does_not_override_the_walk_pose() {
-        let (mut d, model) = spawn(RigType::R6);
-        let rig = Rig::read(&d, model);
-        let hip = rig.joints.iter().find(|j| j.name == "Left Hip").unwrap();
-        let (motor, torso, leg, c0, c1) = (hip.motor, hip.part0, hip.part1, hip.c0, hip.c1);
-        let key = joints_key(&d, model);
-        let duplicate = d.dom.insert(torso, InstanceBuilder::new("Motor6D")
-            .with_name("InactiveHip")
-            .with_property("Part0", torso)
-            .with_property("Part1", leg)
-            .with_property("C0", c0.to_cframe())
-            .with_property("C1", c1.to_cframe())
-            .with_property("Enabled", false));
-        assert_eq!(joints_key(&d, model), key);
-        let rig = Rig::read(&d, model);
-        assert!(!rig.joints.iter().any(|j| j.motor == duplicate));
-        let root = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let transforms = HashMap::from([(motor, Xform {
-            pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.75),
-        })]);
-        let pose = rig.solve(root, &transforms);
-        assert_eq!(pose.iter().filter(|(r, _)| *r == leg).count(), 1);
-        let bent = pose.iter().find(|(r, _)| *r == leg).unwrap().1;
-        let rest = rig.solve(root, &HashMap::new());
-        let rest = rest.iter().find(|(r, _)| *r == leg).unwrap().1;
-        assert!(!bent.rot.abs_diff_eq(rest.rot, 1e-4));
-        d.dom.get_by_ref_mut(duplicate).unwrap().properties.insert(ustr("Enabled"), Variant::Bool(true));
-        assert_ne!(joints_key(&d, model), key);
     }
 
     #[test]
@@ -1860,60 +1656,6 @@ mod tests {
         assert!((at(&bent) - at(&after)).length() > 0.3);
     }
 
-    /// An R15 AnimationConstraint with no Attachment0 when the character is
-    /// taken (a script sets it later): read then, the rig has no
-    /// RightShoulder and nothing past it. `joints_key` changes once the
-    /// attachment is there, and the rig read again poses the arm: a
-    /// RightShoulder Transform of 157° about X (an arm raised overhead) puts
-    /// the hand above the shoulder and in front of the body
-    /// (Part1 = Part0 · Attachment0 · Transform · Attachment1⁻¹).
-    #[test]
-    fn a_rig_read_before_a_joint_held_its_parts_is_read_again() {
-        let (mut d, m) = spawn(RigType::R15);
-        upgrade_rig(&mut d.dom, m);
-        // As a file or Team Create holds them: the attachments, not the
-        // derived Part0 / Part1 / C0 / C1 (api-dump.json: Hidden,
-        // NotReplicated, neither loaded nor saved).
-        let constraints: Vec<Ref> = d.dom.descendants_of(m).filter(|i| i.class == "AnimationConstraint").map(|i| i.referent()).collect();
-        for c in constraints {
-            let props = &mut d.dom.get_by_ref_mut(c).unwrap().properties;
-            for k in ["Part0", "Part1", "C0", "C1"] {
-                props.remove(&ustr(k));
-            }
-        }
-        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let shoulder = d
-            .dom
-            .descendants_of(m)
-            .find(|i| i.class == "AnimationConstraint" && i.name == "RightShoulder")
-            .map(|i| i.referent())
-            .unwrap();
-        let Some(Variant::Ref(a0)) = d.prop(shoulder, "Attachment0") else { panic!() };
-        let full = joints_key(&d, m);
-        d.dom.get_by_ref_mut(shoulder).unwrap().properties.insert(ustr("Attachment0"), Variant::Ref(Ref::none()));
-        let early = Rig::read(&d, m);
-        // RightShoulder, and RightElbow / RightWrist past it, can't be placed.
-        assert_eq!(early.joints.len(), 12);
-        let key = joints_key(&d, m);
-        assert_ne!(key, full);
-        assert_eq!(key, joints_key(&d, m));
-        d.dom.get_by_ref_mut(shoulder).unwrap().properties.insert(ustr("Attachment0"), Variant::Ref(a0));
-        assert_eq!(joints_key(&d, m), full);
-        let rig = Rig::read(&d, m);
-        assert_eq!(rig.joints.len(), 15);
-        let mut t = HashMap::new();
-        t.insert(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(157f32.to_radians()) });
-        let pose = rig.solve(ident, &t);
-        let at = |name: &str| pose.iter().find(|(r, _)| Some(*r) == d.find_named(m, name)).unwrap().1;
-        let (torso, hand) = (at("UpperTorso"), at("RightHand"));
-        let hand = torso.inverse().apply(hand.pos);
-        assert!(hand.y > 1.0 && hand.z < -0.2 && hand.x > 0.5, "{hand:?}");
-        // A rescale moving the shoulder's attachment changes the key too.
-        let cf = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.5, 0.0), rbx_dom_weak::types::Matrix3::identity()));
-        d.dom.get_by_ref_mut(a0).unwrap().properties.insert(ustr("CFrame"), cf(1.2));
-        assert_ne!(joints_key(&d, m), full);
-    }
-
     #[test]
     fn r6_rig_and_motor_transform() {
         let (d, m) = spawn(RigType::R6);
@@ -1953,6 +1695,49 @@ mod tests {
     /// the Torso by WeldConstraint, a syringe on the Right Arm) go with the
     /// limb at the weld's own offset, wherever the parts were left: an NPC
     /// posed only its Motor6D parts, and the stains stayed where it spawned.
+
+    #[test]
+    fn accessory_attached_to_bone_moves_with_bone_transform() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()))
+        };
+        let bone = d.dom.insert(
+            head,
+            InstanceBuilder::new("Bone")
+                .with_name("HairBone")
+                .with_property("CFrame", at(0.0, 0.5, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        let _body_att = d.dom.insert(
+            bone,
+            InstanceBuilder::new("Attachment")
+                .with_name("BoneHatAttachment")
+                .with_property("CFrame", at(0.0, 0.25, 0.0)),
+        );
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("BoneHat"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Part").with_name("Handle"));
+        let _h_att = d.dom.insert(
+            handle,
+            InstanceBuilder::new("Attachment")
+                .with_name("BoneHatAttachment")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let mut rig = Rig::read(&d, m);
+        rig.refresh_attached(&d, m);
+        let root = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let empty: HashMap<Ref, Xform> = HashMap::new();
+        let pose0: HashMap<Ref, Xform> = rig.solve(root, &empty).into_iter().collect();
+        let h0 = pose0[&handle].pos;
+
+        d.dom.get_by_ref_mut(bone).unwrap().properties.insert(ustr("Transform"), at(2.0, 0.0, 0.0));
+        rig.refresh_bone_attachments(&d);
+        let pose1: HashMap<Ref, Xform> = rig.solve(root, &empty).into_iter().collect();
+        let h1 = pose1[&handle].pos;
+        assert!((h1 - h0 - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4, "before={h0:?} after={h1:?}");
+    }
+
     #[test]
     fn welded_parts_follow_their_limb_at_the_weld_offset() {
         let (mut d, m) = spawn(RigType::R6);
@@ -1991,140 +1776,6 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
-    }
-
-    fn inserted_r15() -> (Document, Ref) {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let m = insert_character(&mut d.dom, ws, "P", RigType::R15, &BodyColors::default(), &Scales::default(),
-            InstanceBuilder::new("Humanoid").with_name("Humanoid"));
-        (d, m)
-    }
-
-    #[test]
-    fn place_by_joints_moves_parts_to_their_joints() {
-        let (mut d, m) = inserted_r15();
-        let head = d.find_named(m, "Head").unwrap();
-        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
-        let want = Rig::read(&d, m).solve(cf_prop(&d, hrp, "CFrame"), &HashMap::new())
-            .into_iter().find(|(r, _)| *r == head).unwrap().1;
-        let mut moved = cf_prop(&d, head, "CFrame");
-        moved.pos += Vec3::new(0.0, 5.0, 0.0);
-        d.dom.get_by_ref_mut(head).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(moved.to_cframe()));
-        place_by_joints(&mut d, m);
-        let got = cf_prop(&d, head, "CFrame");
-        assert!((got.pos - want.pos).length() < 1e-4, "{:?} vs {:?}", got.pos, want.pos);
-    }
-
-    #[test]
-    fn place_by_joints_falls_back_from_hrp_to_primary_part_and_torso() {
-        let mut d = Document::new_place();
-        let ws = d.workspace().unwrap();
-        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("NoHrpRig"));
-        let torso_cf = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
-        let torso = d.dom.insert(
-            m,
-            InstanceBuilder::new("Part")
-                .with_name("Torso")
-                .with_property("CFrame", Variant::CFrame(torso_cf.to_cframe())),
-        );
-        let head = d.dom.insert(
-            m,
-            InstanceBuilder::new("Part")
-                .with_name("Head")
-                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
-        );
-        d.dom.insert(
-            torso,
-            InstanceBuilder::new("Motor6D")
-                .with_name("Neck")
-                .with_property("Part0", Variant::Ref(torso))
-                .with_property("Part1", Variant::Ref(head))
-                .with_property("C0", Variant::CFrame(Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()))
-                .with_property("C1", Variant::CFrame(Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
-        );
-        assert_eq!(rig_root(&d, m), Some(torso));
-        place_by_joints(&mut d, m);
-        let got = cf_prop(&d, head, "CFrame");
-        assert!((got.pos - Vec3::new(0.0, 6.5, 0.0)).length() < 1e-4, "head={:?}", got.pos);
-    }
-
-    #[test]
-    fn r15_grip_attachments_turn_like_studio() {
-        let (d, m) = inserted_r15();
-        for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
-            let att = d.find_named(d.find_named(m, hand).unwrap(), grip).unwrap();
-            let rot = cf_prop(&d, att, "CFrame").rot;
-            assert!(rot.abs_diff_eq(Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2), 1e-4), "{grip}: {rot:?}");
-        }
-    }
-
-    #[test]
-    fn rig_honors_reversed_accessory_weld_and_legacy_attachment_point() {
-        let (mut doc, m) = spawn(RigType::R15);
-        let head = doc.find_named(m, "Head").unwrap();
-        let hrp = doc.find_named(m, "HumanoidRootPart").unwrap();
-
-        // 1. Accessory with explicit AccessoryWeld (Part0 = Handle, Part1 = Head)
-        //    whose offset differs from HairAttachment — must be honored verbatim
-        //    and not duplicated in solve().
-        let acc1 = doc.dom.insert(m, InstanceBuilder::new("Accessory").with_name("WeldedHair"));
-        let h1 = doc.dom.insert(
-            acc1,
-            InstanceBuilder::new("Part")
-                .with_name("Handle")
-                .with_property("Size", rv(Vec3::ONE)),
-        );
-        doc.dom.insert(
-            h1,
-            InstanceBuilder::new("Attachment")
-                .with_name("HairAttachment")
-                .with_property("CFrame", cf_at(Vec3::new(0.0, 9.0, 0.0))),
-        );
-        doc.dom.insert(
-            h1,
-            InstanceBuilder::new("Weld")
-                .with_name("AccessoryWeld")
-                .with_property("Part0", Variant::Ref(h1))
-                .with_property("Part1", Variant::Ref(head))
-                .with_property("C0", cf_at(Vec3::new(0.0, -0.25, 0.0)))
-                .with_property("C1", cf_at(Vec3::new(0.0, 0.5, 0.1))),
-        );
-
-        // 2. Legacy Hat with no Attachments, only Accoutrement.AttachmentPoint.
-        let acc2 = doc.dom.insert(
-            m,
-            InstanceBuilder::new("Hat")
-                .with_name("LegacyHat")
-                .with_property("AttachmentPoint", cf_at(Vec3::new(0.0, -0.4, 0.2))),
-        );
-        let h2 = doc.dom.insert(
-            acc2,
-            InstanceBuilder::new("Part")
-                .with_name("Handle")
-                .with_property("Size", rv(Vec3::ONE)),
-        );
-
-        let rig = Rig::read(&doc, m);
-        let pose = rig.solve(cf_prop(&doc, hrp, "CFrame"), &HashMap::new());
-        let h1_count = pose.iter().filter(|(r, _)| *r == h1).count();
-        assert_eq!(h1_count, 1, "AccessoryWeld handle must be emitted once");
-
-        let head_xf = pose.iter().find(|(r, _)| *r == head).unwrap().1;
-        let h1_xf = pose.iter().find(|(r, _)| *r == h1).unwrap().1;
-        let h2_xf = pose.iter().find(|(r, _)| *r == h2).unwrap().1;
-
-        // h1 = head * C1(0, 0.5, 0.1) * inv(C0(0, -0.25, 0)) = head + (0, 0.75, 0.1)
-        let exp_h1 = head_xf.pos + Vec3::new(0.0, 0.75, 0.1);
-        assert!((h1_xf.pos - exp_h1).length() < 1e-4, "h1={:?} exp={:?}", h1_xf.pos, exp_h1);
-
-        // h2 = head * (0, head.Size.y * 0.5, 0) * inv(AttachmentPoint(0, -0.4, 0.2))
-        let head_half = match doc.prop(head, "Size") {
-            Some(Variant::Vector3(s)) => s.y * 0.5,
-            _ => 0.5,
-        };
-        let exp_h2 = head_xf.pos + Vec3::new(0.0, head_half + 0.4, -0.2);
-        assert!((h2_xf.pos - exp_h2).length() < 1e-4, "h2={:?} exp={:?}", h2_xf.pos, exp_h2);
     }
 }
 

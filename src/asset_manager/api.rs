@@ -2,79 +2,49 @@
 //! inventories and creations, single-asset lookup, and file upload.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rustudio_account::cloud::{AssetUploadRequest, CloudApi, CloudPlace, Endpoints, UploadedAsset};
+use rustudio_account::cloud::{CloudApi, CloudPlace, CreatePlaceOutcome, Endpoints, PlaceConfig, PlaceUpdate};
 use rustudio_account::session::Session;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::toolbox::api::{self as tb_api, Failure, Filters, Http, ListReq, Source};
-#[cfg(target_arch = "wasm32")]
-use crate::toolbox::api::{self as tb_api, Failure, Filters, ListReq, Source, WebHttp};
 
-/// Fetches all places belonging to `universe_id`, plus the universe's true
-/// `rootPlaceId` (Start Place) when `known_root` is not yet known.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_places(
+/// Fetches all places belonging to `universe_id`.
+pub fn fetch_places(session: &Session, universe_id: u64) -> Result<Vec<CloudPlace>, String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.places(universe_id).map_err(|e| e.0)
+}
+
+/// Creates a new subplace in `universe_id`.
+pub fn create_place(
     session: &Session,
     universe_id: u64,
-    known_root: Option<u64>,
-) -> Result<(Vec<CloudPlace>, Option<u64>), String> {
+    name: &str,
+    description: &str,
+) -> Result<CreatePlaceOutcome, String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    let places = api.places(universe_id).map_err(|e| e.0)?;
-    let root = known_root.or_else(|| api.universe_root_place_id(universe_id).ok().flatten());
-    Ok((places, root))
+    api.create_place_with_outcome(universe_id, name, description).map_err(|e| e.0)
 }
 
-/// Fetches all places belonging to `universe_id` (browser async), plus the
-/// universe's true `rootPlaceId` (Start Place) when `known_root` is not yet known.
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_places_async(
+/// Fetches editable configuration for a single place.
+pub fn fetch_place_config(session: &Session, place_id: u64) -> Result<PlaceConfig, String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.get_place_config(place_id).map_err(|e| e.0)
+}
+
+/// Updates editable configuration fields on a single place.
+pub fn update_place(
     session: &Session,
-    universe_id: u64,
-    known_root: Option<u64>,
-) -> Result<(Vec<CloudPlace>, Option<u64>), String> {
-    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    let places = api.places_async(universe_id).await.map_err(|e| e.0)?;
-    let root = match known_root {
-        Some(id) => Some(id),
-        None => api.universe_root_place_id_async(universe_id).await.ok().flatten(),
-    };
-    Ok((places, root))
-}
-
-/// Creates a new sub-place inside `universe_id` and sets its name.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn create_place(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
+    place_id: u64,
+    patch: &PlaceUpdate,
+) -> Result<(), String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.create_place(universe_id, name).map_err(|e| e.0)
-}
-
-/// Creates a new sub-place inside `universe_id` and sets its name (browser async).
-#[cfg(target_arch = "wasm32")]
-pub async fn create_place_async(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
-    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.create_place_async(universe_id, name).await.map_err(|e| e.0)
-}
-
-/// Renames an existing place.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn rename_place(session: &Session, place_id: u64, name: &str) -> Result<(), String> {
-    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.rename_place(place_id, name).map_err(|e| e.0)
-}
-
-/// Renames an existing place (browser async).
-#[cfg(target_arch = "wasm32")]
-pub async fn rename_place_async(session: &Session, place_id: u64, name: &str) -> Result<(), String> {
-    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.rename_place_async(place_id, name).await.map_err(|e| e.0)
+    api.update_place(place_id, patch).map_err(|e| e.0)
 }
 
 /// Fetches the first page of a user's or group's creations + inventory across
 /// the core Asset Manager asset kinds.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_inventory_first_page(
     h: &dyn Http,
     group_id: Option<u64>,
@@ -85,9 +55,10 @@ pub fn fetch_inventory_first_page(
     let mut cursors = HashMap::new();
     let mut first_err: Option<Failure> = None;
 
+    let modes: &[bool] = if group_id.is_some() { &[true] } else { &[true, false] };
     for &kind in &AssetKind::INVENTORY_KINDS {
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        for is_creation in [true, false] {
+        for &is_creation in modes {
             if cancel() {
                 return (items, cursors, Some(Failure::Cancelled));
             }
@@ -128,64 +99,7 @@ pub fn fetch_inventory_first_page(
     (items, cursors, err)
 }
 
-/// Fetches the first page of a user's or group's creations + inventory (browser async).
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_inventory_first_page_async(
-    h: &WebHttp,
-    group_id: Option<u64>,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    use std::sync::atomic::Ordering;
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursors = HashMap::new();
-    let mut first_err: Option<Failure> = None;
-
-    for &kind in &AssetKind::INVENTORY_KINDS {
-        let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        for is_creation in [true, false] {
-            if cancel.load(Ordering::Relaxed) {
-                return (items, cursors, Some(Failure::Cancelled));
-            }
-            let source = if is_creation {
-                Source::Creations { group: group_id }
-            } else {
-                Source::Inventory { group: group_id }
-            };
-            let req = ListReq {
-                source,
-                kind: tb_kind,
-                query: String::new(),
-                category_path: None,
-                sub_type: None,
-                filters: Filters::default(),
-            };
-            match tb_api::fetch_page_async(h, &req, None, cancel).await {
-                Ok(page) => {
-                    cursors.insert((kind, is_creation), page.next);
-                    for a in &page.assets {
-                        if seen.insert(a.id) {
-                            items.push(AssetEntry::from_toolbox_asset(a, kind, is_creation));
-                        }
-                    }
-                }
-                Err(Failure::SignedOut) => return (items, cursors, Some(Failure::SignedOut)),
-                Err(Failure::Cancelled) => return (items, cursors, Some(Failure::Cancelled)),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-    }
-
-    let err = if items.is_empty() { first_err } else { None };
-    (items, cursors, err)
-}
-
 /// Fetches the next page for any `(kind, is_creation)` pair that still has a cursor.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_inventory_next_page(
     h: &dyn Http,
     group_id: Option<u64>,
@@ -238,63 +152,7 @@ pub fn fetch_inventory_next_page(
     (items, next_cursors, err)
 }
 
-/// Fetches the next page for any `(kind, is_creation)` pair that still has a cursor (browser async).
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_inventory_next_page_async(
-    h: &WebHttp,
-    group_id: Option<u64>,
-    prev_cursors: &HashMap<(AssetKind, bool), Option<String>>,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    use std::sync::atomic::Ordering;
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut next_cursors = prev_cursors.clone();
-    let mut first_err = None;
-
-    for (&(kind, is_creation), cursor) in prev_cursors {
-        let Some(cur) = cursor.as_deref() else { continue };
-        let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        if cancel.load(Ordering::Relaxed) {
-            return (items, next_cursors, Some(Failure::Cancelled));
-        }
-        let source = if is_creation {
-            Source::Creations { group: group_id }
-        } else {
-            Source::Inventory { group: group_id }
-        };
-        let req = ListReq {
-            source,
-            kind: tb_kind,
-            query: String::new(),
-            category_path: None,
-            sub_type: None,
-            filters: Filters::default(),
-        };
-        match tb_api::fetch_page_async(h, &req, Some(cur), cancel).await {
-            Ok(page) => {
-                next_cursors.insert((kind, is_creation), page.next);
-                for a in &page.assets {
-                    if seen.insert(a.id) {
-                        items.push(AssetEntry::from_toolbox_asset(a, kind, is_creation));
-                    }
-                }
-            }
-            Err(e) => {
-                next_cursors.insert((kind, is_creation), None);
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-    }
-
-    let err = if items.is_empty() { first_err } else { None };
-    (items, next_cursors, err)
-}
-
 /// Looks up a single asset by numeric ID.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn lookup_asset(h: &dyn Http, id: u64) -> Result<Option<AssetEntry>, Failure> {
     let list = tb_api::fetch_details(h, &[id], &|| false)?;
     Ok(list.into_iter().next().map(|a| {
@@ -303,53 +161,74 @@ pub fn lookup_asset(h: &dyn Http, id: u64) -> Result<Option<AssetEntry>, Failure
     }))
 }
 
-/// Looks up a single asset by numeric ID (browser async).
-#[cfg(target_arch = "wasm32")]
-pub async fn lookup_asset_async(h: &WebHttp, id: u64) -> Result<Option<AssetEntry>, Failure> {
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let list = tb_api::fetch_details_async(h, &[id], &never).await?;
-    Ok(list.into_iter().next().map(|a| {
-        let kind = AssetKind::from_type_id(a.type_id);
-        AssetEntry::from_toolbox_asset(&a, kind, false)
-    }))
+/// User-selectable Roblox asset types for Bulk Import & Publish.
+pub const IMPORT_ASSET_TYPES: [&str; 5] = ["Model", "Animation", "Decal", "Image", "Audio"];
+
+/// Maps a chosen Roblox upload `asset_type` string back to its `AssetKind`
+/// for UI icons and Recent Uploads entries.
+pub fn kind_for_asset_type(asset_type: &str, path: &Path) -> AssetKind {
+    match asset_type {
+        "Animation" => AssetKind::Animation,
+        "Decal" | "Image" => AssetKind::Image,
+        "Audio" => AssetKind::Audio,
+        "Model" => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "fbx" | "obj" | "gltf" | "glb") {
+                AssetKind::MeshPart
+            } else {
+                AssetKind::Model
+            }
+        }
+        _ => AssetKind::Model,
+    }
 }
 
-fn classify_extension(ext: &str) -> Option<(&'static str, AssetKind, &'static str)> {
-    match ext {
-        "png" => Some(("Decal", AssetKind::Image, "image/png")),
-        "jpg" | "jpeg" => Some(("Decal", AssetKind::Image, "image/jpeg")),
-        "bmp" => Some(("Decal", AssetKind::Image, "image/bmp")),
-        "tga" => Some(("Decal", AssetKind::Image, "image/tga")),
-        "mp3" => Some(("Audio", AssetKind::Audio, "audio/mpeg")),
-        "ogg" => Some(("Audio", AssetKind::Audio, "audio/ogg")),
-        "wav" => Some(("Audio", AssetKind::Audio, "audio/wav")),
-        "flac" => Some(("Audio", AssetKind::Audio, "audio/flac")),
-        "rbxm" | "rbxmx" => Some(("Model", AssetKind::Model, "model/x-rbxm")),
-        "fbx" => Some(("Model", AssetKind::MeshPart, "model/fbx")),
-        "obj" => Some(("Model", AssetKind::MeshPart, "model/obj")),
-        "gltf" => Some(("Model", AssetKind::MeshPart, "model/gltf+json")),
-        "glb" => Some(("Model", AssetKind::MeshPart, "model/gltf-binary")),
-        _ => None,
-    }
+/// Returns whether a local file can be inserted directly into the open place.
+pub fn is_local_model_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "rbxm" | "rbxmx" | "obj" | "fbx" | "glb" | "gltf")
 }
 
 /// Inspects a local file path and prepares an `ImportItem` with Roblox asset
 /// type and MIME type.
 pub fn classify_import_file(path: &Path) -> Option<ImportItem> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let (asset_type, kind, mime) = classify_extension(&ext)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Asset")
         .to_string();
-    #[cfg(not(target_arch = "wasm32"))]
+    let is_anim = stem.to_ascii_lowercase().contains("anim");
+    let (asset_type, kind, mime): (&'static str, AssetKind, &'static str) = match ext.as_str() {
+        "png" => ("Decal", AssetKind::Image, "image/png"),
+        "jpg" | "jpeg" => ("Decal", AssetKind::Image, "image/jpeg"),
+        "bmp" => ("Decal", AssetKind::Image, "image/bmp"),
+        "tga" => ("Decal", AssetKind::Image, "image/tga"),
+        "mp3" => ("Audio", AssetKind::Audio, "audio/mpeg"),
+        "ogg" => ("Audio", AssetKind::Audio, "audio/ogg"),
+        "wav" => ("Audio", AssetKind::Audio, "audio/wav"),
+        "flac" => ("Audio", AssetKind::Audio, "audio/flac"),
+        "rbxm" if is_anim => ("Animation", AssetKind::Animation, "model/x-rbxm"),
+        "rbxmx" if is_anim => ("Animation", AssetKind::Animation, "model/x-rbxmx"),
+        "rbxm" => ("Model", AssetKind::Model, "model/x-rbxm"),
+        "rbxmx" => ("Model", AssetKind::Model, "model/x-rbxmx"),
+        "fbx" => ("Model", AssetKind::MeshPart, "model/fbx"),
+        "obj" => ("Model", AssetKind::MeshPart, "model/obj"),
+        "gltf" => ("Model", AssetKind::MeshPart, "model/gltf+json"),
+        "glb" => ("Model", AssetKind::MeshPart, "model/gltf-binary"),
+        _ => return None,
+    };
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    #[cfg(target_arch = "wasm32")]
-    let size_bytes = 0;
     Some(ImportItem {
         path: path.to_path_buf(),
-        bytes: None,
         display_name: stem,
         description: String::new(),
         asset_type,
@@ -360,300 +239,27 @@ pub fn classify_import_file(path: &Path) -> Option<ImportItem> {
     })
 }
 
-/// Classifies an in-memory file (e.g. from a browser multi-file picker) into an
-/// `ImportItem` carrying its raw bytes.
-pub fn classify_import_bytes(filename: &str, bytes: Vec<u8>) -> Option<ImportItem> {
-    let path = PathBuf::from(filename);
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let (asset_type, kind, mime) = classify_extension(&ext)?;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Asset")
-        .to_string();
-    let size_bytes = bytes.len() as u64;
-    Some(ImportItem {
-        path,
-        bytes: Some(bytes),
-        display_name: stem,
-        description: String::new(),
-        asset_type,
-        kind,
-        mime,
-        size_bytes,
-        status: ImportStatus::Pending,
-    })
-}
-
-/// Extracts all non-zero cloud asset IDs (and specifically `TexturePack` IDs)
-/// referenced anywhere in `dom`.
-pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>) {
-    use rbx_dom_weak::types::Variant;
-    let mut ids = Vec::new();
-    let mut packs = Vec::new();
-    for inst in dom.descendants() {
-        for (k, v) in &inst.properties {
-            let uri = match v {
-                Variant::ContentId(c) => Some(c.as_str()),
-                Variant::Content(c) => c.as_uri(),
-                Variant::String(s) => Some(s.as_str()),
-                _ => None,
-            };
-            let Some(uri) = uri else { continue };
-            let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
-            if a.id != 0 {
-                if !ids.contains(&a.id) {
-                    ids.push(a.id);
-                }
-                if matches!(k.as_str(), "TexturePack" | "TexturePackContent")
-                    && !packs.contains(&a.id)
-                {
-                    packs.push(a.id);
-                }
-            }
-        }
-    }
-    (ids, packs)
-}
-
-/// Best-effort: expands `packs` by downloading their TexturePack XMLs and
-/// grants `universe_id` `"Use"` permission on all `ids` + pack sub-maps.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn grant_model_asset_permissions(
-    session: &Session,
-    universe_id: u64,
-    mut ids: Vec<u64>,
-    packs: &[u64],
-) {
-    if universe_id == 0 {
-        return;
-    }
-    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    for &pack in packs {
-        if pack == 0 {
-            continue;
-        }
-        if !ids.contains(&pack) {
-            ids.push(pack);
-        }
-        if let Ok((xml, _)) = api.download(pack, None) {
-            if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
-                for sub in [
-                    parsed.color,
-                    parsed.normal,
-                    parsed.roughness,
-                    parsed.metalness,
-                    parsed.height,
-                    parsed.emissive,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if sub != 0 && !ids.contains(&sub) {
-                        ids.push(sub);
-                    }
-                }
-            }
-        }
-    }
-    let _ = api.grant_universe_asset_permissions(universe_id, &ids);
-}
-
-/// Best-effort (`wasm32`): expands `packs` and grants `universe_id` `"Use"`
-/// permission on all `ids` + pack sub-maps.
-#[cfg(target_arch = "wasm32")]
-pub async fn grant_model_asset_permissions_async(
-    session: &Session,
-    universe_id: u64,
-    mut ids: Vec<u64>,
-    packs: &[u64],
-) {
-    if universe_id == 0 {
-        return;
-    }
-    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    for &pack in packs {
-        if pack == 0 {
-            continue;
-        }
-        if !ids.contains(&pack) {
-            ids.push(pack);
-        }
-        if let Ok(xml) = session.download_asset_async(pack, None).await {
-            if let Ok(parsed) = rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)) {
-                for sub in [
-                    parsed.color,
-                    parsed.normal,
-                    parsed.roughness,
-                    parsed.metalness,
-                    parsed.height,
-                    parsed.emissive,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if sub != 0 && !ids.contains(&sub) {
-                        ids.push(sub);
-                    }
-                }
-            }
-        }
-    }
-    let _ = api.grant_universe_asset_permissions_async(universe_id, &ids).await;
-}
-
-/// Uploads one `ImportItem` to Roblox using the signed-in session. When
-/// `universe_id` is open, also grants the experience `"Use"` permission on the
-/// uploaded asset and any child Mesh / Image / TexturePack assets inside an
-/// uploaded Model so textures load cleanly in-game.
-#[cfg(not(target_arch = "wasm32"))]
+/// Uploads one `ImportItem` to Roblox using the signed-in session.
 pub fn upload_import_item(
     session: &Session,
     item: &ImportItem,
     group_id: Option<u64>,
-    universe_id: Option<u64>,
 ) -> Result<u64, String> {
-    let want_grant = universe_id.filter(|&u| u > 0);
-    let resolve_img = want_grant.is_some() && item.asset_type == "Decal";
-    let uploaded = upload_import_item_ex(session, item, group_id, None, None, resolve_img)?;
-    if let Some(uid) = want_grant {
-        let mut ids = vec![uploaded.asset_id];
-        if let Some(img_id) = uploaded.image_asset_id {
-            if !ids.contains(&img_id) {
-                ids.push(img_id);
-            }
-        }
-        let mut packs = Vec::new();
-        if item.asset_type == "Model" {
-            let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-            if let Ok((bytes, _)) = api.download(uploaded.asset_id, None) {
-                if let Ok(dom) = rustudio_core::doc::Document::decode(&bytes) {
-                    let (child_ids, child_packs) = extract_dom_asset_ids(&dom);
-                    for id in child_ids {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                    packs = child_packs;
-                }
-            }
-        }
-        grant_model_asset_permissions(session, uid, ids, &packs);
-    }
-    Ok(uploaded.asset_id)
-}
-
-/// Full asset upload / update (`PATCH` when `asset_id` is `Some`), returning
-/// the confirmed asset ID, revision ID, and optional resolved Image ID for Decals.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn upload_import_item_ex(
-    session: &Session,
-    item: &ImportItem,
-    group_id: Option<u64>,
-    asset_id: Option<u64>,
-    expected_price: Option<u64>,
-    resolve_image_id: bool,
-) -> Result<UploadedAsset, String> {
-    let owned;
-    let bytes: &[u8] = if let Some(b) = &item.bytes {
-        b.as_slice()
-    } else {
-        owned = std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?;
-        &owned
-    };
+    let bytes = std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?;
     let filename = item
         .path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("asset");
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.upload_asset_ex(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
+    api.upload_asset(
+        item.asset_type,
+        &item.display_name,
+        &item.description,
         group_id,
-        asset_id,
-        expected_price,
         filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .map_err(|e| e.0)
-}
-
-/// Uploads one `ImportItem` to Roblox from browser memory (`wasm32`), granting
-/// `"Use"` permission to `universe_id` (and child Mesh/Texture assets of a
-/// Model) when a cloud experience is open.
-#[cfg(target_arch = "wasm32")]
-pub async fn upload_import_item_async(
-    session: &Session,
-    item: &ImportItem,
-    group_id: Option<u64>,
-    universe_id: Option<u64>,
-) -> Result<u64, String> {
-    let want_grant = universe_id.filter(|&u| u > 0);
-    let resolve_img = want_grant.is_some() && item.asset_type == "Decal";
-    let uploaded =
-        upload_import_item_ex_async(session, item, group_id, None, None, resolve_img).await?;
-    if let Some(uid) = want_grant {
-        let mut ids = vec![uploaded.asset_id];
-        if let Some(img_id) = uploaded.image_asset_id {
-            if !ids.contains(&img_id) {
-                ids.push(img_id);
-            }
-        }
-        let mut packs = Vec::new();
-        if item.asset_type == "Model" {
-            if let Ok(bytes) = session.download_asset_async(uploaded.asset_id, None).await {
-                if let Ok(dom) = rustudio_core::doc::Document::decode(&bytes) {
-                    let (child_ids, child_packs) = extract_dom_asset_ids(&dom);
-                    for id in child_ids {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                    packs = child_packs;
-                }
-            }
-        }
-        grant_model_asset_permissions_async(session, uid, ids, &packs).await;
-    }
-    Ok(uploaded.asset_id)
-}
-
-/// Full browser asset upload / update (`wasm32`).
-#[cfg(target_arch = "wasm32")]
-pub async fn upload_import_item_ex_async(
-    session: &Session,
-    item: &ImportItem,
-    group_id: Option<u64>,
-    asset_id: Option<u64>,
-    expected_price: Option<u64>,
-    resolve_image_id: bool,
-) -> Result<UploadedAsset, String> {
-    let bytes = item
-        .bytes
-        .as_deref()
-        .ok_or_else(|| "File bytes unavailable for browser upload".to_string())?;
-    let filename = item
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
-    let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.upload_asset_ex_async(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
-        group_id,
-        asset_id,
-        expected_price,
-        filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .await
+        item.mime,
+        &bytes,
+    )
     .map_err(|e| e.0)
 }

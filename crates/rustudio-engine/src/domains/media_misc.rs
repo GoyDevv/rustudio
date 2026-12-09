@@ -369,13 +369,6 @@ fn content_of(lua: &Lua, r: Ref, class: &str) -> mlua::Result<String> {
 /// `isVoiceEnabled` from the reply; cached per user for the session as
 /// Studio's VoiceChatService does ("returning cached value").
 fn voice_enabled(lua: &Lua, uid: i64) -> Result<bool, String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (lua, uid);
-        return Err("HTTP 401 (Unauthorized)".into());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     static CACHE: std::sync::Mutex<Option<HashMap<i64, bool>>> = std::sync::Mutex::new(None);
     if let Some(v) = CACHE.lock().ok().and_then(|c| c.as_ref()?.get(&uid).copied()) {
         return Ok(v);
@@ -412,7 +405,6 @@ fn voice_enabled(lua: &Lua, uid: i64) -> Result<bool, String> {
         c.get_or_insert_with(HashMap::new).insert(uid, on);
     }
     Ok(on)
-    }
 }
 
 /// The video, demuxed (session download through the asset cache).
@@ -578,7 +570,7 @@ fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiV
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // VideoFrames playing from the file or by replication (no script call).
     let nodes = misc(lua)?.nodes.clone();
-    for (r, c) in nodes.iter() {
+    for (r, c) in &nodes {
         if c != "VideoFrame" {
             continue;
         }

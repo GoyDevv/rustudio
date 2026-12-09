@@ -122,39 +122,14 @@ void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t 
         luaV_gettable(L, res, &k[id2], res);
 }
 
-// rustudio: bytecode is read with bounds checks. Upstream trusts it, so a
-// malformed chunk (a game's bytecode stored in a place file through a lossy
-// UTF-8 conversion, every invalid byte widened to EF BF BD) read past its
-// buffer and indexed its string and proto tables out of range: a SIGSEGV
-// in loadsafe. A read past the end returns zero and leaves `offset` past
-// `size` (`readFailed`), which loadsafe checks before anything it read is
-// used as a size, an index or a pointer, and fails the load.
 template<typename T>
 static T read(const char* data, size_t size, size_t& offset)
 {
-    T result = {};
-    if (offset <= size && sizeof(T) <= size - offset)
-    {
-        memcpy(&result, data + offset, sizeof(T));
-        offset += sizeof(T);
-    }
-    else
-    {
-        offset = SIZE_MAX;
-    }
+    T result;
+    memcpy(&result, data + offset, sizeof(T));
+    offset += sizeof(T);
 
     return result;
-}
-
-static bool readFailed(size_t size, size_t offset)
-{
-    return offset > size;
-}
-
-// Whether `count` bytes remain at `offset` (and every read so far was in bounds).
-static bool fits(size_t size, size_t offset, size_t count)
-{
-    return offset <= size && count <= size - offset;
 }
 
 static unsigned int readVarInt(const char* data, size_t size, size_t& offset)
@@ -167,8 +142,7 @@ static unsigned int readVarInt(const char* data, size_t size, size_t& offset)
     do
     {
         byte = read<uint8_t>(data, size, offset);
-        if (shift < 32)
-            result |= (byte & 127) << shift;
+        result |= (byte & 127) << shift;
         shift += 7;
     } while (byte & 128);
 
@@ -185,40 +159,18 @@ static uint64_t readVarInt64(const char* data, size_t size, size_t& offset)
     do
     {
         byte = read<uint8_t>(data, size, offset);
-        if (shift < 64)
-            result |= ((uint64_t)(byte & 127)) << shift;
+        result |= ((uint64_t)(byte & 127)) << shift;
         shift += 7;
     } while (byte & 128);
 
     return result;
 }
 
-// rustudio: an id past the string table fails the read (NULL, `offset` past `size`).
 static TString* readString(TempBuffer<TString*>& strings, const char* data, size_t size, size_t& offset)
 {
     unsigned int id = readVarInt(data, size, offset);
 
-    if (id > strings.count)
-    {
-        offset = SIZE_MAX;
-        return NULL;
-    }
-
     return id == 0 ? NULL : strings[id - 1];
-}
-
-// rustudio: fails the load of a malformed chunk; luau_load reports it as
-// "<chunk>: malformed bytecode (<what>)".
-static l_noret malformed(lua_State* L, const char* what)
-{
-    luaO_pushfstring(L, "malformed bytecode (%s)", what);
-    luaD_throw(L, LUA_ERRRUN);
-}
-
-static void check(lua_State* L, bool ok, const char* what)
-{
-    if (!ok)
-        malformed(L, what);
 }
 
 // rustudio: imports resolve against the chunk's own environment `env` (the
@@ -287,23 +239,13 @@ static uint8_t remapUserdataType(uint8_t type, uint8_t* userdataRemapping, uint3
     return type;
 }
 
-// rustudio: also checks the layout native code generation relies on
-// (CodeGen BytecodeAnalysis.cpp loadBytecodeTypeInfo): argument types
-// 2 + numparams bytes long, a type for every upvalue, the locals' entries
-// inside the buffer and nothing after them. False: malformed. A `count` of 0
-// remaps nothing (type info version 2: the check alone).
-static bool remapUserdataTypes(char* data, size_t size, int numparams, int nups, uint8_t* userdataRemapping, uint32_t count)
+static void remapUserdataTypes(char* data, size_t size, uint8_t* userdataRemapping, uint32_t count)
 {
     size_t offset = 0;
 
     uint32_t typeSize = readVarInt(data, size, offset);
     uint32_t upvalCount = readVarInt(data, size, offset);
     uint32_t localCount = readVarInt(data, size, offset);
-
-    if (typeSize != 0 && (typeSize != uint32_t(2 + numparams) || !fits(size, offset, typeSize) || uint8_t(data[offset + 1]) != numparams))
-        return false;
-    if (upvalCount != 0 && (upvalCount != uint32_t(nups) || !fits(size, offset, size_t(typeSize) + upvalCount)))
-        return false;
 
     if (typeSize != 0)
     {
@@ -354,9 +296,6 @@ static bool remapUserdataTypes(char* data, size_t size, int numparams, int nups,
     {
         for (uint32_t i = 0; i < localCount; i++)
         {
-            if (!fits(size, offset, 2))
-                return false;
-
             if (FFlag::LuauLoadRemapOptionalUserdata)
             {
                 data[offset] = char(remapUserdataType(uint8_t(data[offset]), userdataRemapping, count));
@@ -375,7 +314,7 @@ static bool remapUserdataTypes(char* data, size_t size, int numparams, int nups,
         }
     }
 
-    return offset == size;
+    LUAU_ASSERT(offset == size);
 }
 
 static int loadsafe(
@@ -391,7 +330,6 @@ static int loadsafe(
     size_t offset = 0;
 
     uint8_t version = read<uint8_t>(data, size, offset);
-    check(L, !readFailed(size, offset), "empty");
 
     // 0 means the rest of the bytecode is the error message
     if (version == 0)
@@ -434,15 +372,11 @@ static int loadsafe(
 
     // string table
     unsigned int stringCount = readVarInt(data, size, offset);
-    // rustudio: (every count is checked against the bytes left, each entry
-    // taking at least one, before it sizes an allocation)
-    check(L, fits(size, offset, stringCount), "string table");
     strings.allocate(L, stringCount);
 
     for (unsigned int i = 0; i < stringCount; ++i)
     {
         unsigned int length = readVarInt(data, size, offset);
-        check(L, fits(size, offset, length), "string table");
 
         strings[i] = luaS_newlstr(L, data + offset, length);
         offset += length;
@@ -462,7 +396,6 @@ static int loadsafe(
         while (index != 0)
         {
             TString* name = readString(strings, data, size, offset);
-            check(L, name != NULL && !readFailed(size, offset), "userdata type name");
 
             if (uint32_t(index - 1) < userdataTypeLimit)
             {
@@ -476,17 +409,13 @@ static int loadsafe(
 
     // proto table
     unsigned int protoCount = readVarInt(data, size, offset);
-    check(L, fits(size, offset, protoCount), "proto table");
     protos.allocate(L, protoCount);
 
     for (unsigned int i = 0; i < protoCount; ++i)
     {
         uint32_t protoSize = 0;
         if (version >= 12)
-        {
             protoSize = readVarInt(data, size, offset);
-            check(L, fits(size, offset, protoSize), "proto size");
-        }
         size_t protoStartOffset = offset;
         Proto* p = luaF_newproto(L);
         p->source = source;
@@ -505,15 +434,14 @@ static int loadsafe(
             if (typesversion == 1)
             {
                 uint32_t typesize = readVarInt(data, size, offset);
-                check(L, fits(size, offset, typesize), "type info");
 
                 if (typesize)
                 {
                     uint8_t* types = (uint8_t*)data + offset;
 
-                    // rustudio: the layout native code generation relies on (remapUserdataTypes)
-                    check(L, typesize == unsigned(2 + p->numparams) && types[1] == p->numparams, "type info");
+                    LUAU_ASSERT(typesize == unsigned(2 + p->numparams));
                     LUAU_ASSERT(types[0] == LBC_TYPE_FUNCTION);
+                    LUAU_ASSERT(types[1] == p->numparams);
 
                     // transform v1 into v2 format
                     int headersize = typesize > 127 ? 4 : 3;
@@ -543,7 +471,6 @@ static int loadsafe(
             else if (typesversion == 2 || typesversion == 3)
             {
                 uint32_t typesize = readVarInt(data, size, offset);
-                check(L, fits(size, offset, typesize), "type info");
 
                 if (typesize)
                 {
@@ -554,19 +481,15 @@ static int loadsafe(
                     memcpy(p->typeinfo, types, typesize);
                     offset += typesize;
 
-                    bool remap = typesversion == 3;
-                    check(L,
-                        remapUserdataTypes(
-                            (char*)(uint8_t*)p->typeinfo, p->sizetypeinfo, p->numparams, p->nups, userdataRemapping, remap ? userdataTypeLimit : 0
-                        ),
-                        "type info");
+                    if (typesversion == 3)
+                    {
+                        remapUserdataTypes((char*)(uint8_t*)p->typeinfo, p->sizetypeinfo, userdataRemapping, userdataTypeLimit);
+                    }
                 }
             }
         }
 
-        const unsigned int ncode = readVarInt(data, size, offset);
-        check(L, fits(size, offset, size_t(ncode) * sizeof(Instruction)), "code");
-        const int sizecode = int(ncode);
+        const int sizecode = readVarInt(data, size, offset);
         p->code = luaM_newarray(L, sizecode, Instruction, p->memcat);
         p->sizecode = sizecode;
 
@@ -575,9 +498,7 @@ static int loadsafe(
 
         p->codeentry = p->code;
 
-        const unsigned int nk = readVarInt(data, size, offset);
-        check(L, fits(size, offset, nk), "constants");
-        const int sizek = int(nk);
+        const int sizek = readVarInt(data, size, offset);
         p->k = luaM_newarray(L, sizek, TValue, p->memcat);
         p->sizek = sizek;
 
@@ -636,7 +557,6 @@ static int loadsafe(
             case LBC_CONSTANT_STRING:
             {
                 TString* v = readString(strings, data, size, offset);
-                check(L, v != NULL && !readFailed(size, offset), "string constant");
                 setsvalue(L, &p->k[j], v);
                 break;
             }
@@ -644,10 +564,6 @@ static int loadsafe(
             case LBC_CONSTANT_IMPORT:
             {
                 uint32_t iid = read<uint32_t>(data, size, offset);
-                int count = iid >> 30;
-                check(L,
-                    count >= 1 && (iid >> 20 & 1023) < nk && (count < 2 || (iid >> 10 & 1023) < nk) && (count < 3 || (iid & 1023) < nk),
-                    "import");
                 resolveImportSafe(L, envt, p->k, iid);
                 setobj(L, &p->k[j], L->top - 1);
                 L->top--;
@@ -656,13 +572,11 @@ static int loadsafe(
 
             case LBC_CONSTANT_TABLE:
             {
-                unsigned int keys = readVarInt(data, size, offset);
-                check(L, fits(size, offset, keys), "table constant");
+                int keys = readVarInt(data, size, offset);
                 LuaTable* h = luaH_new(L, 0, keys);
-                for (unsigned int i = 0; i < keys; ++i)
+                for (int i = 0; i < keys; ++i)
                 {
-                    unsigned int key = readVarInt(data, size, offset);
-                    check(L, key < nk, "table constant");
+                    int key = readVarInt(data, size, offset);
                     TValue* val = luaH_set(L, h, &p->k[key]);
                     setnvalue(val, 0.0);
                 }
@@ -673,7 +587,6 @@ static int loadsafe(
             case LBC_CONSTANT_TABLE_WITH_CONSTANTS:
             {
                 uint32_t keys = readVarInt(data, size, offset);
-                check(L, fits(size, offset, keys), "table constant");
                 LuaTable* h = luaH_new(L, 0, keys);
 
                 TempBuffer<int32_t> nilKeys;
@@ -683,10 +596,8 @@ static int loadsafe(
                 for (uint32_t i = 0; i < keys; ++i)
                 {
                     int32_t key = readVarInt(data, size, offset);
-                    check(L, uint32_t(key) < nk, "table constant");
                     TValue* val = luaH_set(L, h, &p->k[key]);
                     int32_t constantIdx = read<int32_t>(data, size, offset);
-                    check(L, constantIdx < int64_t(nk), "table constant");
                     if (constantIdx >= 0)
                     {
                         TValue* constant = &p->k[constantIdx];
@@ -718,7 +629,6 @@ static int loadsafe(
             case LBC_CONSTANT_CLOSURE:
             {
                 uint32_t fid = readVarInt(data, size, offset);
-                check(L, fid < i, "closure constant");
                 Closure* cl = luaF_newLclosure(L, protos[fid]->nups, envt, protos[fid]);
                 cl->preload = (cl->nupvalues > 0);
                 setclvalue(L, &p->k[j], cl);
@@ -728,24 +638,12 @@ static int loadsafe(
             case LBC_CONSTANT_CLASS_SHAPE:
             {
                 uint32_t cnid = readVarInt(data, size, offset);
-                check(L, cnid < nk && ttisstring(&p->k[cnid]), "class shape");
                 TValue* classname = &p->k[cnid];
+                LUAU_ASSERT(ttisstring(classname));
                 uint8_t numPrivateFields = read<uint8_t>(data, size, offset);
                 uint8_t numPrivateMethods = read<uint8_t>(data, size, offset);
                 uint32_t numProperties = readVarInt(data, size, offset);
                 uint32_t numMethods = readVarInt(data, size, offset);
-                // rustudio: every member name read below is a string
-                // constant (checked before anything is allocated for it)
-                check(L, numPrivateFields <= numProperties && numPrivateMethods <= numMethods, "class shape");
-                uint32_t named = (numProperties - numPrivateFields) + (numMethods - numPrivateMethods);
-                check(L, fits(size, offset, named), "class shape");
-                size_t membersOffset = offset;
-                for (uint32_t m = 0; m < named; ++m)
-                {
-                    uint32_t mid = readVarInt(data, size, offset);
-                    check(L, mid < nk && ttisstring(&p->k[mid]), "class shape");
-                }
-                offset = membersOffset;
                 uint32_t numMembers = numMethods + numProperties;
                 uint32_t membersWithoutPrivateMethods = numMembers - static_cast<uint32_t>(numPrivateMethods);
                 TString** offsetToMember = luaM_newarray(L, membersWithoutPrivateMethods, TString*, L->activememcat);
@@ -793,22 +691,15 @@ static int loadsafe(
             }
 
             default:
-                malformed(L, "constant kind");
+                LUAU_ASSERT(!"Unexpected constant kind");
             }
         }
 
-        // rustudio: every instruction is a known opcode whose operands lie in
-        // the code, and the constant a field access names is a string. (Only
-        // the structure is checked: like upstream, the instructions' operands
-        // are trusted to be in range when they run.)
         for (Instruction* instruction = p->code; instruction < p->code + p->sizecode;)
         {
             int targetOp = -1;
-            uint8_t op = LUAU_INSN_OP(*instruction);
-            check(L, op < LOP__COUNT, "opcode");
-            check(L, Luau::getOpLength(LuauOpcode(op)) <= p->code + p->sizecode - instruction, "code");
 
-            switch (op)
+            switch (LUAU_INSN_OP(*instruction))
             {
             case LOP_GETTABLEKS:
                 targetOp = LOP_GETUDATAKS;
@@ -825,13 +716,12 @@ static int loadsafe(
 
             if (targetOp != -1)
             {
-                check(L, instruction[1] < nk, "field name");
+                LUAU_ASSERT(instruction[1] < uint32_t(sizek));
 
                 // We take over the upper 16 bits of AUX - so no constants with big indices.
                 if (instruction[1] < 0x10000)
                 {
                     TValue* k = &p->k[instruction[1]];
-                    check(L, ttisstring(k), "field name");
                     TString* s = tsvalue(k);
 
                     luaS_updateatom(L, s);
@@ -841,19 +731,16 @@ static int loadsafe(
                 }
             }
 
-            instruction += Luau::getOpLength(LuauOpcode(op));
+            instruction += Luau::getOpLength(LuauOpcode(LUAU_INSN_OP(*instruction)));
         }
 
-        const unsigned int nchildren = readVarInt(data, size, offset);
-        check(L, fits(size, offset, nchildren), "child protos");
-        const int sizep = int(nchildren);
+        const int sizep = readVarInt(data, size, offset);
         p->p = luaM_newarray(L, sizep, Proto*, p->memcat);
         p->sizep = sizep;
 
         for (int j = 0; j < p->sizep; ++j)
         {
             uint32_t fid = readVarInt(data, size, offset);
-            check(L, fid < i, "child protos");
             p->p[j] = protos[fid];
         }
 
@@ -865,7 +752,6 @@ static int loadsafe(
         if (lineinfo)
         {
             p->linegaplog2 = read<uint8_t>(data, size, offset);
-            check(L, p->linegaplog2 < 32, "line info");
 
             int intervals = ((p->sizecode - 1) >> p->linegaplog2) + 1;
             int absoffset = (p->sizecode + 3) & ~3;
@@ -895,9 +781,7 @@ static int loadsafe(
 
         if (debuginfo)
         {
-            const unsigned int nlocvars = readVarInt(data, size, offset);
-            check(L, fits(size, offset, nlocvars), "debug info");
-            const int sizelocvars = int(nlocvars);
+            const int sizelocvars = readVarInt(data, size, offset);
             p->locvars = luaM_newarray(L, sizelocvars, LocVar, p->memcat);
             p->sizelocvars = sizelocvars;
 
@@ -910,7 +794,7 @@ static int loadsafe(
             }
 
             const int sizeupvalues = readVarInt(data, size, offset);
-            check(L, sizeupvalues == p->nups, "debug info");
+            LUAU_ASSERT(sizeupvalues == p->nups);
 
             p->upvalues = luaM_newarray(L, sizeupvalues, TString*, p->memcat);
             p->sizeupvalues = sizeupvalues;
@@ -924,7 +808,6 @@ static int loadsafe(
         if (version >= 11)
         {
             p->feedbackvecsize = readVarInt(data, size, offset);
-            check(L, fits(size, offset, p->feedbackvecsize), "feedback");
 
             if (p->feedbackvecsize > 0)
             {
@@ -940,20 +823,18 @@ static int loadsafe(
                 if (slottype == LFT_CALLTARGET)
                 {
                     slot.call_target.pc = readVarInt(data, size, offset);
-                    check(L, slot.call_target.pc < uint32_t(p->sizecode), "feedback");
                     slot.call_target.proto = 0;
                     slot.call_target.hits = 0;
                 }
                 else if (slottype == LFT_CONSTRUCT)
                 {
                     slot.construct.shape = readVarInt(data, size, offset);
-                    check(L, slot.construct.shape < nk, "feedback");
                     slot.construct.classid = 0;
                     slot.construct.match = LCM_MISMATCH;
                 }
                 else
                 {
-                    malformed(L, "feedback slot kind");
+                    LUAU_ASSERT(!"unknown feedback slot type");
                 }
             }
         }
@@ -964,11 +845,8 @@ static int loadsafe(
                 p->cost = readVarInt64(data, size, offset);
         }
 
-        // rustudio: a proto that read past its end or past the chunk's is malformed.
-        check(L, !readFailed(size, offset), "truncated");
         if (version >= 12)
         {
-            check(L, offset - protoStartOffset <= protoSize, "proto size");
             // Potentially skipping unknown data at the end of Proto.
             offset = protoStartOffset + protoSize;
         }
@@ -978,7 +856,6 @@ static int loadsafe(
 
     // "main" proto is pushed to Lua stack
     uint32_t mainid = readVarInt(data, size, offset);
-    check(L, mainid < protoCount && !readFailed(size, offset), "main proto");
     Proto* main = protos[mainid];
 
     luaC_threadbarrier(L);
@@ -1024,30 +901,14 @@ int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size
         env,
     };
 
-    ptrdiff_t oldtop = savestack(L, L->top);
     int status = luaD_rawrunprotected(L, &LoadContext::run, &ctx);
+
+    // load can either succeed or get an OOM error, any other errors should be handled internally
+    LUAU_ASSERT(status == LUA_OK || status == LUA_ERRMEM);
 
     if (status == LUA_ERRMEM)
     {
         lua_pushstring(L, LUA_MEMERRMSG); // out-of-memory error message doesn't require an allocation
-        return 1;
-    }
-
-    // rustudio: any other error raised while loading (malformed bytecode:
-    // a constant table keyed by a nil constant raises "table index is nil")
-    // fails the load with that message. Upstream asserts it can't happen
-    // and, in a release build, returned success with the message where the
-    // closure should be, which native code generation then read as one.
-    if (status != LUA_OK)
-    {
-        StkId base = restorestack(L, oldtop);
-        const char* what = L->top > base && ttisstring(L->top - 1) ? svalue(L->top - 1) : "malformed bytecode";
-        char chunkbuf[LUA_IDSIZE];
-        const char* name = chunkname ? chunkname : "?";
-        const char* chunkid = luaO_chunkid(chunkbuf, sizeof(chunkbuf), name, strlen(name));
-        lua_pushfstring(L, "%s: %s", chunkid, what);
-        setobj2s(L, base, L->top - 1);
-        L->top = base + 1;
         return 1;
     }
 

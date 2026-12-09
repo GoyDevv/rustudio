@@ -1,85 +1,222 @@
-//! Shared library (`cdylib`) entry point for the Android `.apk` bundle (`tools/android/`).
+//! The Android app around the rustudio library.
 //!
-//! `android-activity`'s `native-activity` backend exports `ANativeActivity_onCreate`,
-//! spawns the Rust thread, and calls `android_main(app)`. We initialize the JNI
-//! bridge (`rustudio_core::android_ffi`), diagnostic logging (teed to both
-//! `logcat` and external `Logs/`), and early-release telemetry before handing
-//! `app` to `rustudio::run_android`.
+//! `NativeActivity` (declared in manifest.yaml, `android.app.lib_name` =
+//! `rustudio_android`) dlopens this library and calls the entry point its
+//! `android.app.func_name` meta-data names: [`rustudio_on_create`] here. It
+//! hands the activity to android-activity's own `ANativeActivity_onCreate`
+//! (the glue, which runs [`android_main`] on its own thread with the
+//! `AndroidApp` handle) and then wraps the activity's `onDestroy`
+//! (`rustudio::android::lifecycle`), which needs the `ANativeActivity`
+//! itself: `AndroidApp` only gives out the Java `Activity` reference.
+//! Everything after that is `rustudio::android::run`. An activity created
+//! while that one runs (a VIEW intent from a file manager: a new instance
+//! per intent) never reaches the glue: `rustudio::android::intent` hands
+//! its file to the running editor and finishes it.
+//!
+//! On every other target this crate is empty (see Cargo.toml).
 
-#![cfg(target_os = "android")]
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
 
-use std::path::PathBuf;
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    /// android-activity's glue entry (`native_activity::glue`), exported
+    /// from this same library.
+    fn ANativeActivity_onCreate(activity: *mut c_void, saved_state: *const c_void, saved_state_size: usize);
+}
 
-use android_activity::AndroidApp;
-
-#[global_allocator]
-static ALLOC: rustudio_core::profiler::alloc::CountingAlloc =
-    rustudio_core::profiler::alloc::CountingAlloc;
-
-#[no_mangle]
-pub fn android_main(app: AndroidApp) {
-    rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
-    rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
-
-    let files_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustudio"));
-    let cache_dir = files_dir
-        .parent()
-        .map(|p| p.join("cache"))
-        .unwrap_or_else(|| files_dir.join("cache"));
-    let resource_dir = files_dir.join("resources");
-
-    let _ = std::fs::create_dir_all(&files_dir);
-    let _ = std::fs::create_dir_all(&cache_dir);
-
-    // Ensure `HOME` / XDG fallbacks point to app-private writable storage.
-    // SAFETY: called once on the single startup thread before worker threads spawn.
+/// The activity's native entry point (`android.app.func_name` in
+/// manifest.yaml): the same signature as `ANativeActivity_onCreate`.
+///
+/// # Safety
+/// Called by the framework (NativeActivity.loadNativeCode) on the Java
+/// main thread with the live `ANativeActivity` and its saved state.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rustudio_on_create(activity: *mut c_void, saved_state: *const c_void, saved_state_size: usize) {
+    // SAFETY: the framework's arguments, passed on unchanged; the glue has
+    // filled `activity->callbacks` when it returns, and no callback can
+    // run before this returns (they share the main thread).
     unsafe {
-        std::env::set_var("HOME", &files_dir);
-        std::env::set_var("TMPDIR", &cache_dir);
-    }
-
-    // SAFETY: `vm_as_ptr` and `activity_as_ptr` are valid for the lifetime of `AndroidApp`.
-    unsafe {
-        rustudio_core::android_ffi::init(
-            app.vm_as_ptr(),
-            app.activity_as_ptr(),
-            files_dir,
-            cache_dir,
-            resource_dir,
-        );
-    }
-
-    // Initialize diagnostics first so `DiagnosticLogger` owns the global logger
-    // and tees every record to Android `logcat`, `Android/data/.../files/Logs/`,
-    // and early-release auto-telemetry.
-    rustudio_core::diagnostics::init();
-    rustudio_core::android_telemetry::init(
-        env!("CARGO_PKG_VERSION"),
-        option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
-    );
-
-    log::info!(
-        target: "rustudio::android",
-        "Starting Rustudio Android (sid={}, test_loop={})",
-        rustudio_core::android_telemetry::session_id(),
-        rustudio_core::android_ffi::is_test_loop(),
-    );
-
-    match rustudio::run_android(app) {
-        Ok(()) => {
-            log::info!(target: "rustudio::android", "Rustudio Android exited cleanly");
-            rustudio_core::android_telemetry::flush_now();
+        if rustudio::android::intent::second_activity(activity) {
+            return;
         }
-        Err(error) => {
-            log::error!(target: "rustudio::android", "Rustudio Android startup or event loop failed: {error}");
-            rustudio_core::android_telemetry::flush_now();
-            let mut body = format!("Rustudio could not start:\n\n{error}");
-            if let Some(log_path) = rustudio_core::diagnostics::path() {
-                body.push_str(&format!("\n\nDiagnostic log:\n{}", log_path.display()));
-            }
-            rustudio_core::android_ffi::alert("Rustudio failed to start", &body);
-        }
+        ANativeActivity_onCreate(activity, saved_state, saved_state_size);
+        rustudio::android::lifecycle::hook(activity);
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: rustudio::android::AndroidApp) {
+    rustudio::android::run(app);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeCommitText(
+    env: *mut c_void,
+    _class: *mut c_void,
+    text: *mut c_void,
+) {
+    unsafe { rustudio::android::ime_bridge::jni_commit_text(env, text) };
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeDelete(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    before: i32,
+    after: i32,
+) {
+    rustudio::android::ime_bridge::on_delete(before, after);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeKey(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    key_code: i32,
+    down: u8,
+) {
+    rustudio::android::ime_bridge::on_key(key_code, down != 0);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeAction(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    action: i32,
+) {
+    rustudio::android::ime_bridge::on_action(action);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHardwareKey(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    key_code: i32,
+    meta_state: i32,
+    down: u8,
+    repeat: u8,
+) {
+    rustudio::android::ime_bridge::on_hardware_key(key_code, meta_state, down != 0, repeat != 0);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeMouseCapture(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    action: i32,
+    dx: f32,
+    dy: f32,
+    button_state: i32,
+    action_button: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    abs_x: f32,
+    abs_y: f32,
+    is_captured: u8,
+) {
+    rustudio::android::ime_bridge::on_mouse_capture(
+        action,
+        dx,
+        dy,
+        button_state,
+        action_button,
+        scroll_x,
+        scroll_y,
+        abs_x,
+        abs_y,
+        is_captured != 0,
+    );
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHardwareMouseDetected(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    active: u8,
+) {
+    rustudio::android::ime_bridge::on_hardware_mouse_detected(active != 0);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativePointerCaptureChanged(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    has_capture: u8,
+) {
+    rustudio::android::ime_bridge::on_pointer_capture_changed(has_capture != 0);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeVisibility(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    visible: u8,
+    bottom_inset_px: i32,
+) {
+    rustudio::android::ime_bridge::on_ime_visibility(visible != 0, bottom_inset_px);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeDisplayCutoutInsets(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    rustudio::android::ime_bridge::on_display_cutout_insets(left, top, right, bottom);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnLifecycle(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    state: i32,
+) {
+    rustudio::android::lifecycle::on_java_lifecycle(state);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnTrimMemory(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    level: i32,
+) {
+    rustudio::android::lifecycle::on_trim_memory(level);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnSafDocumentCreated(
+    env: *mut c_void,
+    _class: *mut c_void,
+    uri: *mut c_void,
+) {
+    unsafe { rustudio::android::crash_export::jni_on_saf_document_created(env, uri) };
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnSafDocumentOpened(
+    env: *mut c_void,
+    _class: *mut c_void,
+    uri: *mut c_void,
+) {
+    unsafe { rustudio::android::storage::jni_on_saf_document_opened(env, uri) };
 }

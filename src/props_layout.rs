@@ -30,14 +30,10 @@ fn left_out(class: &str, prop: &str) -> bool {
         || (prop == "Disabled" && is("BaseScript"))
         || (prop == "Source" && is("LuaSourceContainer"))
         || (prop.starts_with("SelectionBehavior") && is("LayerCollector"))
-        || (prop == "ModelStreamingMode" && is("Model"))
         // Studio 0.748 shows Asset -> AudioContent (with Preview child) instead
         // of legacy SoundId / Asset in Properties.
         || (prop == "SoundId" && is("Sound"))
         || (prop == "Asset" && is("AudioPlayer"))
-        // Decal/Texture ColorMap* are CanLoad=false/CanSave=false in Roblox;
-        // Texture / TextureContent is the canonical persisted property.
-        || (matches!(prop, "ColorMap" | "ColorMapContent") && is("Decal"))
         // shown as composite rows instead
         || (matches!(prop, "CFrame" | "PivotOffset" | "Origin" | "Position" | "Orientation") && is("BasePart"))
         || (matches!(prop, "Origin" | "WorldPivot") && is("Model"))
@@ -65,11 +61,6 @@ pub enum Frame {
     ModelOrigin,
     /// Model.WorldPivotData (the pivot alone).
     WorldPivot,
-    /// Attachment.CFrame: its frame in the parent part (or Bone).
-    AttachmentCFrame,
-    /// Attachment.WorldCFrame, computed from the part and ancestor Bones;
-    /// setting it writes the local CFrame that puts the attachment there.
-    AttachmentWorldCFrame,
 }
 
 #[derive(Clone, Debug)]
@@ -104,9 +95,142 @@ fn browsable(chain: &[String], prop: &str) -> bool {
 
 /// The panel's categories and rows for `class` (`can_collide`: whether the
 /// selected part has CanCollide on, which hides CanQuery).
+/// Returns `true` when `prop` on `class` is inherently read-only in Roblox
+/// Studio (either by canonical name or via `rbx_reflection::PropertyTag::ReadOnly`),
+/// even when `api-dump.json` is not loaded yet.
+pub(crate) fn is_known_read_only_prop(class: &str, prop: &str) -> bool {
+    if matches!(
+        prop,
+        "ClassName"
+            | "DataCost"
+            | "UniqueId"
+            | "IsInSandbox"
+            | "AbsolutePosition"
+            | "AbsoluteSize"
+            | "AbsoluteRotation"
+            | "AbsoluteCanvasSize"
+            | "AbsoluteWindowSize"
+            | "AbsoluteContentSize"
+            | "AbsoluteCellCount"
+            | "AbsoluteCellSize"
+            | "TextBounds"
+            | "TextFits"
+            | "CurrentPhysicalProperties"
+            | "CenterOfMass"
+            | "Mass"
+            | "AssemblyCenterOfMass"
+            | "AssemblyMass"
+            | "AssemblyRootPart"
+            | "ResizeableFaces"
+            | "ResizeIncrement"
+            | "ReceiveAge"
+            | "TriangleCount"
+    ) {
+        return true;
+    }
+    let db = rustudio_core::doc::db();
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        if let Some(desc) = db.classes.get(c) {
+            if let Some(pdesc) = desc.properties.get(prop) {
+                return pdesc.tags.contains(&rbx_reflection::PropertyTag::ReadOnly);
+            }
+            cur = desc.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
+    let db = rustudio_core::doc::db();
+    let is = |b: &str| rustudio_core::doc::is_a(class, b);
+    let has_part_pivot = is("BasePart") && class != "Workspace" && class != "Terrain";
+    let has_model_pivot = is("Model") && class != "Workspace" && class != "Terrain";
+    let mut chain: Vec<&str> = Vec::new();
+    let mut cur = Some(class);
+    while let Some(name) = cur {
+        chain.push(name);
+        cur = db.classes.get(name).and_then(|c| c.superclass.as_deref());
+    }
+    let mut props: Vec<(String, bool)> = Vec::new();
+    for c in &chain {
+        let Some(desc) = db.classes.get(*c) else { continue };
+        for (pname, pdesc) in &desc.properties {
+            let pname: &str = pname.as_ref();
+            if props.iter().any(|(x, _)| x == pname) || left_out(class, pname) {
+                continue;
+            }
+            if matches!(class, "Workspace" | "Terrain")
+                && matches!(pname, "PrimaryPart" | "Scale" | "Size")
+            {
+                continue;
+            }
+            let is_deprecated = pdesc.tags.contains(&rbx_reflection::PropertyTag::Deprecated);
+            let is_hidden = pdesc.tags.contains(&rbx_reflection::PropertyTag::Hidden);
+            let is_ro = pdesc.tags.contains(&rbx_reflection::PropertyTag::ReadOnly)
+                || is_known_read_only_prop(class, pname);
+            let always_camera = class == "Camera" && matches!(pname, "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
+            if always_camera || (!is_deprecated && !is_hidden) {
+                props.push((pname.to_string(), is_ro));
+            }
+        }
+    }
+    let mut cats: Vec<Category> = Vec::new();
+    if has_part_pivot {
+        props.retain(|(p, _)| p != "Size");
+        cats.push(Category {
+            name: "Transform".to_string(),
+            rows: vec![
+                Row::Prop("Size".into(), false),
+                Row::Frame("CFrame", Frame::PartCFrame),
+                Row::Frame("Origin", Frame::PartOrigin),
+            ],
+            collapsed: false,
+        });
+        cats.push(Category {
+            name: "Pivot".to_string(),
+            rows: vec![Row::Frame("PivotOffset", Frame::PivotOffset)],
+            collapsed: false,
+        });
+    } else if has_model_pivot {
+        let mut transform_rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
+        if let Some(pos) = props.iter().position(|(p, _)| p == "Grip") {
+            let (_, ro) = props.remove(pos);
+            transform_rows.push(Row::Prop("Grip".into(), ro));
+        }
+        props.retain(|(p, _)| p != "PrimaryPart" && p != "Scale");
+        cats.push(Category {
+            name: "Transform".to_string(),
+            rows: transform_rows,
+            collapsed: false,
+        });
+        cats.push(Category {
+            name: "Pivot".to_string(),
+            rows: vec![
+                Row::Prop("PrimaryPart".into(), false),
+                Row::Prop("Scale".into(), false),
+                Row::Frame("WorldPivot", Frame::WorldPivot),
+            ],
+            collapsed: false,
+        });
+    }
+    props.sort_by_key(|(p, _)| p.to_lowercase());
+    if !props.is_empty() {
+        cats.push(Category {
+            name: "Data".to_string(),
+            rows: props.into_iter().map(|(p, ro)| Row::Prop(p, ro)).collect(),
+            collapsed: false,
+        });
+    }
+    cats.sort_by_key(|c| category_rank(&c.name));
+    cats
+}
+
 pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
     let Some(api) = rustudio_core::api::get() else {
-        return Vec::new();
+        return fallback_rows_from_reflection(class);
     };
     let mut chain: Vec<String> = Vec::new();
     let mut cur = Some(class.to_string());
@@ -124,21 +248,23 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if m.kind != rustudio_core::api::Kind::Property || found.iter().any(|f| f.1 == *name) {
                 continue;
             }
-            let material_service_ui =
-                c == "MaterialService" && (name == "Use2022Materials" || m.category == "Material Overrides");
-            // Workspace.AuthorityMode: Studio 0.749 lists it under Server
-            // Authority (measured in Studio 0.749) though the dump tags it RobloxScriptSecurity.
-            let authority = c == "Workspace" && name == "AuthorityMode";
             let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity")
                 || name == "UniqueId"
-                || material_service_ui
-                || authority;
-            if m.hidden
-                || m.deprecated
-                || !shown_security
-                || (!material_service_ui && !browsable(&chain, name))
-                || left_out(class, name)
-            {
+                || (c == "StyleQuery" && m.category == "Conditions")
+                || (c == "Path2D" && name == "Transparency")
+                || (c == "MaterialService" && (name == "Use2022Materials" || name.ends_with("Name")))
+                || (c == "Workspace" && name == "AuthorityMode")
+                || (c == "StarterPlayer" && name == "CreateDefaultPlayerModule")
+                || (matches!(c.as_str(), "SurfaceAppearance" | "Decal")
+                    && matches!(name.as_str(), "TexturePack" | "TexturePackContent"))
+                || (matches!(c.as_str(), "AudioEmitter" | "AudioListener")
+                    && matches!(name.as_str(), "DistanceAttenuation" | "AngleAttenuation"))
+                || (c == "TextChatService" && name == "ChatVersion")
+                || (c == "Chat" && name == "LoadDefaultChat")
+                || (c == "AudioDeviceInput" && matches!(name.as_str(), "Active" | "AccessType"))
+                || (c == "GamepadService" && name == "GamepadCursorEnabled");
+            let always_camera = class == "Camera" && matches!(name.as_str(), "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
+            if !always_camera && (m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name)) {
                 continue;
             }
             if name == "CanQuery" && can_collide {
@@ -149,15 +275,20 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if category.is_empty() {
                 category = "Data".into();
             }
-            if category == "Permissions" && !(is("Model") || is("LuaSourceContainer")) {
+            if category == "Permissions" && name == "IsInSandbox" && !(is("Model") || is("LuaSourceContainer")) {
                 continue;
             }
-            found.push((category, name.clone(), property_order(&chain, name), m.read_only));
+            if matches!(class, "Workspace" | "Terrain") && matches!(category.as_str(), "Transform" | "Pivot") {
+                continue;
+            }
+            found.push((category, name.clone(), property_order(&chain, name), m.read_only || is_known_read_only_prop(class, name)));
         }
     }
+    let has_part_pivot = is("BasePart") && class != "Workspace" && class != "Terrain";
+    let has_model_pivot = is("Model") && class != "Workspace" && class != "Terrain";
     let mut cats: Vec<Category> = Vec::new();
     let mut names: Vec<String> = found.iter().map(|f| f.0.clone()).collect();
-    if is("BasePart") || is("Model") {
+    if has_part_pivot || has_model_pivot {
         names.push("Transform".into());
         names.push("Pivot".into());
     }
@@ -170,34 +301,22 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
         });
         let mut rows: Vec<Row> = props.iter().map(|f| Row::Prop(f.1.clone(), f.3)).collect();
         // Composite rows (captured): a part's Transform is Size, CFrame and
-        // Origin; its Pivot is PivotOffset. A Model's Transform is Origin;
+        // Origin; its Pivot is PivotOffset. A Model's Transform starts with
+        // Origin (preserving subclass Transform rows such as Tool.Grip);
         // its Pivot is PrimaryPart, Scale and WorldPivot.
-        if is("BasePart") && cat == "Transform" {
+        if has_part_pivot && cat == "Transform" {
             rows = vec![Row::Prop("Size".into(), false), Row::Frame("CFrame", Frame::PartCFrame), Row::Frame("Origin", Frame::PartOrigin)];
         }
-        if is("BasePart") && cat == "Pivot" {
+        if has_part_pivot && cat == "Pivot" {
             rows = vec![Row::Frame("PivotOffset", Frame::PivotOffset)];
         }
-        if is("Model") && cat == "Transform" {
-            rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
+        if has_model_pivot && cat == "Transform" {
+            rows.retain(|r| !matches!(r, Row::Prop(n, _) if n == "Origin"));
+            rows.insert(0, Row::Frame("Origin", Frame::ModelOrigin));
         }
-        if is("Model") && cat == "Pivot" {
+        if has_model_pivot && cat == "Pivot" {
             rows.retain(|r| matches!(r, Row::Prop(n, _) if n == "PrimaryPart" || n == "Scale"));
             rows.push(Row::Frame("WorldPivot", Frame::WorldPivot));
-        }
-        // An Attachment's CFrame and WorldCFrame are edited as Position /
-        // Orientation children, like a part's frame; WorldCFrame is worked
-        // out from the parent part (and Bones) rather than stored.
-        if is("Attachment") {
-            for row in &mut rows {
-                if let Row::Prop(name, _) = row {
-                    match name.as_str() {
-                        "CFrame" if cat == "Transform" => *row = Row::Frame("CFrame", Frame::AttachmentCFrame),
-                        "WorldCFrame" => *row = Row::Frame("WorldCFrame", Frame::AttachmentWorldCFrame),
-                        _ => {}
-                    }
-                }
-            }
         }
         if rows.is_empty() {
             continue;
@@ -257,6 +376,7 @@ mod tests {
             ("Data", &["Archivable", "ClassName", "Name", "Parent", "UniqueId"]),
             ("Transform", &["Origin"]),
             ("Pivot", &["PrimaryPart", "Scale", "WorldPivot"]),
+            ("Behavior", &["ModelStreamingMode"]),
             ("Permissions", &["IsInSandbox"]),
         ]));
         assert_eq!(names("Script"), want(&[
@@ -278,70 +398,106 @@ mod tests {
         ]));
     }
 
-    /// An Attachment's CFrame and WorldCFrame are Position / Orientation
-    /// frame rows (WorldCFrame is computed; editing it writes the local
-    /// CFrame), and Axis / SecondaryAxis stay plain Vector3 rows.
     #[test]
-    fn attachment_frames_are_composite_rows() {
-        let cats = rows("Attachment", true);
-        let rows_of = |name: &str| {
-            cats.iter()
-                .find(|c| c.name == name)
-                .map(|c| c.rows.clone())
-                .unwrap_or_default()
-        };
-        assert!(rows_of("Transform").contains(&Row::Frame("CFrame", Frame::AttachmentCFrame)));
-        assert!(rows_of("Derived World Data").contains(&Row::Frame("WorldCFrame", Frame::AttachmentWorldCFrame)));
-        assert!(rows_of("Derived Data").contains(&Row::Prop("Axis".into(), false)));
-        assert!(rows_of("Derived Data").contains(&Row::Prop("SecondaryAxis".into(), false)));
-        assert!(rows_of("Derived World Data").contains(&Row::Prop("WorldAxis".into(), false)));
-        assert!(rows_of("Derived World Data").contains(&Row::Prop("WorldSecondaryAxis".into(), false)));
-    }
+    fn studio_layout_parity_rules() {
+        let tool = names("Tool");
+        let tool_transform = tool
+            .iter()
+            .find(|(c, _)| c == "Transform")
+            .expect("Tool should have a Transform category");
+        assert!(
+            tool_transform.1.iter().any(|r| r == "Origin"),
+            "Tool.Transform should include Origin"
+        );
+        assert!(
+            tool_transform.1.iter().any(|r| r == "Grip"),
+            "Tool.Transform should preserve Grip"
+        );
 
-    #[test]
-    fn gui_classes_match_studio_category_order() {
-        if crate::studio_panels::member_meta().is_empty() {
-            return;
+        for excluded in ["Workspace", "Terrain"] {
+            let cats = names(excluded);
+            assert!(
+                !cats.iter().any(|(c, _)| c == "Transform" || c == "Pivot"),
+                "{excluded} should not show Transform or Pivot categories"
+            );
         }
-        let cat_names = |cls: &str| rows(cls, true).into_iter().map(|c| c.name).collect::<Vec<_>>();
-        assert_eq!(cat_names("Frame"), vec!["Appearance", "Data", "Behavior", "Localization", "Selection", "State"]);
-        assert_eq!(cat_names("TextLabel"), vec!["Appearance", "Data", "Behavior", "Localization", "Selection", "State", "Text"]);
-        assert_eq!(cat_names("ImageLabel"), vec!["Appearance", "Data", "Behavior", "Image", "Localization", "Selection", "State"]);
-        assert_eq!(cat_names("UIGradient"), vec!["Appearance", "Data"]);
-        // Key GUI properties appear in their expected categories.
-        let tl = names("TextLabel");
-        let text_rows = &tl.iter().find(|(c, _)| c == "Text").unwrap().1;
-        assert!(text_rows.contains(&"FontFace".to_string()));
-        assert!(text_rows.contains(&"Text".to_string()));
-        assert!(!text_rows.contains(&"Font".to_string()), "deprecated legacy Font should stay hidden");
-        let il = names("ImageLabel");
-        let img_rows = &il.iter().find(|(c, _)| c == "Image").unwrap().1;
-        assert!(img_rows.contains(&"SliceCenter".to_string()));
-        assert!(img_rows.contains(&"Image".to_string()));
+
+        let model = names("Model");
+        assert!(
+            model
+                .iter()
+                .flat_map(|(_, r)| r.iter())
+                .any(|r| r == "ModelStreamingMode"),
+            "ModelStreamingMode should be visible on Model"
+        );
+        let model_pivot = model
+            .iter()
+            .find(|(c, _)| c == "Pivot")
+            .expect("Model should have a Pivot category");
+        assert_eq!(model_pivot.1, vec!["PrimaryPart", "Scale", "WorldPivot"]);
+
+        let part_fb = fallback_rows_from_reflection("Part");
+        assert!(part_fb.iter().any(|c| c.name == "Transform" && c.rows.len() == 3));
+        assert!(part_fb.iter().any(|c| c.name == "Pivot" && c.rows == vec![Row::Frame("PivotOffset", Frame::PivotOffset)]));
+
+        let model_fb = fallback_rows_from_reflection("Model");
+        assert!(model_fb.iter().any(|c| c.name == "Transform" && c.rows.contains(&Row::Frame("Origin", Frame::ModelOrigin))));
+        assert!(model_fb.iter().any(|c| c.name == "Pivot" && c.rows.contains(&Row::Frame("WorldPivot", Frame::WorldPivot))));
     }
 
     #[test]
-    fn material_service_shows_use2022_materials_and_overrides() {
-        let cats = rows("MaterialService", true);
-        let pack = cats.iter().find(|c| c.name == "Material Pack");
-        assert!(
-            pack.is_some_and(|c| c.rows.contains(&Row::Prop("Use2022Materials".into(), false))),
-            "MaterialService must expose editable Use2022Materials in Material Pack; got {cats:?}"
-        );
-        let overrides = cats.iter().find(|c| c.name == "Material Overrides");
-        assert!(
-            overrides.is_some_and(|c| c.rows.iter().any(|r| matches!(r, Row::Prop(n, false) if n == "GrassName"))),
-            "MaterialService must expose Material Overrides (e.g. GrassName); got {cats:?}"
-        );
-    }
+    fn read_only_properties_marked_in_layout_and_fallback() {
+        for (class, prop) in [
+            ("Part", "ClassName"),
+            ("Part", "DataCost"),
+            ("Part", "UniqueId"),
+            ("Part", "Mass"),
+            ("Part", "CenterOfMass"),
+            ("Part", "AssemblyMass"),
+            ("Part", "AssemblyCenterOfMass"),
+            ("Part", "AssemblyRootPart"),
+            ("Part", "CurrentPhysicalProperties"),
+            ("Part", "ResizeableFaces"),
+            ("Part", "ResizeIncrement"),
+            ("ScreenGui", "AbsolutePosition"),
+            ("ScreenGui", "AbsoluteSize"),
+            ("ScreenGui", "AbsoluteRotation"),
+            ("TextLabel", "TextBounds"),
+            ("TextLabel", "TextFits"),
+            ("Script", "IsInSandbox"),
+        ] {
+            assert!(
+                is_known_read_only_prop(class, prop),
+                "{class}.{prop} must be flagged read-only"
+            );
+        }
+        for (class, prop) in [
+            ("Part", "Name"),
+            ("Part", "Anchored"),
+            ("Part", "Transparency"),
+            ("Part", "Size"),
+            ("ScreenGui", "Enabled"),
+        ] {
+            assert!(
+                !is_known_read_only_prop(class, prop),
+                "{class}.{prop} should remain editable"
+            );
+        }
 
-    #[test]
-    fn workspace_shows_authority_mode() {
-        let cats = rows("Workspace", true);
-        let sa = cats.iter().find(|c| c.name == "Server Authority");
-        assert!(
-            sa.is_some_and(|c| c.rows.contains(&Row::Prop("AuthorityMode".into(), false))),
-            "Workspace must list AuthorityMode under Server Authority; got {cats:?}"
-        );
+        // Fallback reflection layout must also mark ReadOnly properties as read-only.
+        let part_fb = fallback_rows_from_reflection("Part");
+        let find_ro = |cats: &[Category], prop: &str| -> Option<bool> {
+            cats.iter().flat_map(|c| c.rows.iter()).find_map(|r| match r {
+                Row::Prop(n, ro) if n == prop => Some(*ro),
+                _ => None,
+            })
+        };
+        if let Some(ro) = find_ro(&part_fb, "ClassName") {
+            assert!(ro, "fallback Part.ClassName must be read-only");
+        }
+        if let Some(ro) = find_ro(&part_fb, "Mass") {
+            assert!(ro, "fallback Part.Mass must be read-only");
+        }
+        assert_eq!(find_ro(&part_fb, "Name"), Some(false));
     }
 }

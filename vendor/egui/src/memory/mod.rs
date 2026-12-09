@@ -1191,10 +1191,10 @@ pub struct Areas {
     /// results in them being sent to the top and keeping their previous internal order.
     wants_to_be_on_top: ahash::HashSet<LayerId>,
 
-    /// When an area wants to stay pinned to the bottom of its [`Order`], it is assigned here.
-    /// Unlike promoting every other layer with [`Self::move_to_top`], this never marks closed
-    /// layers as visible again.
-    wants_to_be_on_bottom: ahash::HashSet<LayerId>,
+    /// Active non-tooltip popup layers registered this frame (back-to-front).
+    /// Sorted strictly above non-popup layers of the same [`Order`] so dropdowns,
+    /// ComboBoxes, and context menus never open behind `Order::Foreground` dialogs.
+    popup_layers: Vec<LayerId>,
 
     /// The sublayers that each layer has.
     ///
@@ -1216,7 +1216,7 @@ impl Areas {
     }
 
     /// Can the user interact with this layer or it's widgets, or do clicks go straight through it?
-    pub fn is_interactable(&self, layer_id: LayerId) -> bool {
+    pub(crate) fn is_interactable(&self, layer_id: LayerId) -> bool {
         self.get(layer_id.id).is_none_or(|area| area.interactable)
     }
 
@@ -1299,19 +1299,7 @@ impl Areas {
 
     pub fn move_to_top(&mut self, layer_id: LayerId) {
         self.visible_areas_current_frame.insert(layer_id);
-        self.wants_to_be_on_bottom.remove(&layer_id);
         self.wants_to_be_on_top.insert(layer_id);
-
-        if !self.order.contains(&layer_id) {
-            self.order.push(layer_id);
-        }
-    }
-
-    /// Moves the given area to the bottom of its [`Order`] at the end of the frame
-    /// without marking any other layers visible.
-    pub fn move_to_bottom(&mut self, layer_id: LayerId) {
-        self.wants_to_be_on_top.remove(&layer_id);
-        self.wants_to_be_on_bottom.insert(layer_id);
 
         if !self.order.contains(&layer_id) {
             self.order.push(layer_id);
@@ -1372,13 +1360,20 @@ impl Areas {
         self.parent_layer(*layer).is_some()
     }
 
+    /// Mark `layer_id` as an active non-tooltip popup layer for the current frame.
+    /// Preserves insertion order so nested submenus stay above their parent popup.
+    pub fn register_popup_layer(&mut self, layer_id: LayerId) {
+        self.popup_layers.retain(|l| l != &layer_id);
+        self.popup_layers.push(layer_id);
+    }
+
     pub(crate) fn end_pass(&mut self) {
         let Self {
             visible_areas_last_frame,
             visible_areas_current_frame,
             order,
             wants_to_be_on_top,
-            wants_to_be_on_bottom,
+            popup_layers,
             sublayers,
             ..
         } = self;
@@ -1387,17 +1382,14 @@ impl Areas {
         visible_areas_current_frame.clear();
 
         order.sort_by_key(|layer| {
-            let rank: u8 = if wants_to_be_on_bottom.contains(layer) {
-                0
-            } else if wants_to_be_on_top.contains(layer) {
-                2
+            if let Some(rank) = popup_layers.iter().position(|l| l == layer) {
+                (layer.order, 1u8, rank)
             } else {
-                1
-            };
-            (layer.order, rank)
+                (layer.order, 0u8, usize::from(wants_to_be_on_top.contains(layer)))
+            }
         });
         wants_to_be_on_top.clear();
-        wants_to_be_on_bottom.clear();
+        popup_layers.clear();
 
         // For all layers with sublayers, put the sublayers directly after the parent layer:
         // (it doesn't matter in which order we replace parents with their children)
@@ -1525,5 +1517,35 @@ fn order_map_total_ordering() {
                 "not a total ordering",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod popup_order_tests {
+    use super::*;
+
+    #[test]
+    fn popup_layer_sorts_above_foreground_window_wants_on_top() {
+        let mut areas = Areas::default();
+        let dialog = LayerId::new(Order::Foreground, Id::new("studio_settings_dialog"));
+        let popup = LayerId::new(Order::Foreground, Id::new("quality_dropdown_popup"));
+        let submenu = LayerId::new(Order::Foreground, Id::new("nested_submenu_popup"));
+        let tooltip = LayerId::new(Order::Tooltip, Id::new("virtual_cursor"));
+
+        areas.order = vec![popup, dialog, tooltip, submenu];
+        areas.move_to_top(dialog);
+        areas.move_to_top(popup);
+        areas.register_popup_layer(popup);
+        areas.register_popup_layer(submenu);
+        areas.end_pass();
+
+        let dialog_idx = areas.order.iter().position(|l| l == &dialog).unwrap();
+        let popup_idx = areas.order.iter().position(|l| l == &popup).unwrap();
+        let submenu_idx = areas.order.iter().position(|l| l == &submenu).unwrap();
+        let tooltip_idx = areas.order.iter().position(|l| l == &tooltip).unwrap();
+
+        assert!(dialog_idx < popup_idx, "popup must paint above foreground dialog");
+        assert!(popup_idx < submenu_idx, "nested submenu must paint above parent popup");
+        assert!(submenu_idx < tooltip_idx, "tooltip/cursor must stay above popups");
     }
 }

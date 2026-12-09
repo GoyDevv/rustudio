@@ -7,7 +7,6 @@
 //! move the editor's settings (as in Studio, where they don't change
 //! StudioService.GridSize either). Collaborator answers what Team Create
 //! replicated. LiveSyncService: nothing is ever file-synced in rustudio.
-//! StudioDeviceSimulatorService: no device is ever emulated in rustudio.
 //! Studio.LocalAssetsFolder can't be read (QDir), as in Studio.
 
 use std::sync::RwLock;
@@ -29,10 +28,6 @@ pub struct EditorState {
     pub local_space: bool,
     pub collisions: bool,
     pub join_surfaces: bool,
-    pub physical_drag: bool,
-    pub part_snap: bool,
-    pub use_bounding_boxes: bool,
-    pub align_dragged: bool,
 }
 
 impl Default for EditorState {
@@ -45,10 +40,6 @@ impl Default for EditorState {
             local_space: false,
             collisions: false,
             join_surfaces: false,
-            physical_drag: false,
-            part_snap: false,
-            use_bounding_boxes: false,
-            align_dragged: false,
         }
     }
 }
@@ -114,15 +105,14 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             num(if e.snap_rotate { e.rotate_inc as f64 } else { 0.0 })
         }
         ("StudioService", "StudioLocaleId") => lstr(lua, "en_US")?,
-        ("StudioService", "Secrets") => lstr(lua, &rustudio_core::experience_security::load_local_secrets_json())?,
         ("StudioService", "UseLocalSpace") => written_or(lua, r, key, Value::Boolean(e.local_space))?,
         ("StudioService", "HoverInstance") => written_or(lua, r, key, Value::Nil)?,
-        ("StudioService", "AlignDraggedObjects") => written_or(lua, r, key, Value::Boolean(e.align_dragged))?,
+        ("StudioService", "AlignDraggedObjects") => written_or(lua, r, key, Value::Boolean(false))?,
         ("StudioService", "PivotSnapToGeometry") => written_or(lua, r, key, Value::Boolean(false))?,
         ("Plugin", "CollisionEnabled") => Value::Boolean(e.collisions),
         ("DraggerService", _) => {
             let dflt = match key {
-                "AlignDraggedObjects" => Value::Boolean(e.align_dragged),
+                "AlignDraggedObjects" => Value::Boolean(false),
                 "AngleSnapEnabled" => Value::Boolean(e.snap_rotate),
                 "AngleSnapIncrement" => num(e.rotate_inc as f64),
                 "AnimateHover" => Value::Boolean(false),
@@ -130,9 +120,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 "DraggerCoordinateSpace" => {
                     enum_item(lua, "DraggerCoordinateSpace", if e.local_space { 0 } else { 1 })?
                 }
-                "DraggerMovementMode" => {
-                    enum_item(lua, "DraggerMovementMode", if e.physical_drag { 1 } else { 0 })?
-                }
+                "DraggerMovementMode" => enum_item(lua, "DraggerMovementMode", 0)?,
                 "GeometrySnapColor" => color3(lua, [1.0, 0.0, 1.0])?,
                 "HoverAnimateFrequency" => num(1.0),
                 "HoverLineThickness" => num(2.0),
@@ -140,11 +128,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 "JointsEnabled" => Value::Boolean(e.join_surfaces),
                 "LinearSnapEnabled" => Value::Boolean(e.snap_move),
                 "LinearSnapIncrement" => num(e.move_inc as f64),
-                "PartSnapEnabled" => Value::Boolean(e.part_snap),
+                "PartSnapEnabled" => Value::Boolean(false),
                 "PivotSnapToGeometry" => Value::Boolean(false),
                 "ShowHover" => Value::Boolean(true),
                 "ShowPivotIndicator" => Value::Boolean(false),
-                "UseBoundingBoxes" => Value::Boolean(e.use_bounding_boxes),
+                "UseBoundingBoxes" => Value::Boolean(false),
                 _ => return Ok(None),
             };
             written_or(lua, r, key, dflt)?
@@ -203,21 +191,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("StudioService", "StudioLocaleId") if !matches!(value, Value::String(_) | Value::Integer(_) | Value::Number(_)) => {
             return Err(type_err(key, "string", value));
-        }
-        ("StudioService", "Secrets") => {
-            let Value::String(s) = value else {
-                return Err(type_err(key, "string", value));
-            };
-            let raw = s.to_str()?.to_string();
-            let prev = rustudio_core::experience_security::load_local_secrets_json();
-            rustudio_core::experience_security::save_local_secrets_json(&raw)
-                .map_err(rt_err)?;
-            if prev != raw {
-                let mut w = world(lua)?;
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
-                w.fire(r, "Changed:Secrets", vec![]);
-            }
-            return Ok(true);
         }
         // A bool setting takes any value as its truthiness (Studio).
         ("StudioService", "UseLocalSpace") if !matches!(value, Value::Boolean(_)) => {
@@ -279,8 +252,6 @@ pub fn call(
         })(),
         // The signed-in user's id (0 signed out), as plugin:GetStudioUserId.
         "GetUserId" if class == "StudioService" => ret1(Value::Number(crate::runtime::domains::plugin_api::user_id() as f64)),
-        // The emulated device's id ("default" when no device is emulated).
-        "GetDeviceAsync" if class == "StudioDeviceSimulatorService" => lstr(lua, "default").and_then(ret1),
         // The widget's close callback (called when the widget closes; no
         // plugin widget ever closes in rustudio's play session).
         "BindToClose" if rustudio_core::doc::is_a(class, "PluginGui") => (|| {
@@ -294,35 +265,4 @@ pub fn call(
         _ => return None,
     };
     Some(r)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::runtime::{security, RunMode, Runtime, World};
-    use rbx_dom_weak::InstanceBuilder;
-    use rustudio_core::doc::Document;
-    use rustudio_core::log::Level;
-
-    /// A plugin's StudioDeviceSimulatorService:GetDeviceAsync() with no
-    /// device emulated answers Studio's DefaultEmulationDeviceId.
-    #[test]
-    fn device_simulator_get_device_is_default() {
-        let mut d = Document::new_place();
-        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
-        let s = d.dom.insert(
-            parent,
-            InstanceBuilder::new("Script").with_name("T").with_property(
-                "Source",
-                r#"print("DEVICE", game:GetService("StudioDeviceSimulatorService"):GetDeviceAsync())"#.to_string(),
-            ),
-        );
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Run));
-        rt.bind_globals().unwrap();
-        rt.run_script_as(s, security::PLUGIN_IDENT);
-        let out = rt.leave().output;
-        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
-        let got = out.iter().find_map(|(_, m)| m.strip_prefix("DEVICE ").map(|r| r.split("  —  ").next().unwrap_or(r).trim().to_string()));
-        assert_eq!(got.as_deref(), Some("default"), "{out:?}");
-    }
 }

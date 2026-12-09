@@ -21,23 +21,14 @@
 //! [`RuppSocket`] wraps a UDP socket as a `quinn::AsyncUdpSocket` that adds
 //! the header on send and strips it on receive, so quinn speaks plain QUIC.
 
-use std::net::Ipv4Addr;
-#[cfg(not(target_arch = "wasm32"))]
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, IoSliceMut};
-#[cfg(not(target_arch = "wasm32"))]
-use std::net::SocketAddr;
-#[cfg(not(target_arch = "wasm32"))]
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
 use std::task::{Context, Poll};
 
-#[cfg(not(target_arch = "wasm32"))]
 use quinn::udp::{RecvMeta, Transmit};
-#[cfg(not(target_arch = "wasm32"))]
 use quinn::{AsyncUdpSocket, UdpPoller};
 
 pub const TLV_TOKEN: u8 = 1;
@@ -93,11 +84,12 @@ pub fn parse_header(d: &[u8]) -> Option<(usize, Option<(u8, [u8; 16])>)> {
     if hl < 4 || hl > d.len() {
         return None;
     }
+    let hdr = &d[..hl];
     let mut tok = None;
     let mut o = 4;
     while o + 2 <= hl {
-        let (t, l) = (d[o], d[o + 1] as usize);
-        let v = d.get(o + 2..o + 2 + l)?;
+        let (t, l) = (hdr[o], hdr[o + 1] as usize);
+        let v = hdr.get(o + 2..o + 2 + l)?;
         if t == TLV_TOKEN && l == 17 {
             let mut k = [0u8; 16];
             k.copy_from_slice(&v[1..]);
@@ -108,61 +100,6 @@ pub fn parse_header(d: &[u8]) -> Option<(usize, Option<(u8, [u8; 16])>)> {
     Some((hl, tok))
 }
 
-/// Stateful sans-I/O RUPP framer (adds client->relay headers and strips
-/// relay->client headers while tracking rotated TT tokens). Used by the
-/// WebSocket↔UDP driver on `wasm32`.
-pub struct RuppFramer {
-    rcc: (Ipv4Addr, u16),
-    state: TokenState,
-    pub datagrams_in: u64,
-    pub datagrams_out: u64,
-    pub token_switches: u64,
-}
-
-impl RuppFramer {
-    pub fn new(rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> Self {
-        Self {
-            rcc,
-            state: TokenState {
-                kind: TOKEN_TYPE_JOIN,
-                token: join_token,
-            },
-            datagrams_in: 0,
-            datagrams_out: 0,
-            token_switches: 0,
-        }
-    }
-
-    /// Prepend the current RUPP client->relay header to a raw QUIC datagram.
-    pub fn wrap(&mut self, quic_datagram: &[u8]) -> Vec<u8> {
-        let hdr = client_header(self.state.kind, &self.state.token, self.rcc);
-        let mut buf = Vec::with_capacity(hdr.len() + quic_datagram.len());
-        buf.extend_from_slice(&hdr);
-        buf.extend_from_slice(quic_datagram);
-        self.datagrams_out += 1;
-        buf
-    }
-
-    /// Strip a relay->client RUPP header, updating the rotating TT token if present.
-    pub fn unwrap<'a>(&mut self, wire: &'a [u8]) -> Option<&'a [u8]> {
-        let (hl, tok) = parse_header(wire)?;
-        if let Some((kind, token)) = tok {
-            if self.state.kind != kind || self.state.token != token {
-                self.state.kind = kind;
-                self.state.token = token;
-                self.token_switches += 1;
-            }
-        }
-        let payload = &wire[hl..];
-        if payload.is_empty() {
-            return None;
-        }
-        self.datagrams_in += 1;
-        Some(payload)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub struct RuppSocket {
     io: tokio::net::UdpSocket,
     relay: SocketAddr,
@@ -172,18 +109,16 @@ pub struct RuppSocket {
     pub stats: Mutex<(u64, u64, u64)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl fmt::Debug for RuppSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuppSocket").field("relay", &self.relay).finish_non_exhaustive()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
     pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> io::Result<Arc<RuppSocket>> {
-        let std = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let std = std::net::UdpSocket::bind(if relay.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
         std.set_nonblocking(true)?;
         Ok(Arc::new(RuppSocket {
             io: tokio::net::UdpSocket::from_std(std)?,
@@ -195,17 +130,14 @@ impl RuppSocket {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct Poller(Arc<RuppSocket>);
-#[cfg(not(target_arch = "wasm32"))]
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         self.0.io.poll_send_ready(cx)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl AsyncUdpSocket for RuppSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Poller(self))
@@ -214,7 +146,6 @@ impl AsyncUdpSocket for RuppSocket {
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let st = self.state.lock().unwrap().clone();
         let hdr = client_header_array(st.kind, &st.token, self.rcc);
-        // one datagram per segment (max_transmit_segments is 1, but be safe)
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
         let mut stack_buf = [0u8; 2048];
         let mut sent = 0u64;
@@ -244,46 +175,38 @@ impl AsyncUdpSocket for RuppSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() {
+        let max_batch = bufs.len().min(meta.len());
+        if max_batch == 0 {
             return Poll::Ready(Ok(0));
         }
         let mut raw = [0u8; 2048];
         let mut count = 0usize;
-        let mut token_switches = 0u64;
-        let mut latest_token: Option<(u8, [u8; 16])> = None;
-
-        // First datagram via poll_recv_from to register waker if Pending;
-        // subsequent datagrams via non-blocking try_recv_from up to bufs.len().
-        loop {
-            let n = if count == 0 {
+        while count < max_batch {
+            let (n, from) = if count == 0 {
                 let mut rb = tokio::io::ReadBuf::new(&mut raw);
-                let from = match self.io.poll_recv_from(cx, &mut rb) {
-                    Poll::Ready(Ok(a)) => a,
+                match self.io.poll_recv_from(cx, &mut rb) {
+                    Poll::Ready(Ok(a)) => (rb.filled().len(), a),
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
-                };
-                if from != self.relay {
-                    continue;
                 }
-                rb.filled().len()
             } else {
                 match self.io.try_recv_from(&mut raw) {
-                    Ok((n, from)) => {
-                        if from != self.relay {
-                            continue;
-                        }
-                        n
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Ok((n, a)) => (n, a),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
             };
             let d = &raw[..n];
+            if from != self.relay {
+                continue;
+            }
             let Some((hl, tok)) = parse_header(d) else { continue };
-            if let Some(t) = tok {
-                if latest_token != Some(t) {
-                    latest_token = Some(t);
-                    token_switches += 1;
+            if let Some((kind, token)) = tok {
+                let mut st = self.state.lock().unwrap();
+                if st.kind != kind || st.token != token {
+                    st.kind = kind;
+                    st.token = token;
+                    self.stats.lock().unwrap().2 += 1;
                 }
             }
             let q = &d[hl..];
@@ -293,25 +216,12 @@ impl AsyncUdpSocket for RuppSocket {
             bufs[count][..q.len()].copy_from_slice(q);
             meta[count] = RecvMeta { addr: self.relay, len: q.len(), stride: q.len(), ecn: None, dst_ip: None };
             count += 1;
-            if count >= bufs.len() {
-                break;
-            }
         }
-        if let Some((kind, token)) = latest_token {
-            let mut st = self.state.lock().unwrap();
-            if st.kind != kind || st.token != token {
-                st.kind = kind;
-                st.token = token;
-            } else {
-                token_switches = 0;
-            }
+        if count > 0 {
+            self.stats.lock().unwrap().0 += count as u64;
+            return Poll::Ready(Ok(count));
         }
-        if count > 0 || token_switches > 0 {
-            let mut stats = self.stats.lock().unwrap();
-            stats.0 += count as u64;
-            stats.2 += token_switches;
-        }
-        Poll::Ready(Ok(count))
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

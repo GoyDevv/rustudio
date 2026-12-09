@@ -119,10 +119,23 @@ fn uv_key(uv: Vec2) -> (i64, i64) {
     ((uv.x * 1e4).round() as i64, (uv.y * 1e4).round() as i64)
 }
 
+static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Hsr>>>> = OnceLock::new();
+
+/// Clears all cached HSR blobs and computed body-mesh states (e.g. on place switch).
+pub fn clear_caches() {
+    if let Some(c) = CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            g.clear();
+        }
+    }
+    if let Ok(mut s) = states().lock() {
+        s.clear();
+    }
+}
+
 /// An HSR asset by id: downloaded (public), its HiddenSurfaceRemovalAsset's
 /// blob parsed.
 fn load(id: u64) -> Result<Arc<Hsr>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Hsr>>>> = OnceLock::new();
     if let Some(h) = CACHE.get_or_init(Default::default).lock().ok().and_then(|c| c.get(&id).cloned()) {
         return Ok(h);
     }
@@ -232,7 +245,6 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
     s.insert(key.clone(), State::Pending);
     drop(s);
     let mesh_id = mesh_id.to_string();
-    #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("hsr".into())
         .spawn(move || {
@@ -249,27 +261,6 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
             crate::wrap::bump_generation();
         })
         .ok();
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(async move {
-        let mut ids: Vec<String> = vec![
-            mesh_id.clone(),
-            cage.clone(),
-            format!("rbxassetid://{body_hsr}"),
-        ];
-        for g in &garments {
-            ids.push(format!("rbxassetid://{}", g.hsr));
-            ids.push(g.inner.clone());
-        }
-        ids.sort();
-        ids.dedup();
-        for id in &ids {
-            let _ = rustudio_core::assets::prefetch_content_async(id).await;
-        }
-        rustudio_core::studio_vfs::sleep_ms(0).await;
-        let out = hidden_mesh(&mesh_id, body_hsr, &cage, &garments).unwrap_or(None);
-        states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, State::Ready(out));
-        crate::wrap::bump_generation();
-    });
     Look::Pending
 }
 

@@ -441,7 +441,10 @@ fn doc_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 }
             }
             let old = source_of(lua, s)?;
-            edits.sort_by(|a, b| b.0.cmp(&a.0));
+            edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            if edits.windows(2).any(|w| w[0].0 < w[1].1) {
+                return Err(rt_err("Range is not valid"));
+            }
             let mut chars: Vec<char> = old.chars().collect();
             let mut changes = Vec::new();
             for (a, b, t) in &edits {
@@ -604,7 +607,7 @@ pub fn autocomplete(lua: &Lua, script: Ref, line: i64, character: i64) -> mlua::
     let mut resp = lua.create_table()?;
     resp.set("items", lua.create_table()?)?;
     for (name, f) in cbs {
-        match f.call::<MultiValue>((req.clone(), resp.clone())) {
+        match rustudio_engine::runtime::with_budget(lua, || f.call::<MultiValue>((req.clone(), resp.clone()))) {
             Ok(r) if r.len() == 1 => {
                 if let Some(Value::Table(t)) = r.into_iter().next() {
                     resp = t;
@@ -644,7 +647,7 @@ pub fn analyze(lua: &Lua, script: Ref) -> mlua::Result<Vec<(i64, String)>> {
     for (name, f) in cbs {
         let req = lua.create_table()?;
         req.set("script", inst_value(lua, script)?)?;
-        match f.call::<MultiValue>(req) {
+        match rustudio_engine::runtime::with_budget(lua, || f.call::<MultiValue>(req)) {
             Ok(r) if r.len() == 1 => {
                 let Some(Value::Table(t)) = r.into_iter().next() else { continue };
                 let Ok(diags) = t.get::<Table>("diagnostics") else { continue };

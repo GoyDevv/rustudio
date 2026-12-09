@@ -49,7 +49,7 @@ use rustudio_core::math::Xform;
 use crate::runtime::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
+enum Kind {
     Bool,
     Number(f64, f64),
     Int(f64, f64),
@@ -60,10 +60,8 @@ pub enum Kind {
     Instance,
 }
 
-/// A ControlState field's value (Server Authority's input stream carries
-/// them from the owner's client to the server: input_stream.rs).
 #[derive(Clone, PartialEq, Debug)]
-pub enum Val {
+enum Val {
     Bool(bool),
     Num(f64),
     V3(Vec3),
@@ -347,9 +345,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             rt_err(format!("Unable to assign property {key}. Vector3 expected, got {}", value.type_name()))
         })?;
         store_prop(lua, r, key, Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z)))?;
-        if let Ok(doc_id) = world(lua).map(|w| w.d().id) {
-            rustudio_physics::physics::live::queue_air_impulse(doc_id, r, v);
-        }
         return Ok(true);
     }
     Ok(false)
@@ -479,102 +474,6 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Export every `ControlState`'s declared field schema `(cs_ref, [(name, kind, default_val)])`
-/// from this side's document so the owning client can replicate server-declared
-/// fields (e.g. `AvatarAbilities` custom ability fields like `Interact` / `Carry`).
-pub fn export_schemas(lua: &Lua) -> Vec<(Ref, Vec<(String, Kind, Val)>)> {
-    let Ok(id) = world(lua).map(|w| w.d().id) else { return Vec::new() };
-    STATES.with(|s| {
-        s.borrow()
-            .iter()
-            .filter(|((i, _), st)| *i == id && !st.kinds.is_empty())
-            .map(|((_, r), st)| {
-                let fields = st
-                    .kinds
-                    .iter()
-                    .filter_map(|(k, kind)| st.current.get(k).map(|v| (k.clone(), *kind, v.clone())))
-                    .collect();
-                (*r, fields)
-            })
-            .collect()
-    })
-}
-
-/// Mirror server-declared `ControlState` field schemas onto this side's matching
-/// `ControlState` instances without overwriting values already staged or set.
-pub fn import_schemas<S: std::hash::BuildHasher>(
-    lua: &Lua,
-    schemas: &[(Ref, Vec<(String, Kind, Val)>)],
-    s2c: &HashMap<Ref, Ref, S>,
-) {
-    let Ok(id) = world(lua).map(|w| w.d().id) else { return };
-    STATES.with(|s| {
-        let mut s = s.borrow_mut();
-        for (srv_cs, fields) in schemas {
-            let Some(&cli_cs) = s2c.get(srv_cs) else { continue };
-            let st = s.entry((id, cli_cs)).or_default();
-            for (name, kind, val) in fields {
-                if !st.kinds.contains_key(name) {
-                    st.kinds.insert(name.clone(), *kind);
-                    st.current.insert(name.clone(), val.clone());
-                    st.previous.insert(name.clone(), val.clone());
-                }
-            }
-        }
-    });
-}
-
-/// Server Authority (input_stream.rs), on the owner's client: each
-/// ControlState whose Owner is `owner` with its fields, the values staged
-/// since the last commit over the committed ones. The PlayerModule's
-/// `UpdateFields` runs in a render step after this side's `step`, so the
-/// committed state alone would be a frame old.
-pub fn owned_fields(lua: &Lua, owner: Ref) -> Vec<(Ref, Vec<(String, Val)>)> {
-    let Ok(w) = world(lua) else { return Vec::new() };
-    let d = w.d();
-    let id = d.id;
-    STATES.with(|s| {
-        s.borrow()
-            .iter()
-            .filter(|((i, r), _)| *i == id && refp(d, *r, "Owner") == Some(owner) && owner.is_some())
-            .map(|((_, r), st)| {
-                let mut m = st.current.clone();
-                m.extend(st.staged.iter().map(|(k, v)| (k.clone(), v.clone())));
-                (*r, m.into_iter().collect())
-            })
-            .collect()
-    })
-}
-
-/// Server Authority (input_stream.rs), on the server: the owner's fields
-/// become this ControlState's state now (not at the next commit: no frame
-/// of delay), OnStateChanged firing when that changed something. Fields
-/// the server hasn't declared are left out.
-pub fn set_remote_fields(lua: &Lua, cs: Ref, fields: &[(String, Val)]) {
-    let Ok(id) = world(lua).map(|w| w.d().id) else { return };
-    let changed = STATES.with(|s| {
-        let mut s = s.borrow_mut();
-        let Some(st) = s.get_mut(&(id, cs)) else { return false };
-        let before = st.current.clone();
-        for (k, v) in fields {
-            if st.kinds.contains_key(k) {
-                st.current.insert(k.clone(), v.clone());
-            }
-        }
-        if st.current != before {
-            st.previous = before;
-            true
-        } else {
-            false
-        }
-    });
-    if changed {
-        if let Ok(mut w) = world(lua) {
-            w.fire(cs, "OnStateChanged", vec![]);
-        }
-    }
-}
-
 /// Commits staged ControlState values (under Workspace) and watches bound
 /// controller buttons.
 pub fn step(lua: &Lua) -> mlua::Result<()> {
@@ -674,4 +573,10 @@ mod tests {
         list.update(&d);
         assert!(list.boards.is_empty());
     }
+}
+
+pub(super) fn clear_doc(doc_id: u64) {
+    STATES.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    BOARDS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    BUTTONS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
 }

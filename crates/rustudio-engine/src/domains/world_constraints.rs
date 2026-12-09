@@ -42,39 +42,11 @@ use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
-#[derive(Clone)]
-enum SensorVal {
-    Num(f32),
-    Bool(bool),
-    Vec3(Vec3),
-    CFrame(Xform),
-    Part(Option<Ref>),
-}
-
-fn sensor_val_eq(a: &SensorVal, b: &SensorVal) -> bool {
-    match (a, b) {
-        (SensorVal::Num(x), SensorVal::Num(y)) => (x - y).abs() < 1e-6,
-        (SensorVal::Bool(x), SensorVal::Bool(y)) => x == y,
-        (SensorVal::Vec3(x), SensorVal::Vec3(y)) => (*x - *y).length_squared() < 1e-10,
-        (SensorVal::CFrame(x), SensorVal::CFrame(y)) => {
-            (x.pos - y.pos).length_squared() < 1e-10 && x.rot.abs_diff_eq(y.rot, 1e-5)
-        }
-        (SensorVal::Part(x), SensorVal::Part(y)) => x == y,
-        _ => false,
-    }
-}
-
-fn readings_eq(a: &[(String, SensorVal)], b: &[(String, SensorVal)]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|((ka, va), (kb, vb))| ka == kb && sensor_val_eq(va, vb))
-}
-
 thread_local! {
     /// (document id) → (tree revision seen, constraints simulated last step).
     static SEEN: RefCell<HashMap<u64, (u64, HashSet<Ref>)>> = RefCell::new(HashMap::new());
     /// Manual sensors' last Sense() readings.
-    static SENSED: RefCell<HashMap<Ref, Vec<(String, SensorVal)>>> = RefCell::new(HashMap::new());
-    /// Automatic (UpdateType = OnRead) ControllerPartSensor / BuoyancySensor last published state.
-    static LAST_AUTO_SENSOR: RefCell<HashMap<(u64, Ref), rustudio_physics::physics::live::SensorOut>> = RefCell::new(HashMap::new());
+    static SENSED: RefCell<HashMap<Ref, Vec<(String, Vec3)>>> = RefCell::new(HashMap::new());
 }
 
 fn one_attachment(d: &Document, r: Ref, class: &str) -> bool {
@@ -93,10 +65,10 @@ fn could_act(d: &Document, r: Ref, class: &str) -> bool {
     if !on || !in_workspace(d, r) {
         return false;
     }
-    let ends: Vec<Option<Ref>> = if class == "WeldConstraint" {
+    let ends: Vec<Option<Ref>> = if class == "WeldConstraint" || class == "NoCollisionConstraint" {
         vec![refp(d, r, "Part0"), refp(d, r, "Part1")]
     } else {
-        let p = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
+        let p = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent()).filter(|p| is_part(d, *p));
         if one_attachment(d, r, class) {
             vec![p("Attachment0")]
         } else {
@@ -116,13 +88,6 @@ fn active(lua: &Lua, r: Ref, class: &str) -> mlua::Result<bool> {
     let d = w.d();
     if !could_act(d, r, class) {
         return Ok(false);
-    }
-    if w.mode == RunMode::Edit {
-        // Studio Section 4 oracle: in Edit mode, rigid constraints are Active
-        // immediately while non-rigid mechanical/mover constraints remain false.
-        let rigid_in_edit = matches!(class, "WeldConstraint" | "RigidConstraint")
-            || (class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false));
-        return Ok(rigid_in_edit);
     }
     Ok(SEEN.with(|s| {
         let mut s = s.borrow_mut();
@@ -211,87 +176,11 @@ fn air_density(d: &Document, y: f32) -> f32 {
 
 fn sensor_part(d: &Document, r: Ref) -> Option<Ref> {
     let p = d.dom.get_by_ref(r)?.parent();
-    if is_part(d, p) {
-        return Some(p);
-    }
-    if d.class_of(p).is_some_and(|c| c == "ControllerManager") {
-        return refp(d, p, "RootPart").filter(|rp| is_part(d, *rp));
-    }
-    None
+    is_part(d, p).then_some(p)
 }
 
-fn dom_part_sensor_raycast(d: &Document, sensor: Ref, host: Ref) -> (Option<Ref>, Xform, Vec3) {
-    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-    let (Some(ws), Some(pxf)) = (d.workspace(), xf(d, host, "CFrame")) else {
-        return (None, ident, Vec3::ZERO);
-    };
-    let dist = f32p(d, sensor, "SearchDistance", 2.0).max(0.0);
-    if dist <= 1e-5 {
-        return (None, ident, Vec3::ZERO);
-    }
-    let ladder = rustudio_render::scene::enum_u32(d.prop(sensor, "SensorMode")) == Some(1);
-    let dir = if ladder {
-        let f = -pxf.rot.z_axis;
-        Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::NEG_Z)
-    } else {
-        Vec3::NEG_Y
-    };
-    let mut char_model = None;
-    let mut cur = d.dom.get_by_ref(host).map(|i| i.parent());
-    while let Some(p) = cur.filter(|p| p.is_some() && *p != ws) {
-        if d.class_of(p).as_deref() == Some("Model")
-            && d.dom.get_by_ref(p).is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|c| d.class_of(*c).as_deref() == Some("Humanoid"))
-            })
-        {
-            char_model = Some(p);
-            break;
-        }
-        cur = d.dom.get_by_ref(p).map(|i| i.parent());
-    }
-    let ray = rustudio_core::math::Ray { origin: pxf.pos, dir };
-    let mut best: Option<(f32, Ref, Xform, Vec3)> = None;
-    for i in d.dom.descendants_of(ws) {
-        let q = i.referent();
-        if q == host || !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
-            continue;
-        }
-        if char_model.is_some_and(|m| d.is_ancestor(m, q)) {
-            continue;
-        }
-        if !boolp(d, q, "CanCollide", true) {
-            continue;
-        }
-        let (Some(qx), Some(qsz)) = (xf(d, q, "CFrame"), v3p(d, q, "Size")) else { continue };
-        if let Some(t) = ray.hit_obb(&qx, qsz).filter(|&t| t > 1e-5 && t <= dist) {
-            if best.is_none_or(|(bt, ..)| t < bt) {
-                best = Some((t, q, qx, qsz));
-            }
-        }
-    }
-    let Some((t, hit_part, hx, hsz)) = best else {
-        return (None, ident, Vec3::ZERO);
-    };
-    let hit_pos = ray.at(t);
-    let hs = (hsz * 0.5).max(Vec3::splat(1e-4));
-    let l = hx.rot.transpose() * (hit_pos - hx.pos) / hs;
-    let a = l.abs();
-    let n = if a.x >= a.y && a.x >= a.z {
-        hx.rot.x_axis * l.x.signum()
-    } else if a.y >= a.z {
-        hx.rot.y_axis * l.y.signum()
-    } else {
-        hx.rot.z_axis * l.z.signum()
-    }
-    .normalize_or(Vec3::Y);
-    let hf = rustudio_physics::controller::hit_frame_from_normal(hit_pos, n, pxf.rot);
-    (Some(hit_part), hf, n)
-}
-
-/// The sensor's readings now: (name, typed value).
-fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, SensorVal)>> {
+/// The sensor's readings now: (name, value) — floats as Vec3.x.
+fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Vec3)>> {
     let w = world(lua)?;
     let d = w.d();
     let part = sensor_part(d, r);
@@ -302,8 +191,8 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
             let wind = d.workspace().and_then(|ws| v3p(d, ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
             let rel = if part.is_some() { wind * wind_scale(pos.y) - vel } else { Vec3::ZERO };
             vec![
-                ("AirDensity".into(), SensorVal::Num(if part.is_some() { air_density(d, pos.y) } else { 0.0 })),
-                ("RelativeWindVelocity".into(), SensorVal::Vec3(rel)),
+                ("AirDensity".into(), Vec3::new(if part.is_some() { air_density(d, pos.y) } else { 0.0 }, 0.0, 0.0)),
+                ("RelativeWindVelocity".into(), rel),
             ]
         }
         "FluidForceSensor" => {
@@ -319,11 +208,7 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
                 }
                 _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
             };
-            vec![
-                ("Force".into(), SensorVal::Vec3(f)),
-                ("Torque".into(), SensorVal::Vec3(t)),
-                ("CenterOfPressure".into(), SensorVal::Vec3(c)),
-            ]
+            vec![("Force".into(), f), ("Torque".into(), t), ("CenterOfPressure".into(), c)]
         }
         "PhysicsActivitySensor" => {
             let p = v3p(d, r, "Position").unwrap_or(Vec3::ZERO);
@@ -332,37 +217,7 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
                 v.length_squared() > 1e-6
                     && xf(d, *q, "CFrame").is_some_and(|x| (x.pos - p).abs().cmple(h).all())
             });
-            vec![("Active".into(), SensorVal::Bool(busy))]
-        }
-        "ControllerPartSensor" => {
-            let live = rustudio_physics::physics::live::with_stats(d.id, |s| s.sensors.get(&r).copied()).flatten();
-            let (sensed_part, hit_frame, hit_normal) = match live {
-                Some(rustudio_physics::physics::live::SensorOut::Part { sensed_part, hit_frame, hit_normal }) => {
-                    (sensed_part.filter(|p| d.exists(*p)), hit_frame, hit_normal)
-                }
-                _ => match part {
-                    Some(host) => dom_part_sensor_raycast(d, r, host),
-                    None => (None, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, Vec3::ZERO),
-                },
-            };
-            vec![
-                ("SensedPart".into(), SensorVal::Part(sensed_part)),
-                ("HitFrame".into(), SensorVal::CFrame(hit_frame)),
-                ("HitNormal".into(), SensorVal::Vec3(hit_normal)),
-            ]
-        }
-        "BuoyancySensor" => {
-            let live = rustudio_physics::physics::live::with_stats(d.id, |s| s.sensors.get(&r).copied()).flatten();
-            let (touching, submerged) = match live {
-                Some(rustudio_physics::physics::live::SensorOut::Buoyancy { touching_surface, fully_submerged }) => {
-                    (touching_surface, fully_submerged)
-                }
-                _ => (false, false),
-            };
-            vec![
-                ("TouchingSurface".into(), SensorVal::Bool(touching)),
-                ("FullySubmerged".into(), SensorVal::Bool(submerged)),
-            ]
+            vec![("Active".into(), Vec3::new(f32::from(u8::from(busy)), 0.0, 0.0))]
         }
         _ => Vec::new(),
     })
@@ -402,19 +257,11 @@ fn sensor_value(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     } else {
         read_sensor(lua, r, class)?
     };
-    let found = readings.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    Ok(Some(match (key, found) {
-        (_, Some(SensorVal::Num(n))) => Value::Number(*n as f64),
-        (_, Some(SensorVal::Bool(b))) => Value::Boolean(*b),
-        (_, Some(SensorVal::Vec3(v))) => vec3(lua, *v)?,
-        (_, Some(SensorVal::CFrame(x))) => cframe(lua, *x)?,
-        (_, Some(SensorVal::Part(Some(p)))) => inst_value(lua, *p)?,
-        (_, Some(SensorVal::Part(None))) => Value::Nil,
-        ("AirDensity", None) => Value::Number(0.0),
-        ("Active" | "TouchingSurface" | "FullySubmerged", None) => Value::Boolean(false),
-        ("SensedPart", None) => Value::Nil,
-        ("HitFrame", None) => cframe(lua, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })?,
-        (_, None) => vec3(lua, Vec3::ZERO)?,
+    let v = readings.iter().find(|(k, _)| k == key).map(|(_, v)| *v).unwrap_or(Vec3::ZERO);
+    Ok(Some(match key {
+        "AirDensity" => Value::Number(v.x as f64),
+        "Active" => Value::Boolean(v.x > 0.5),
+        _ => vec3(lua, v)?,
     }))
 }
 
@@ -448,12 +295,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "SetAxis" | "SetSecondaryAxis" if doc::is_a(class, "Attachment") => (|| {
             let v = vec3_arg(args, 1)?;
-            let cur = xf(world(lua)?.d(), this, "CFrame")
-                .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-            let new = if name == "SetAxis" { with_axis(cur.rot, v) } else { with_secondary(cur.rot, v) };
+            let old = xf(world(lua)?.d(), this, "CFrame").map(|x| x.rot).unwrap_or(Mat3::IDENTITY);
+            let new = if name == "SetAxis" { with_axis(old, v) } else { with_secondary(old, v) };
             if let Some(rot) = new {
-                let key = if name == "SetAxis" { "Axis" } else { "SecondaryAxis" };
-                store_attachment_cframe(lua, this, key, Xform { pos: cur.pos, rot })?;
+                set_rot(lua, this, rot)?;
             }
             none()
         })(),
@@ -471,7 +316,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "Sense" if doc::is_a(class, "SensorBase") => (|| {
             let now = read_sensor(lua, this, class)?;
             let old = SENSED.with(|s| s.borrow_mut().insert(this, now.clone()));
-            if !old.as_deref().is_some_and(|prev| readings_eq(prev, &now)) {
+            if old.as_ref() != Some(&now) {
                 world(lua)?.fire(this, "OnSensorOutputChanged", vec![]);
             }
             none()
@@ -495,11 +340,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
-    // NoCollisionConstraint has no Active property in Studio (Section 4 oracle).
-    if class == "NoCollisionConstraint" && key == "Active" {
-        let full = world(lua)?.full_name(r);
-        return Err(rt_err(format!("Active is not a valid member of NoCollisionConstraint \"{full}\"")));
-    }
     // WeldConstraint isn't a Constraint, but its Active works the same way
     // (Studio: false until simulated, false with both parts anchored).
     if class == "WeldConstraint" && key == "Active" {
@@ -566,8 +406,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             ("AtmosphereSensor", "AirDensity" | "RelativeWindVelocity")
                 | ("FluidForceSensor", "Force" | "Torque" | "CenterOfPressure")
                 | ("PhysicsActivitySensor", "Active")
-                | ("ControllerPartSensor", "SensedPart" | "HitFrame" | "HitNormal")
-                | ("BuoyancySensor", "TouchingSurface" | "FullySubmerged")
         );
         if ours {
             return sensor_value(lua, r, class, key);
@@ -658,40 +496,20 @@ pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             }
         }
     }
-    let sensor_changes: Vec<Ref> = {
-        let live_sensors: Vec<(Ref, rustudio_physics::physics::live::SensorOut)> =
-            rustudio_physics::physics::live::with_stats(doc_id, |s| {
-                s.sensors.iter().map(|(&r, &v)| (r, v)).collect()
-            })
-            .unwrap_or_default();
-        if live_sensors.is_empty() {
-            Vec::new()
-        } else {
-            let w = world(lua)?;
-            let d = w.d();
-            let mut fired = Vec::new();
-            LAST_AUTO_SENSOR.with(|map| {
-                let mut map = map.borrow_mut();
-                for (r, out) in live_sensors {
-                    if !d.exists(r) || rustudio_render::scene::enum_u32(d.prop(r, "UpdateType")) == Some(1) {
-                        continue;
-                    }
-                    let prev = map.insert((doc_id, r), out);
-                    if prev.is_some_and(|p| p != out) {
-                        fired.push(r);
-                    }
-                }
-            });
-            fired
-        }
-    };
-    if !sensor_changes.is_empty() {
-        let mut w = world(lua)?;
-        for r in sensor_changes {
-            if w.d().exists(r) {
-                w.fire(r, "OnSensorOutputChanged", vec![]);
-            }
-        }
-    }
+    let _ = doc_id;
     Ok(())
+}
+
+pub(super) fn clear_doc(doc_id: u64) {
+    SEEN.with(|m| {
+        let mut m = m.borrow_mut();
+        m.remove(&doc_id);
+        if m.is_empty() {
+            SENSED.with(|s| {
+                let mut s = s.borrow_mut();
+                s.clear();
+                s.shrink_to_fit();
+            });
+        }
+    });
 }

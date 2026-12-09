@@ -63,43 +63,29 @@ pub struct Permissions {
 /// `https://Api.Example.com/x` → `api.example.com`, `http://localhost:8000/a` → `localhost:8000`.
 pub fn domain_of(url: &str) -> String {
     let s = url.trim();
-    let s = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
-    let s = s.split(['/', '?', '#']).next().unwrap_or("");
-    let s = s.rsplit_once('@').map(|(_, h)| h).unwrap_or(s);
-    s.to_ascii_lowercase()
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (Some(sc.to_ascii_lowercase()), r),
+        None => (None, s),
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = host_port.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_port).to_ascii_lowercase();
+    match scheme.as_deref() {
+        Some("https" | "wss") => host_port.strip_suffix(":443").unwrap_or(&host_port).to_string(),
+        Some("http" | "ws") => host_port.strip_suffix(":80").unwrap_or(&host_port).to_string(),
+        _ => host_port,
+    }
 }
 
 impl Permissions {
     pub fn load(file: PathBuf) -> Permissions {
-        #[cfg(target_arch = "wasm32")]
-        let plugins = {
-            let key = format!("rustudio.plugin_perms.v1.{}", super::web_fs::norm(&file));
-            super::web_fs::local_storage_get(&key)
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        };
-        #[cfg(not(target_arch = "wasm32"))]
         let plugins = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Permissions { file: Some(file), plugins, prompts: Vec::new() }
     }
 
     fn save(&self) {
         if let Some(f) = &self.file {
-            #[cfg(target_arch = "wasm32")]
-            {
-                let key = format!("rustudio.plugin_perms.v1.{}", super::web_fs::norm(f));
-                if let Ok(s) = serde_json::to_string(&self.plugins) {
-                    let _ = super::web_fs::local_storage_set(&key, &s);
-                }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if let Some(d) = f.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                if let Ok(b) = serde_json::to_vec_pretty(&self.plugins) {
-                    let _ = std::fs::write(f, b);
-                }
+            if let Ok(b) = serde_json::to_vec_pretty(&self.plugins) {
+                let _ = super::atomic_write(f, &b);
             }
         }
     }
@@ -254,6 +240,9 @@ mod tests {
         assert_eq!(domain_of("127.0.0.1:8791"), "127.0.0.1:8791");
         assert_eq!(domain_of("example.com"), "example.com");
         assert_eq!(domain_of("http://user@host.io/p"), "host.io");
+        assert_eq!(domain_of("https://Api.Revix.Tech:443/v1/login"), "api.revix.tech");
+        assert_eq!(domain_of("http://example.com:80/api"), "example.com");
+        assert_eq!(domain_of("https://example.com:8443/api"), "example.com:8443");
     }
 
     #[test]

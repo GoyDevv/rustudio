@@ -26,8 +26,7 @@
 //!   part, C0 / C1 at the moved face's centre);
 //! - one undo step per drag (joints included).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
 
 use egui::{Pos2, Rect};
 use glam::{Mat3, Vec3};
@@ -36,161 +35,7 @@ use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
 use rustudio_core::math::{Ray, Xform};
-use rustudio_physics::ik::IkDragger;
 use rustudio_render::render::MeshKind;
-
-/// Shared handle to an active Studio IK solver session (`rustudio_physics::ik::IkDragger`),
-/// allowing `PartDrag` / `GizmoDrag` to stay `Clone + Debug`.
-#[derive(Clone)]
-pub struct IkSession(pub Arc<Mutex<IkDragger>>);
-
-impl std::fmt::Debug for IkSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IkSession(..)")
-    }
-}
-
-impl IkSession {
-    pub fn new(ik: IkDragger) -> Self {
-        Self(Arc::new(Mutex::new(ik)))
-    }
-}
-
-/// Visual classification of a face highlighted by Join Surfaces (`Colors.*Joint`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JointVisualKind {
-    /// White (`Weld` / `Snap` / `Glue`).
-    Weld,
-    /// Blue (`Rotate` / `RotateV` / `RotateP`).
-    Rotating,
-    /// Red (invalid joint: Ball/Sphere, Cylinder curved side, or Humanoid ancestor).
-    Invalid,
-}
-
-/// One highlighted face polygon during a drag with Join Surfaces enabled.
-#[derive(Clone, Debug)]
-pub struct JointHighlight {
-    pub verts: Vec<Vec3>,
-    pub kind: JointVisualKind,
-}
-
-/// One pending surface joint to create on drag release.
-#[derive(Clone, Debug)]
-pub struct PendingJoint {
-    pub class: &'static str,
-    pub parent: Ref,
-    pub p0: Ref,
-    pub p1: Ref,
-    pub c0: Xform,
-    pub c1: Xform,
-}
-
-/// Result of `Editor::compute_joint_preview` (Studio `JointPairs.new`).
-#[derive(Clone, Debug, Default)]
-pub struct JointPreview {
-    pub pending: Vec<PendingJoint>,
-    pub highlights: Vec<JointHighlight>,
-}
-
-/// Saved outsider `Motor6D` state so Geometric/Scale drags preserve it and fix up C0/C1 on commit.
-#[derive(Clone, Debug)]
-pub struct Motor6dFixup {
-    pub joint: Ref,
-    /// True if `Part0` was dragged (update `C0`), false if `Part1` was dragged (update `C1`).
-    pub part0_dragged: bool,
-    pub dragged_part: Ref,
-    pub orig_part_cf: Xform,
-    pub orig_joint_c: Xform,
-    pub orig_prop: Variant,
-}
-
-/// Outsider joints prepared at drag start (`PartMover._prepareJoints`).
-#[derive(Clone, Debug, Default)]
-pub struct PreparedDragJoints {
-    /// Outsider `JointInstance`s temporarily moved to document limbo on Geometric/Scale drag start.
-    pub broken: Vec<(Ref, Ref)>,
-    /// Outsider `Motor6D`s kept alive and fixed up on commit.
-    pub motor6ds: Vec<Motor6dFixup>,
-    /// Pairs already rigidly connected (e.g. `WeldConstraint`, `Motor6D`, or Physical-mode joints)
-    /// so Join Surfaces does not create duplicate welds.
-    pub already_connected: HashSet<(Ref, Ref)>,
-}
-
-/// One available soft-snap stop along a Move or Scale handle axis (`getSoftSnaps`).
-#[derive(Clone, Copy, Debug)]
-pub struct AxisSoftSnap {
-    pub distance: f32,
-    pub point: Vec3,
-}
-
-/// Studio `SoftSnapper` state for Move and Scale handles.
-#[derive(Clone, Debug, Default)]
-pub struct SoftSnapper {
-    pub snaps: Vec<AxisSoftSnap>,
-    pub active: Option<usize>,
-}
-
-impl SoftSnapper {
-    pub fn clear(&mut self) {
-        self.snaps.clear();
-        self.active = None;
-    }
-
-    /// Studio `SoftSnapper.updateCurrentSnap(raw_delta, grid_snap_delta)`:
-    /// returns the snapped axis distance if a soft snap is within threshold and beats grid snap.
-    pub fn update_current_snap(
-        &mut self,
-        raw_delta: f32,
-        grid_snap_delta: Option<f32>,
-        grid_size: Option<f32>,
-        cam_pos: Vec3,
-        cam_fwd: Vec3,
-        fov_deg: f32,
-    ) -> Option<f32> {
-        if self.snaps.is_empty() {
-            self.active = None;
-            return None;
-        }
-        let (best_idx, best_err) = self
-            .snaps
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, (s.distance - raw_delta).abs()))
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        let snap = self.snaps[best_idx];
-        let margin_factor = crate::studio_settings::studio(
-            "DraggerSoftSnapMarginFactor",
-            rustudio_core::mech::SOFT_SNAP_MARGIN as f64,
-        ) as f32;
-        if margin_factor <= 0.0 {
-            self.active = None;
-            return None;
-        }
-        let threshold = if let Some(g) = grid_size.filter(|&g| g > 0.0) {
-            0.5 * g * margin_factor
-        } else {
-            0.4 * handle_scale_at(snap.point, cam_pos, cam_fwd, fov_deg) * margin_factor
-        };
-        if best_err > threshold {
-            self.active = None;
-            return None;
-        }
-        if let Some(gd) = grid_snap_delta {
-            if best_err >= gd + 0.01 {
-                self.active = None;
-                return None;
-            }
-        }
-        self.active = Some(best_idx);
-        Some(snap.distance)
-    }
-}
-
-/// Studio's `DraggerContext:getHandleScale(point)`: world units per handle scale unit at `point`.
-pub(crate) fn handle_scale_at(point: Vec3, cam_pos: Vec3, cam_fwd: Vec3, fov_deg: f32) -> f32 {
-    let depth = (point - cam_pos).dot(cam_fwd).max(0.1);
-    0.05 * depth * fov_deg.to_radians().sin().max(0.05)
-}
 
 #[derive(Clone)]
 pub struct PartDrag {
@@ -213,25 +58,21 @@ pub struct PartDrag {
     /// (FreeformDragger._shouldAlignDraggedObjects).
     pub alt: bool,
     pub moved: bool,
-    /// Physical mode (DraggerMovementMode.Physical): Studio IK camera-plane drag.
-    physical: Option<PhysFreeDrag>,
-    /// Outsider joints broken / tracked at drag start (`PartMover._prepareJoints`).
-    prepared_joints: PreparedDragJoints,
-    /// Live Join Surfaces face highlights during drag.
-    pub joint_highlights: Vec<JointHighlight>,
-    /// Live Freeform Snap-to-Parts alignment guide segments (`TargetSoftSnapView`).
-    pub soft_snap_lines: Vec<(Vec3, Vec3)>,
-    /// Per-chunk cached solid terrain triangles for exact surface raycasts during the drag.
-    terrain_tris: HashMap<[i32; 3], Vec<[Vec3; 3]>>,
+    /// Physical mode (DraggerMovementMode.Physical): the camera-plane drag.
+    physical: Option<PhysDrag>,
 }
 
-/// FreeformDragger._updatePhysical: the grab point and Studio IK dragger session.
+/// FreeformDragger._updatePhysical: the grab point and the translation last
+/// applied (PartMover.moveToWithIk with the collision mode).
 #[derive(Clone, Debug)]
-struct PhysFreeDrag {
+struct PhysDrag {
     grab: Vec3,
-    ik: IkSession,
-    /// Cached original CFrames for any part that moves during IK (including pushed mechanisms).
-    originals: HashMap<Ref, Variant>,
+    /// Every part that moves: the selection and what is rigidly joined to it
+    /// (the mechanism IKMoveTo carries), with where it started.
+    parts: Vec<(Ref, Xform, Vec3, MeshKind, Variant)>,
+    /// Anchored: Studio's IK dragger can't move the assembly at all.
+    stuck: bool,
+    last: Vec3,
 }
 
 /// Half the extent of a box (rotation `xf.rot`, `size`) along unit `n`.
@@ -241,11 +82,9 @@ fn half_extent(xf: &Xform, size: Vec3, n: Vec3) -> f32 {
         .sum()
 }
 
-/// Studio's grid rounding (`math.floor(x / grid + 0.5) * grid`, evaluated in
-/// f64 to match Luau's double precision and avoid f32 tie-breaking drift).
+/// Studio's grid rounding (`math.floor(x / grid + 0.5) * grid`).
 fn round_grid(x: f32, grid: f32) -> f32 {
-    let g = grid as f64;
-    (((x as f64) / g + 0.5).floor() * g) as f32
+    (x / grid + 0.5).floor() * grid
 }
 
 // ------------------------------------------------------------ geometry
@@ -308,31 +147,6 @@ impl Solid {
             ];
             return Geometry { verts, edges, faces };
         }
-        if self.kind == MeshKind::CornerWedge {
-            // Studio getGeometry.txt CornerWedge tables (apex at +X, +Y, -Z).
-            let verts = vec![
-                v(1., 1., -1.),
-                v(1., -1., 1.),
-                v(1., -1., -1.),
-                v(-1., -1., 1.),
-                v(-1., -1., -1.),
-            ];
-            let edges = vec![(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (2, 4), (3, 4)];
-            let back_slope = (b * h.y + u * h.z).normalize_or(u);
-            let left_slope = (-r * h.y + u * h.x).normalize_or(u);
-            let f = |pt: usize, n: Vec3, d: Vec3, idx: &[usize], id: u8| GFace {
-                point: verts[pt], normal: n, dir: d,
-                verts: idx.iter().map(|i| verts[*i]).collect(), id,
-            };
-            let faces = vec![
-                f(0, r, b, &[0, 1, 2], 0),
-                f(0, -b, r, &[0, 2, 4], 5),
-                f(2, -u, r, &[3, 4, 2, 1], 4),
-                f(0, back_slope, r, &[0, 3, 1], 2),
-                f(0, left_slope, b, &[0, 4, 3], 3),
-            ];
-            return Geometry { verts, edges, faces };
-        }
         let verts = vec![
             v(1., 1., 1.), v(1., 1., -1.), v(-1., 1., 1.), v(-1., 1., -1.),
             v(1., -1., 1.), v(1., -1., -1.), v(-1., -1., 1.), v(-1., -1., -1.),
@@ -358,37 +172,16 @@ impl Solid {
     /// Where `ray` enters this solid: (distance, surface normal). A ray that
     /// starts inside doesn't hit (WorldRoot:Raycast).
     pub fn raycast(&self, ray: &Ray) -> Option<(f32, Vec3)> {
-        match self.kind {
-            MeshKind::Ball => {
-                return rustudio_physics::query_shapes::ray_part(
-                    &self.xf,
-                    self.size,
-                    rustudio_physics::query_shapes::BALL,
-                    ray.origin,
-                    ray.dir,
-                );
-            }
-            MeshKind::Cylinder => {
-                return rustudio_physics::query_shapes::ray_part(
-                    &self.xf,
-                    self.size,
-                    rustudio_physics::query_shapes::CYLINDER,
-                    ray.origin,
-                    ray.dir,
-                );
-            }
-            MeshKind::Wedge | MeshKind::CornerWedge => {}
-            _ => {
-                let t = ray.enter_obb(&self.xf, self.size)?;
-                let p = ray.at(t);
-                let local = self.xf.rot.transpose() * (p - self.xf.pos);
-                let half = self.size * 0.5;
-                let i = (0..3)
-                    .max_by(|a, b| (local[*a].abs() / half[*a].max(1e-6)).total_cmp(&(local[*b].abs() / half[*b].max(1e-6))))
-                    .unwrap_or(1);
-                let n = self.xf.rot.col(i) * local[i].signum();
-                return Some((t, n));
-            }
+        if self.kind != MeshKind::Wedge {
+            let t = ray.enter_obb(&self.xf, self.size)?;
+            let p = ray.at(t);
+            let local = self.xf.rot.transpose() * (p - self.xf.pos);
+            let half = self.size * 0.5;
+            let i = (0..3)
+                .max_by(|a, b| (local[*a].abs() / half[*a].max(1e-6)).total_cmp(&(local[*b].abs() / half[*b].max(1e-6))))
+                .unwrap_or(1);
+            let n = self.xf.rot.col(i) * local[i].signum();
+            return Some((t, n));
         }
         // Convex: clip the ray against every face plane.
         let g = self.geometry();
@@ -433,7 +226,7 @@ fn closest_basis(n: Vec3) -> (Vec3, Vec3) {
         z = if n.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
     }
     let z = z.normalize();
-    (n.cross(z), z)
+    (-best.0.cross(z), z)
 }
 
 /// DragHelper.getSurfaceMatrixForPrimitiveMesh: the surface frame of the
@@ -478,7 +271,7 @@ pub(crate) fn surface_matrix(g: &Geometry, hit: Vec3, n: Vec3) -> Xform {
         }
     }
     let (x, z) = closest_basis(n);
-    Xform { pos: n * hit.dot(n), rot: Mat3::from_cols(x, n, z) }
+    Xform { pos: hit, rot: Mat3::from_cols(x, n, z) }
 }
 
 /// The selection's box (SelectionInfo.getLocalBoundingBox): a basis frame,
@@ -652,22 +445,20 @@ fn soft_snap_interval(c: f32, hs: f32, t: f32, ht: f32) -> (f32, f32) {
     best
 }
 
-/// DragHelper.chooseBetterSnap: apply whichever of grid snap or soft snap
-/// moves less (grid on a tie within 0.01), returning `(snapped_val, used_soft)`.
-fn apply_snap_used(v: f32, grid: Option<f32>, soft: Option<f32>) -> (f32, bool) {
+/// DragHelper.chooseBetterSnap: the grid or the soft snap, whichever moves
+/// less (the grid on a tie within 0.01).
+fn better_snap(grid: Option<f32>, soft: Option<f32>) -> f32 {
     match (grid, soft) {
         (Some(g), Some(s)) => {
-            let r = round_grid(v, g);
-            let gd = r - v;
-            if (gd.abs() - s.abs()).abs() < 0.01 || gd.abs() < s.abs() {
-                (r, false)
+            if (g.abs() - s.abs()).abs() < 0.01 || g.abs() < s.abs() {
+                g
             } else {
-                (v + s, true)
+                s
             }
         }
-        (Some(g), None) => (round_grid(v, g), false),
-        (None, Some(s)) => (v + s, true),
-        (None, None) => (v, false),
+        (Some(g), None) => g,
+        (None, Some(s)) => s,
+        (None, None) => 0.0,
     }
 }
 
@@ -684,14 +475,6 @@ pub(crate) struct FreeDrag {
     pub last_target: Option<Xform>,
     /// Use Bounding Boxes: target parts are treated as their boxes.
     pub use_bbox: bool,
-}
-
-/// What a free-drag raycast hit: either a BasePart `Solid` or a generic surface
-/// (such as Workspace `Terrain`) with world point and unit normal.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DragHit {
-    Solid(Vec3, Vec3, Solid),
-    Surface(Vec3, Vec3),
 }
 
 impl FreeDrag {
@@ -721,37 +504,9 @@ impl FreeDrag {
     /// The surface under `ray`: the nearest hit (point, normal, solid), else
     /// the last surface's plane extended. None: nothing to drag onto.
     pub fn surface(&self, ray: &Ray, hit: Option<(Vec3, Vec3, Solid)>) -> Option<Surf> {
-        self.surface_hit(ray, hit.map(|(p, n, s)| DragHit::Solid(p, n, s)))
-    }
-
-    /// Generalized surface under `ray`: either a BasePart `Solid` or a generic
-    /// surface (Terrain), falling back to the last surface's plane extended.
-    pub fn surface_hit(&self, ray: &Ray, hit: Option<DragHit>) -> Option<Surf> {
-        match hit {
-            Some(DragHit::Solid(p, n, s)) => {
-                let (hit, m) = if self.use_bbox { surface_matrix_box(&s, p, n) } else { (p, surface_matrix(&s.geometry(), p, n)) };
-                // Studio DragHelper only soft-snaps against Polygon faces (not Ball or
-                // curved Cylinder sides when Use Bounding Boxes is off).
-                let is_polygon_target = self.use_bbox
-                    || match s.kind {
-                        MeshKind::Ball => false,
-                        MeshKind::Cylinder => s.xf.rot.col(0).dot(n).abs() > 0.99,
-                        _ => true,
-                    };
-                let tsize = is_polygon_target.then(|| size_in_surface(&s, &m));
-                return Some(Surf { hit, m, tsize });
-            }
-            Some(DragHit::Surface(p, n)) => {
-                let n = n.normalize_or_zero();
-                let n = if n.length_squared() > 1e-6 { n } else { Vec3::Y };
-                let (x, z) = closest_basis(n);
-                // Project the world origin onto the hit plane so `hit - m.pos`
-                // measures world coordinates along the surface axes and snaps
-                // cleanly to the grid (instead of `m.pos == p` giving 0).
-                let m = Xform { pos: n * p.dot(n), rot: Mat3::from_cols(x, n, z) };
-                return Some(Surf { hit: p, m, tsize: None });
-            }
-            None => {}
+        if let Some((p, n, s)) = hit {
+            let (hit, m) = if self.use_bbox { surface_matrix_box(&s, p, n) } else { (p, surface_matrix(&s.geometry(), p, n)) };
+            return Some(Surf { hit, m, tsize: Some(size_in_surface(&s, &m)) });
         }
         let m = self.last_target?;
         let up = m.rot.col(1);
@@ -774,12 +529,6 @@ impl FreeDrag {
     /// from where it started to rest on the surface under the mouse
     /// (`mainCFrame * basis⁻¹`).
     pub fn target(&mut self, surface: Surf, opts: DragOpts) -> Xform {
-        self.target_with_snaps(surface, opts).0
-    }
-
-    /// Same as [`Self::target`], also returning any active Freeform soft-snap
-    /// alignment segments in world space (`TargetSoftSnapView`).
-    pub fn target_with_snaps(&mut self, surface: Surf, opts: DragOpts) -> (Xform, Vec<(Vec3, Vec3)>) {
         let Surf { hit, m, tsize } = surface;
         self.last_target = Some(m);
         let b = self.bbox.basis;
@@ -790,52 +539,29 @@ impl FreeDrag {
             + rt.col(2).abs() * self.bbox.size.z;
         let l = m.rot.transpose() * (hit - m.pos);
         // computeDragSnapping: grid and soft snap offsets on X / Z.
+        let grid_d = |v: f32| opts.grid.map(|g| round_grid(v, g) - v);
         let (mut sx, mut sz) = (None, None);
-        let (mut line_x, mut line_z) = (0.0f32, 0.0f32);
-        let (mut target_cx, mut target_cz) = (0.0f32, 0.0f32);
-        let mut target_hs = glam::Vec2::ZERO;
         if let (Some((cpos, cfwd, fov)), Some(ts)) = (opts.soft, tsize) {
             let centre = l + rt * (self.bbox.offset - self.dragged);
             let thr = 0.02 * fov.to_radians().sin() * (hit - cpos).dot(cfwd) * crate::studio_settings::studio("DraggerSoftSnapMarginFactor", rustudio_core::mech::SOFT_SNAP_MARGIN as f64) as f32;
             let sgn = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-            target_cx = sgn(l.x) * 0.5 * ts.x;
-            target_cz = sgn(l.z) * 0.5 * ts.y;
-            target_hs = ts * 0.5;
-            let (dx, lx) = soft_snap_interval(centre.x, size.x * 0.5, target_cx, target_hs.x);
+            let (dx, _) = soft_snap_interval(centre.x, size.x * 0.5, sgn(l.x) * 0.5 * ts.x, ts.x * 0.5);
             if dx.abs() < thr {
                 sx = Some(-dx);
-                line_x = lx;
             }
-            let (dz, lz) = soft_snap_interval(centre.z, size.z * 0.5, target_cz, target_hs.y);
+            let (dz, _) = soft_snap_interval(centre.z, size.z * 0.5, sgn(l.z) * 0.5 * ts.y, ts.y * 0.5);
             if dz.abs() < thr {
                 sz = Some(-dz);
-                line_z = lz;
             }
         }
-        let (x, used_sx) = apply_snap_used(l.x, opts.grid, sx);
-        let (z, used_sz) = apply_snap_used(l.z, opts.grid, sz);
-        let mut snap_lines = Vec::new();
-        if used_sx || used_sz {
-            let final_centre = Vec3::new(x, 0.0, z) + rt * (self.bbox.offset - self.dragged);
-            let ax = m.rot.col(0);
-            let az = m.rot.col(2);
-            if used_sx {
-                let z0 = (target_cz - target_hs.y).min(final_centre.z - size.z * 0.5);
-                let z1 = (target_cz + target_hs.y).max(final_centre.z + size.z * 0.5);
-                snap_lines.push((m.pos + ax * line_x + az * z0, m.pos + ax * line_x + az * z1));
-            }
-            if used_sz {
-                let x0 = (target_cx - target_hs.x).min(final_centre.x - size.x * 0.5);
-                let x1 = (target_cx + target_hs.x).max(final_centre.x + size.x * 0.5);
-                snap_lines.push((m.pos + ax * x0 + az * line_z, m.pos + ax * x1 + az * line_z));
-            }
-        }
+        let x = l.x + better_snap(grid_d(l.x), sx);
+        let z = l.z + better_snap(grid_d(l.z), sz);
         let base = m.pos + m.rot.col(0) * x + m.rot.col(2) * z;
         let lift = 0.5 * size.y - (rt * (self.bbox.offset - self.dragged)).y;
         let rot = round_rotation_if_exact(m.rot * rt);
         let pos = base + m.rot.col(1) * lift - rot * self.dragged;
         let trot = rot * b.rot.transpose();
-        (Xform { pos: pos - trot * b.pos, rot: trot }, snap_lines)
+        Xform { pos: pos - trot * b.pos, rot: trot }
     }
 
     /// DragHelper.updateTiltRotateNew: a quarter turn about the axis of the
@@ -918,28 +644,13 @@ fn edges_intersect(a: &[Vec3], b: &[Vec3]) -> bool {
     })
 }
 
-/// Touch result between two solids: either valid joint frames `(c0, c1, fa_id, fb_id)`
-/// plus the moved face polygon, or invalid (Ball/Sphere, Cylinder curved side) with
-/// the moved face polygon for red highlight rendering (`Colors.InvalidJoint`).
-enum FaceTouch {
-    Valid { c0: Xform, c1: Xform, fa_id: u8, fb_id: u8, verts: Vec<Vec3> },
-    Invalid { verts: Vec<Vec3> },
-}
-
 /// JointPairs.tryToCreateJointPair: the first pair of faces that touch
 /// (opposite normals within 0.999, planes within 0.05, overlapping); the
 /// joint frame is the moved face's centre, X along its edge direction and Z
 /// along its normal. Returns (C0, C1) for a Weld from `moved` to `other`;
-/// None when no face pair touches or the shapes can't be joined (balls
-/// never join; cylinders only on their flat ends).
+/// None when no face pair touches or the shapes can't be joined (cylinders
+/// only on their flat ends).
 pub(crate) fn joint_between(moved: &Solid, other: &Solid) -> Option<(Xform, Xform)> {
-    match touch_between_faces(moved, other) {
-        Some(FaceTouch::Valid { c0, c1, .. }) => Some((c0, c1)),
-        _ => None,
-    }
-}
-
-fn touch_between_faces(moved: &Solid, other: &Solid) -> Option<FaceTouch> {
     let (ga, gb) = (moved.geometry(), other.geometry());
     for fa in &ga.faces {
         for fb in &gb.faces {
@@ -952,21 +663,15 @@ fn touch_between_faces(moved: &Solid, other: &Solid) -> Option<FaceTouch> {
             if !touching {
                 continue;
             }
-            // Studio JointPairs: Spheres/Balls cannot form surface joints; Cylinders
-            // can only join on their flat Right (0) and Left (3) cap faces.
-            let can_join = |s: &Solid, f: &GFace| match s.kind {
-                MeshKind::Ball => false,
-                MeshKind::Cylinder => f.id == 0 || f.id == 3,
-                _ => true,
-            };
-            if !can_join(moved, fa) || !can_join(other, fb) {
-                return Some(FaceTouch::Invalid { verts: fa.verts.clone() });
+            let ends = |s: &Solid, f: &GFace| s.kind != MeshKind::Cylinder || f.id == 0 || f.id == 3;
+            if !ends(moved, fa) || !ends(other, fb) {
+                return None;
             }
             let c = fa.verts.iter().copied().sum::<Vec3>() / fa.verts.len() as f32;
             let frame = Xform { pos: c, rot: Mat3::from_cols(fa.dir, fa.normal.cross(fa.dir), fa.normal) };
             let c0 = moved.xf.inverse().mul(&frame);
             let c1 = other.xf.inverse().mul(&frame);
-            return Some(FaceTouch::Valid { c0, c1, fa_id: fa.id, fb_id: fb.id, verts: fa.verts.clone() });
+            return Some((c0, c1));
         }
     }
     None
@@ -983,281 +688,35 @@ impl XformMul for Xform {
 
 // ------------------------------------------------------------- editor
 
-/// Smooth trilinear solid-terrain density at world point `p`, matching the
-/// `0.5 + 0.5 * o` solid field that `rustudio_core::terrain` meshes at ISO = 0.5.
-fn terrain_solid_density(v: &rustudio_core::terrain::Voxels, p: Vec3) -> f32 {
-    let f = p / rustudio_core::terrain::VOXEL - Vec3::splat(0.5);
-    let base = f.floor();
-    let t = f - base;
-    let (ix, iy, iz) = (base.x as i32, base.y as i32, base.z as i32);
-    let mut sum = 0.0f32;
-    for dz in 0..=1 {
-        let wz = if dz == 0 { 1.0 - t.z } else { t.z };
-        for dy in 0..=1 {
-            let wy = if dy == 0 { 1.0 - t.y } else { t.y };
-            for dx in 0..=1 {
-                let wx = if dx == 0 { 1.0 - t.x } else { t.x };
-                let (m, o) = v.get(ix + dx, iy + dy, iz + dz);
-                let d = if m != 0 && m != rustudio_core::terrain::WATER {
-                    0.5 + 0.5 * o
-                } else {
-                    0.0
-                };
-                sum += wx * wy * wz * d;
-            }
-        }
-    }
-    sum
-}
-
-/// Front-facing ray-triangle intersection (CCW outward winding from `terrain::chunk_triangles`).
-fn ray_terrain_tri(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3)> {
-    let e1 = t[1] - t[0];
-    let e2 = t[2] - t[0];
-    let p = d.cross(e2);
-    let det = e1.dot(p);
-    if det < 1e-8 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let s = o - t[0];
-    let u = s.dot(p) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = s.cross(e1);
-    let w = d.dot(q) * inv;
-    if w < 0.0 || u + w > 1.0 {
-        return None;
-    }
-    let dist = e2.dot(q) * inv;
-    if dist < 0.0 {
-        return None;
-    }
-    let n = e1.cross(e2).normalize_or_zero();
-    (n.length_squared() > 1e-6).then_some((dist, n))
-}
-
-/// Chunk keys whose terrain mesh can overlap world AABB `[lo, hi]`.
-fn terrain_chunk_keys_for_aabb(lo: Vec3, hi: Vec3) -> impl Iterator<Item = [i32; 3]> {
-    let chunk = rustudio_core::terrain::VOXEL * 32.0;
-    let pad = rustudio_core::terrain::VOXEL * 2.0;
-    let c0 = ((lo - Vec3::splat(pad)) / chunk).floor().as_ivec3();
-    let c1 = ((hi + Vec3::splat(pad)) / chunk).floor().as_ivec3();
-    (c0.z..=c1.z).flat_map(move |z| {
-        (c0.y..=c1.y).flat_map(move |y| (c0.x..=c1.x).map(move |x| [x, y, z]))
-    })
-}
-
-/// Exact raycast against the rendered solid terrain triangles (skipping water),
-/// meshing each touched chunk at most once into `cache`.
-fn ray_terrain_tris(
-    v: &rustudio_core::terrain::Voxels,
-    cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
-    ray: &Ray,
-    max_t: f32,
-) -> Option<(f32, Vec3, Vec3)> {
-    let dir = ray.dir.normalize_or_zero();
-    if dir.length_squared() < 1e-6 || max_t <= 0.0 {
-        return None;
-    }
-    let (vlo, vhi) = v.bounds()?;
-    let vox = rustudio_core::terrain::VOXEL;
-    let pad = vox * 2.0;
-    let lo = Vec3::new(vlo[0] as f32, vlo[1] as f32, vlo[2] as f32) * vox - Vec3::splat(pad);
-    let hi = Vec3::new((vhi[0] + 1) as f32, (vhi[1] + 1) as f32, (vhi[2] + 1) as f32) * vox + Vec3::splat(pad);
-
-    let (mut t0, mut t1) = (0.0f32, max_t);
-    for k in 0..3 {
-        if dir[k].abs() < 1e-9 {
-            if ray.origin[k] < lo[k] || ray.origin[k] > hi[k] {
-                return None;
-            }
-            continue;
-        }
-        let (a, b) = ((lo[k] - ray.origin[k]) / dir[k], (hi[k] - ray.origin[k]) / dir[k]);
-        t0 = t0.max(a.min(b));
-        t1 = t1.min(a.max(b));
-    }
-    if t0 > t1 {
-        return None;
-    }
-
-    let mut best: Option<(f32, Vec3)> = None;
-    let step = vox * 16.0;
-    let mut seen: HashSet<[i32; 3]> = HashSet::new();
-    let mut t = t0;
-    loop {
-        let seg_end = (t + step).min(t1);
-        let a = ray.origin + dir * t;
-        let b = ray.origin + dir * seg_end;
-        for key in terrain_chunk_keys_for_aabb(a.min(b), a.max(b)) {
-            if !seen.insert(key) || !v.chunk_near(key) {
-                continue;
-            }
-            let tris = cache.entry(key).or_insert_with(|| {
-                let verts = rustudio_core::terrain::chunk_triangles(v, key, &|_| false);
-                verts
-                    .chunks_exact(3)
-                    .map(|tri| [Vec3::from(tri[0].pos), Vec3::from(tri[1].pos), Vec3::from(tri[2].pos)])
-                    .collect()
-            });
-            for tri in tris.iter() {
-                if let Some((d, n)) = ray_terrain_tri(ray.origin, dir, tri) {
-                    if d >= t0 && d <= t1 && best.is_none_or(|(bt, _)| d < bt) {
-                        best = Some((d, n));
-                    }
-                }
-            }
-        }
-        if best.is_some_and(|(bt, _)| bt <= seg_end) || seg_end >= t1 {
-            break;
-        }
-        t = seg_end;
-    }
-    best.map(|(d, n)| (d, ray.origin + dir * d, n))
-}
-
-/// Raycast solid (non-water) terrain triangles up to `max_t`.
-pub(crate) fn ray_terrain_surface(
-    v: &rustudio_core::terrain::Voxels,
-    ray: &Ray,
-    max_t: f32,
-) -> Option<(f32, Vec3, Vec3)> {
-    let mut cache = HashMap::new();
-    ray_terrain_tris(v, &mut cache, ray, max_t)
-}
-
-/// Additional lift along outward terrain normal `n` so no bottom corner or edge
-/// midpoint of the dragged selection OBB sinks below curved/sloped terrain.
-fn terrain_surface_lift(
-    v: &rustudio_core::terrain::Voxels,
-    cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
-    moved_basis: &Xform,
-    offset: Vec3,
-    size: Vec3,
-    n: Vec3,
-) -> f32 {
-    let n = n.normalize_or_zero();
-    if n.length_squared() < 1e-6 {
-        return 0.0;
-    }
-    let center = moved_basis.apply(offset);
-    let half = size * 0.5;
-    let r = moved_basis.rot;
-    // Projected height of the selection OBB along `n`.
-    let proj_half = (r.col(0).dot(n)).abs() * half.x
-        + (r.col(1).dot(n)).abs() * half.y
-        + (r.col(2).dot(n)).abs() * half.z;
-    let probe_span = (proj_half * 2.0 + 0.5).max(1.0);
-    // Find the lowest local face along `-n` and probe its 4 corners, 4 edge midpoints, and center.
-    let (x_ax, z_ax) = closest_basis(n);
-    let rx = (r.col(0).dot(x_ax)).abs() * half.x
-        + (r.col(1).dot(x_ax)).abs() * half.y
-        + (r.col(2).dot(x_ax)).abs() * half.z;
-    let rz = (r.col(0).dot(z_ax)).abs() * half.x
-        + (r.col(1).dot(z_ax)).abs() * half.y
-        + (r.col(2).dot(z_ax)).abs() * half.z;
-
-    let mut max_lift = 0.0f32;
-    for sx in [-1.0f32, 0.0, 1.0] {
-        for sz in [-1.0f32, 0.0, 1.0] {
-            // Lowest point of the OBB at this footprint offset.
-            let bot = center - n * proj_half + x_ax * (sx * rx) + z_ax * (sz * rz);
-            let probe_ray = Ray { origin: bot + n * probe_span, dir: -n };
-            if let Some((d, _, _)) = ray_terrain_tris(v, cache, &probe_ray, probe_span) {
-                let pen = probe_span - d;
-                if pen > max_lift {
-                    max_lift = pen;
-                }
-            }
-        }
-    }
-    max_lift
-}
-
-/// Whether an OBB (`xf`, `size`) penetrates solid terrain (solid field >= 0.5)
-/// by more than `tol`.
-fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Vec3, tol: f32) -> bool {
-    let half = (size * 0.5 - Vec3::splat(tol)).max(Vec3::ZERO);
-    let r = xf.rot;
-    let world_half = r.col(0).abs() * half.x + r.col(1).abs() * half.y + r.col(2).abs() * half.z;
-    let lo = ((xf.pos - world_half) / rustudio_core::terrain::VOXEL).floor() - Vec3::ONE;
-    let hi = ((xf.pos + world_half) / rustudio_core::terrain::VOXEL).ceil() + Vec3::ONE;
-    // Cap scan volume for huge parts to keep interactive dragging fast.
-    let span = hi - lo;
-    if span.x * span.y * span.z > 8_000.0 {
-        for sx in [-1.0f32, 0.0, 1.0] {
-            for sy in [-1.0f32, 0.0, 1.0] {
-                for sz in [-1.0f32, 0.0, 1.0] {
-                    let p = xf.apply(Vec3::new(sx * half.x, sy * half.y, sz * half.z));
-                    if terrain_solid_density(v, p) > 0.52 {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    let inv = r.transpose();
-    for iz in lo.z as i32..=hi.z as i32 {
-        for iy in lo.y as i32..=hi.y as i32 {
-            for ix in lo.x as i32..=hi.x as i32 {
-                let (m, o) = v.get(ix, iy, iz);
-                if m == 0 || m == rustudio_core::terrain::WATER || o <= 0.0 {
-                    continue;
-                }
-                let wp = Vec3::new(ix as f32 + 0.5, iy as f32 + 0.5, iz as f32 + 0.5) * rustudio_core::terrain::VOXEL;
-                let local = inv * (wp - xf.pos);
-                let closest = local.clamp(-half, half);
-                let world_pt = xf.apply(closest);
-                if terrain_solid_density(v, world_pt) > 0.52 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 impl Editor {
     pub(crate) fn solid_of(&self, sp: &rustudio_render::scene::ScenePart) -> Solid {
         Solid { xf: sp.xf, size: sp.size, kind: sp.draw.mesh }
     }
 
-    /// The nearest part or terrain surface under `ray` that the drag doesn't
-    /// carry (transparent parts count, CanQuery off doesn't).
-    fn drag_hit(
-        &self,
-        ray: &Ray,
-        carried: &HashSet<Ref>,
-        terrain_cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
-    ) -> Option<DragHit> {
-        let mut best: Option<(f32, DragHit)> = None;
-        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
+    /// The nearest part under `ray` that the drag doesn't carry (the
+    /// dragger's raycast: transparent parts count, CanQuery off doesn't).
+    fn drag_hit(&self, ray: &Ray, carried: &HashSet<Ref>) -> Option<(Vec3, Vec3, Solid)> {
+        let mut best: Option<(f32, Vec3, Solid)> = None;
+        for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
+            let oc = b.truncate() - ray.origin;
+            let along = oc.dot(ray.dir);
+            if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
+                continue;
+            }
             if carried.contains(&sp.r) {
-                return max_t;
-            }
-            let Some((t, n)) = self.ray_part(ray, sp) else { return max_t };
-            if t >= max_t {
-                return max_t;
-            }
-            if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
-                return max_t;
+                continue;
             }
             let solid = self.solid_of(sp);
-            best = Some((t, DragHit::Solid(ray.at(t), n, solid)));
-            t
-        });
-        if let Some((_, tr, vox)) = self.game.terrain_drawn.as_ref() {
-            if !matches!(self.game.doc.prop(*tr, "CanQuery"), Some(Variant::Bool(false))) {
-                let max_t = best.as_ref().map_or(2000.0, |(bt, _)| *bt);
-                if let Some((t, hit, n)) = ray_terrain_tris(vox, terrain_cache, ray, max_t) {
-                    best = Some((t, DragHit::Surface(hit, n)));
-                }
+            let Some((t, n)) = solid.raycast(ray) else { continue };
+            if best.as_ref().is_some_and(|(bt, _, _)| t >= *bt) {
+                continue;
             }
+            if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
+                continue;
+            }
+            best = Some((t, n, solid));
         }
-        best.map(|(_, h)| h)
+        best.map(|(t, n, s)| (ray.at(t), n, s))
     }
 
     fn drag_grid(&self) -> Option<f32> {
@@ -1287,26 +746,6 @@ impl Editor {
         })
     }
 
-    /// Returns true when `p` hits an unlocked part belonging to the current
-    /// selection (directly selected or inside a selected Model). Used by touch
-    /// mode so dragging a selected part free-drags it while locking camera
-    /// orbit, whereas dragging empty space or unselected parts orbits normally.
-    pub fn is_selected_draggable_at(&self, rect: Rect, p: Pos2) -> bool {
-        if !self.has_selected_parts() {
-            return false;
-        }
-        let Some(raw) = self.pick(rect, p, true) else {
-            return false;
-        };
-        if matches!(self.game.doc.prop(raw, "Locked"), Some(Variant::Bool(true))) {
-            return false;
-        }
-        let target = self.pick(rect, p, false).unwrap_or(raw);
-        self.game.doc.selection.contains(&raw)
-            || self.game.doc.selection.contains(&target)
-            || self.selected_parts().contains(&raw)
-    }
-
     /// Starts dragging the part under `p`; false when there is none (the
     /// caller starts a selection box instead).
     pub fn start_part_drag(&mut self, rect: Rect, p: Pos2, add: bool) -> bool {
@@ -1314,6 +753,9 @@ impl Editor {
             return false;
         };
         let target = self.pick(rect, p, false).unwrap_or(raw);
+        if self.ui.anim.anim_open && (self.is_active_rig_part(raw) || self.is_active_rig_part(target)) {
+            return false;
+        }
         if !self.game.doc.selection.contains(&target) {
             if add {
                 let mut sel = self.game.doc.selection.clone();
@@ -1328,9 +770,8 @@ impl Editor {
         };
         let clicked = self.solid_of(gp);
         let ray = self.game.cam.ray(rect, p);
-        let (t, n) = self
-            .ray_part(&ray, gp)
-            .or_else(|| clicked.raycast(&ray))
+        let (t, n) = clicked
+            .raycast(&ray)
             .or_else(|| ray.hit_obb(&clicked.xf, clicked.size).map(|t| (t, Vec3::Y)))
             .unwrap_or((0.0, Vec3::Y));
         let click = ray.at(t);
@@ -1364,12 +805,7 @@ impl Editor {
             surface_matrix(&clicked.geometry(), click, n)
         };
         let free = FreeDrag::begin(bbox, click, Some(face), self.drag_grid(), self.use_bounding_boxes);
-        let part_refs: Vec<Ref> = parts.iter().map(|(r, _)| *r).collect();
-        let prepared_joints = self.prepare_drag_joints(&part_refs, !self.physical_drag);
-        let bbox_center = free.bbox.basis.apply(free.bbox.offset);
-        let physical = self.physical_drag.then(|| {
-            self.phys_drag_begin(&parts, free.bbox.basis.apply(free.dragged), bbox_center)
-        });
+        let physical = self.physical_drag.then(|| self.phys_drag_begin(&parts, free.bbox.basis.apply(free.dragged)));
         let originals = parts.iter().filter_map(|(r, _)| Some((*r, self.game.doc.prop(*r, "CFrame")?))).collect();
         let carried = parts.iter().map(|(r, _)| *r).collect();
         self.part_drag = Some(PartDrag {
@@ -1386,10 +822,6 @@ impl Editor {
             alt: false,
             moved: false,
             physical,
-            prepared_joints,
-            joint_highlights: Vec::new(),
-            soft_snap_lines: Vec::new(),
-            terrain_tris: HashMap::new(),
         });
         true
     }
@@ -1407,47 +839,16 @@ impl Editor {
             }
             return;
         }
-        let carried = d.carried.clone();
+        let hit = self.drag_hit(&ray, &d.carried);
+        let opts = self.drag_opts(d.shift, d.alt);
         let mut free = d.free.clone();
-        let mut terrain_cache = self
-            .part_drag
-            .as_mut()
-            .map(|d| std::mem::take(&mut d.terrain_tris))
-            .unwrap_or_default();
-        let hit = self.drag_hit(&ray, &carried, &mut terrain_cache);
-        let opts = self.drag_opts(
-            self.part_drag.as_ref().is_some_and(|d| d.shift),
-            self.part_drag.as_ref().is_some_and(|d| d.alt),
-        );
-        let Some(surface) = free.surface_hit(&ray, hit) else {
+        let Some(surface) = free.surface(&ray, hit) else {
             if let Some(d) = self.part_drag.as_mut() {
-                d.terrain_tris = terrain_cache;
-                d.soft_snap_lines.clear();
                 d.last = Some((rect, p));
             }
             return;
         };
-        let surf_n = surface.m.rot.col(1);
-        let (mut t, soft_snap_lines) = free.target_with_snaps(surface, opts);
-        if matches!(hit, Some(DragHit::Surface(_, _))) {
-            if let Some((_, _, vox)) = self.game.terrain_drawn.as_ref() {
-                let moved_basis = t.mul(&free.bbox.basis);
-                let lift = terrain_surface_lift(
-                    vox,
-                    &mut terrain_cache,
-                    &moved_basis,
-                    free.bbox.offset,
-                    free.bbox.size,
-                    surf_n,
-                );
-                if lift > 1e-4 {
-                    t.pos += surf_n * lift;
-                }
-            }
-        }
-        let Some(d) = self.part_drag.as_ref() else {
-            return;
-        };
+        let t = free.target(surface, opts);
         let moves: Vec<(Ref, Xform)> = d
             .parts
             .iter()
@@ -1458,23 +859,15 @@ impl Editor {
             .zip(&d.parts)
             .any(|((_, a), (_, b))| (a.pos - b.pos).length() > 1e-4 || !a.rot.abs_diff_eq(b.rot, 1e-6));
         let pivots = d.pivots.clone();
-        let already = d.prepared_joints.already_connected.clone();
-        let part_refs: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
+        let part_refs: Vec<Ref> = moves.iter().map(|(r, _)| *r).collect();
+        self.snapshot_rest_pose_for_parts(&part_refs);
         apply_model_pivots(&mut self.game.doc, &pivots, t);
         for (r, xf) in moves {
             self.game.doc
                 .set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
         }
-        let joint_highlights = if self.join_surfaces {
-            self.compute_joint_preview(&part_refs, &already).highlights
-        } else {
-            Vec::new()
-        };
         if let Some(d) = self.part_drag.as_mut() {
             d.free = free;
-            d.terrain_tris = terrain_cache;
-            d.soft_snap_lines = soft_snap_lines;
-            d.joint_highlights = joint_highlights;
             d.last = Some((rect, p));
             d.moved |= moved;
         }
@@ -1490,26 +883,12 @@ impl Editor {
             return;
         }
         let Some((rect, p)) = d.last else { return };
-        let (shift, alt) = (d.shift, d.alt);
-        let carried = d.carried.clone();
-        let mut terrain_cache = self
-            .part_drag
-            .as_mut()
-            .map(|d| std::mem::take(&mut d.terrain_tris))
-            .unwrap_or_default();
         let ray = self.game.cam.ray(rect, p);
-        let hit = self.drag_hit(&ray, &carried, &mut terrain_cache);
-        let m = self
-            .part_drag
-            .as_ref()
-            .and_then(|d| d.free.surface_hit(&ray, hit))
-            .map(|s| s.m);
-        if let Some(d) = self.part_drag.as_mut() {
-            d.terrain_tris = terrain_cache;
-        }
+        let hit = self.drag_hit(&ray, &d.carried);
+        let m = d.free.surface(&ray, hit).map(|s| s.m);
         let axis = if tilt { Some(self.game.cam.right()) } else { m.map(|m| m.rot.col(1)) };
         let Some(axis) = axis else { return };
-        let align = self.drag_opts(shift, alt).align;
+        let align = self.drag_opts(d.shift, d.alt).align;
         if let Some(d) = self.part_drag.as_mut() {
             d.free.turn(axis, m, align);
             d.moved = true;
@@ -1540,19 +919,7 @@ impl Editor {
             let Variant::CFrame(cf) = self.game.doc.dom.get_by_ref(*r)?.properties.get(&ustr("CFrame"))? else { return None };
             Some((*r, Xform::from_cframe(cf)))
         }).collect());
-        d.prepared_joints = PreparedDragJoints::default();
-        d.joint_highlights.clear();
-        d.soft_snap_lines.clear();
         d.moved = false;
-        let phys_rebuild = d.physical.as_ref().map(|ph| {
-            (d.parts.clone(), ph.grab, d.free.bbox.basis.apply(d.free.bbox.offset))
-        });
-        if let Some((parts, grab, custom_center)) = phys_rebuild {
-            let new_phys = self.phys_drag_begin(&parts, grab, custom_center);
-            if let Some(d) = self.part_drag.as_mut() {
-                d.physical = Some(new_phys);
-            }
-        }
     }
 
     /// Ends the drag: one undo step for everything it moved, and with Join
@@ -1562,10 +929,8 @@ impl Editor {
             return;
         };
         if !d.moved {
-            self.restore_drag_joints(d.prepared_joints);
             return;
         }
-        let mut seen_cf: HashSet<Ref> = HashSet::new();
         let mut changes: Vec<_> = d
             .undo_parts.as_ref().unwrap_or(&d.parts)
             .iter()
@@ -1582,16 +947,15 @@ impl Editor {
                     Some(_) => None,
                 }
                 .unwrap_or_else(|| Variant::CFrame(xf.to_cframe()));
-                seen_cf.insert(*r);
                 Some((*r, ustr("CFrame"), Some(old), new))
             })
             .collect();
         changes.extend(pivot_changes(&self.game.doc, d.undo_pivots.as_ref().unwrap_or(&d.pivots)));
-        // A physical drag also moved rigidly joined assemblies and pushed contacted mechanisms;
-        // record every moved part in the same undo step (no surface joints in Freeform Physical).
+        // A physical drag also moved what's joined to the selection; and it
+        // makes no surface joints (only _updateGeometric computes JointPairs).
         if let Some(ph) = &d.physical {
-            for (r, old) in &ph.originals {
-                if !seen_cf.insert(*r) {
+            for (r, _, _, _, old) in &ph.parts {
+                if d.parts.iter().any(|(p, _)| p == r) {
                     continue;
                 }
                 if let Some(new) = self.game.doc.dom.get_by_ref(*r).and_then(|i| i.properties.get(&ustr("CFrame")).cloned()) {
@@ -1599,507 +963,92 @@ impl Editor {
                 }
             }
         }
-        changes.extend(self.apply_motor6d_fixups(&d.prepared_joints));
         let carried: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
-        let joints = if self.join_surfaces && d.physical.is_none() {
-            let preview = self.compute_joint_preview(&carried, &d.prepared_joints.already_connected);
-            self.create_preview_joints(&preview)
-        } else {
-            Vec::new()
-        };
-        self.game.doc.record_drag_with_removed("Drag", changes, joints, d.prepared_joints.broken);
+        let joints = if self.join_surfaces && d.physical.is_none() { self.surface_joints(&carried) } else { Vec::new() };
+        self.game.doc.record_drag("Drag", changes, joints);
+        self.capture_3d_pose_for_parts(&carried);
+        if let Some(rend) = self.game.renderer.as_mut() {
+            rend.invalidate_shadows();
+        }
+        self.game.lighting.refresh_lightgrid_now();
     }
 
-    /// Studio `PartMover._prepareJoints`: breaks outsider `JointInstance`s (except `Motor6D`)
-    /// into document limbo when `break_outsiders` is true (Geometric & Scale drags), keeps
-    /// outsider `Motor6D`s for C0/C1 fixup on commit, and records already-connected pairs
-    /// (`WeldConstraint`, `Motor6D`, or Physical-mode joints) so Join Surfaces won't duplicate them.
-    pub(crate) fn prepare_drag_joints(&mut self, dragged: &[Ref], break_outsiders: bool) -> PreparedDragJoints {
-        let mut out = PreparedDragJoints::default();
-        if dragged.is_empty() {
-            return out;
-        }
-        let dragged_set: HashSet<Ref> = dragged.iter().copied().collect();
-        let mut to_break: Vec<Ref> = Vec::new();
-        let Some(ws) = self.game.doc.workspace() else { return out };
-        let mut stack = vec![ws];
-        while let Some(r) = stack.pop() {
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else { continue };
-            let class = inst.class.as_str();
-            let is_weld_constraint = class == "WeldConstraint";
-            let is_joint_inst = rustudio_core::doc::is_a(class, "JointInstance");
-            if (is_weld_constraint || is_joint_inst) && rustudio_core::body::joint_enabled(&self.game.doc, r) {
-                if let Some((p0, p1)) = rustudio_core::body::joint_parts(&self.game.doc, r) {
-                    let in0 = dragged_set.contains(&p0);
-                    let in1 = dragged_set.contains(&p1);
-                    if in0 != in1 {
-                        if is_weld_constraint || !break_outsiders {
-                            out.already_connected.insert((p0, p1));
-                            out.already_connected.insert((p1, p0));
-                        } else if class == "Motor6D" {
-                            out.already_connected.insert((p0, p1));
-                            out.already_connected.insert((p1, p0));
-                            let dragged_part = if in0 { p0 } else { p1 };
-                            let prop_name = if in0 { "C0" } else { "C1" };
-                            let orig_part_cf = match self.game.doc.prop(dragged_part, "CFrame") {
-                                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                            };
-                            let orig_prop = self
-                                .game
-                                .doc
-                                .prop(r, prop_name)
-                                .unwrap_or_else(|| Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()));
-                            let orig_joint_c = match &orig_prop {
-                                Variant::CFrame(cf) => Xform::from_cframe(cf),
-                                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                            };
-                            out.motor6ds.push(Motor6dFixup {
-                                joint: r,
-                                part0_dragged: in0,
-                                dragged_part,
-                                orig_part_cf,
-                                orig_joint_c,
-                                orig_prop,
-                            });
-                        } else {
-                            to_break.push(r);
-                        }
-                    }
-                }
-            }
-            stack.extend_from_slice(inst.children());
-        }
-        for jr in to_break {
-            if let Some(removed) = self.game.doc.remove_to_limbo(jr) {
-                out.broken.push(removed);
-            }
-        }
-        out
-    }
-
-    /// Restores outsider joints moved to limbo when a drag ends without moving.
-    pub(crate) fn restore_drag_joints(&mut self, prepared: PreparedDragJoints) {
-        for (r, parent) in prepared.broken.into_iter().rev() {
-            self.game.doc.restore_from_limbo(r, parent);
-        }
-    }
-
-    /// Updates `C0` / `C1` on outsider `Motor6D`s after a Geometric/Scale drag
-    /// (`PartMover.commit`: `C0 = Part0.CFrame:Inverse() * origCFrame * C0`) and returns
-    /// their undo change entries.
-    pub(crate) fn apply_motor6d_fixups(
-        &mut self,
-        prepared: &PreparedDragJoints,
-    ) -> Vec<(Ref, rbx_dom_weak::Ustr, Option<Variant>, Variant)> {
-        let mut changes = Vec::new();
-        for m in &prepared.motor6ds {
-            let Some(Variant::CFrame(cf)) = self.game.doc.prop(m.dragged_part, "CFrame") else {
-                continue;
-            };
-            let new_cf = Xform::from_cframe(&cf);
-            if (new_cf.pos - m.orig_part_cf.pos).length() < 1e-5 && new_cf.rot.abs_diff_eq(m.orig_part_cf.rot, 1e-6) {
-                continue;
-            }
-            let new_c = new_cf.inverse().mul(&m.orig_part_cf).mul(&m.orig_joint_c);
-            let new_val = Variant::CFrame(new_c.to_cframe());
-            let key = ustr(if m.part0_dragged { "C0" } else { "C1" });
-            self.game.doc.set_prop_live(m.joint, key, new_val.clone());
-            changes.push((m.joint, key, Some(m.orig_prop.clone()), new_val));
-        }
-        changes
-    }
-
-    /// Studio `JointPairs.new`: computes both pending surface joints (including Terrain welds)
-    /// and live face highlights (`Weld` white, `Rotating` blue, `Invalid` red) for `moved`.
-    pub(crate) fn compute_joint_preview(
-        &mut self,
-        moved: &[Ref],
-        already_connected: &HashSet<(Ref, Ref)>,
-    ) -> JointPreview {
-        const FACE_PROPS: [&str; 6] = [
-            "RightSurface",
-            "TopSurface",
-            "BackSurface",
-            "LeftSurface",
-            "BottomSurface",
-            "FrontSurface",
-        ];
-        let surface_of = |doc: &rustudio_core::doc::Document, part: Ref, face_id: u8| -> u32 {
-            FACE_PROPS
-                .get(face_id as usize)
-                .and_then(|prop| rustudio_core::doc::enum_u32(doc.prop(part, prop)))
-                .unwrap_or(0)
-        };
-        let rotating_class = |s: u32| -> Option<&'static str> {
-            match s {
-                6 => Some("Rotate"),  // Hinge
-                7 => Some("RotateV"), // Motor
-                8 => Some("RotateP"), // SteppingMotor
-                _ => None,
-            }
-        };
-
-        let mut preview = JointPreview::default();
-        if moved.is_empty() {
-            return preview;
-        }
+    /// JointPairs.new + createJoints: a `Weld` from each moved part to every
+    /// part it touches face to face (not carried, not already joined to it,
+    /// centres within the two half-diagonals + 0.05). The welds are
+    /// inserted (parent = the moved part) and returned for the undo step.
+    pub(crate) fn surface_joints(&mut self, moved: &[Ref]) -> Vec<(Ref, Ref)> {
         let carried: HashSet<Ref> = moved.iter().copied().collect();
-        // Same-assembly filter (`PartMover._rootPartSet`): don't weld to parts already
-        // rigidly assembled with the dragged parts.
-        let same_assembly: HashSet<Ref> = rigid_assembly(&self.game.doc, moved).into_iter().collect();
         self.game.scene.sync(&mut self.game.doc);
-
+        let mut made = Vec::new();
         for &a in moved {
+            if self.ui.anim.anim_open && self.is_active_rig_part(a) {
+                continue;
+            }
             let Some(sa) = self.game.scene.get(a).map(|sp| self.solid_of(sp)) else { continue };
             let ra = sa.size.length() / 2.0;
-            let a_humanoid = in_humanoid_model(&self.game.doc, a);
-            let others: Vec<(Ref, Solid)> = self
-                .game
+            let others: Vec<(Ref, Solid)> = self.game
                 .scene
                 .parts
                 .iter()
-                .filter(|sp| !carried.contains(&sp.r) && !same_assembly.contains(&sp.r))
+                .filter(|sp| !carried.contains(&sp.r))
                 .filter(|sp| (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05)
                 .map(|sp| (sp.r, self.solid_of(sp)))
                 .collect();
             for (b, sb) in others {
-                if already_connected.contains(&(a, b)) || joined(&self.game.doc, a, b) {
+                if (self.ui.anim.anim_open && self.is_active_rig_part(b))
+                    || joined(&self.game.doc, a, b)
+                    || in_humanoid_model(&self.game.doc, a)
+                    || in_humanoid_model(&self.game.doc, b)
+                {
                     continue;
                 }
-                let Some(touch) = touch_between_faces(&sa, &sb) else { continue };
-                match touch {
-                    FaceTouch::Invalid { verts } => {
-                        preview.highlights.push(JointHighlight { verts, kind: JointVisualKind::Invalid });
-                    }
-                    FaceTouch::Valid { c0, c1, fa_id, fb_id, verts } => {
-                        if a_humanoid || in_humanoid_model(&self.game.doc, b) {
-                            preview.highlights.push(JointHighlight { verts, kind: JointVisualKind::Invalid });
-                            continue;
-                        }
-                        let s_a = surface_of(&self.game.doc, a, fa_id);
-                        let s_b = surface_of(&self.game.doc, b, fb_id);
-                        let (class, parent, p0, p1, j_c0, j_c1, vis) = if let Some(cls) = rotating_class(s_a) {
-                            (cls, a, a, b, c0, c1, JointVisualKind::Rotating)
-                        } else if let Some(cls) = rotating_class(s_b) {
-                            (cls, b, b, a, c1, c0, JointVisualKind::Rotating)
-                        } else if s_a == 1 || s_b == 1 {
-                            ("Glue", a, a, b, c0, c1, JointVisualKind::Weld)
-                        } else if matches!(
-                            (s_a, s_b),
-                            (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)
-                        ) {
-                            ("Snap", a, a, b, c0, c1, JointVisualKind::Weld)
-                        } else {
-                            ("Weld", a, a, b, c0, c1, JointVisualKind::Weld)
-                        };
-                        preview.highlights.push(JointHighlight { verts, kind: vis });
-                        preview.pending.push(PendingJoint { class, parent, p0, p1, c0: j_c0, c1: j_c1 });
-                    }
-                }
+                let Some((c0, c1)) = joint_between(&sa, &sb) else { continue };
+                let w = self.game.doc.dom.insert(
+                    a,
+                    rbx_dom_weak::InstanceBuilder::new("Weld")
+                        .with_name("Weld")
+                        .with_property("Part0", Variant::Ref(a))
+                        .with_property("Part1", Variant::Ref(b))
+                        .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                        .with_property("C1", Variant::CFrame(c1.to_cframe())),
+                );
+                made.push((w, a));
             }
-
-            // Studio JointPairs Terrain welding: if the moved part touches solid Terrain,
-            // create a `Weld` with Part0 = part, Part1 = Terrain, C0 = Identity, C1 = part.CFrame.
-            if !a_humanoid && sa.kind != MeshKind::Ball {
-                if let Some((_, terrain_ref, vox)) = self.game.terrain_drawn.as_ref() {
-                    let tr = *terrain_ref;
-                    if self.game.doc.dom.get_by_ref(tr).is_some()
-                        && !already_connected.contains(&(a, tr))
-                        && !joined(&self.game.doc, a, tr)
-                        && obb_overlaps_terrain(vox, &sa.xf, sa.size, -0.05)
-                    {
-                        preview.pending.push(PendingJoint {
-                            class: "Weld",
-                            parent: a,
-                            p0: a,
-                            p1: tr,
-                            c0: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                            c1: sa.xf,
-                        });
-                        // Highlight bottom face of part touching Terrain.
-                        if let Some(bottom) = sa.geometry().faces.into_iter().find(|f| f.id == 4) {
-                            preview.highlights.push(JointHighlight {
-                                verts: bottom.verts,
-                                kind: JointVisualKind::Weld,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        preview
-    }
-
-    /// Studio `JointPairs.createJoints`: inserts every pending joint from `preview` into the DOM.
-    pub(crate) fn create_preview_joints(&mut self, preview: &JointPreview) -> Vec<(Ref, Ref)> {
-        let mut made = Vec::with_capacity(preview.pending.len());
-        for j in &preview.pending {
-            let w = self.game.doc.dom.insert(
-                j.parent,
-                rbx_dom_weak::InstanceBuilder::new(j.class)
-                    .with_name(j.class)
-                    .with_property("Part0", Variant::Ref(j.p0))
-                    .with_property("Part1", Variant::Ref(j.p1))
-                    .with_property("C0", Variant::CFrame(j.c0.to_cframe()))
-                    .with_property("C1", Variant::CFrame(j.c1.to_cframe())),
-            );
-            made.push((w, j.parent));
         }
         made
-    }
-
-    /// JointPairs.new + createJoints: creates the matching surface joint from
-    /// each moved part to every part it touches face to face (including Terrain).
-    #[allow(dead_code)]
-    pub(crate) fn surface_joints(&mut self, moved: &[Ref]) -> Vec<(Ref, Ref)> {
-        let preview = self.compute_joint_preview(moved, &HashSet::new());
-        self.create_preview_joints(&preview)
-    }
-
-    /// Studio `getSoftSnaps` for Move and Scale handles: sweeps a thin slab perpendicular to
-    /// `axis_dir` in both `+axis_dir` and `-axis_dir` (up to 1023 studs) and collects
-    /// alignment distances + world snap indicator points along the drag line.
-    /// Returns empty when Collisions are enabled (Studio `TransformHandlesImplementation.getSoftSnaps`).
-    pub(crate) fn compute_axis_soft_snaps(
-        &self,
-        box_center: Vec3,
-        box_axes: Mat3,
-        box_size: Vec3,
-        axis_dir: Vec3,
-        carried: &HashSet<Ref>,
-        is_scale: bool,
-    ) -> Vec<AxisSoftSnap> {
-        if self.collisions {
-            return Vec::new();
-        }
-        let max_snaps = crate::studio_settings::studio(
-            "DraggerMaxSoftSnaps",
-            rustudio_core::mech::MAX_SOFT_SNAPS as f64,
-        )
-        .max(0.0) as usize;
-        if max_snaps == 0 {
-            return Vec::new();
-        }
-        let dir = axis_dir.normalize_or_zero();
-        if dir == Vec3::ZERO {
-            return Vec::new();
-        }
-
-        // Compute selection half-extent along `dir` and build a perpendicular slab OBB
-        // padded by +0.2 studs perpendicular to `dir` (Studio `getSoftSnaps`).
-        let sel_half_along = half_extent(&Xform { pos: box_center, rot: box_axes }, box_size, dir);
-        let (perp1, perp2) = dir.any_orthonormal_pair();
-        let p1_half = half_extent(&Xform { pos: box_center, rot: box_axes }, box_size, perp1) + 0.1;
-        let p2_half = half_extent(&Xform { pos: box_center, rot: box_axes }, box_size, perp2) + 0.1;
-
-        // Reference offsets on the selection along `dir`:
-        // - Move: back face (-h), center (0), front face (+h)
-        // - Scale: only the dragged face (+h)
-        let sel_offsets: &[f32] = if is_scale {
-            &[sel_half_along]
-        } else {
-            &[-sel_half_along, 0.0, sel_half_along]
-        };
-
-        let origin_coord = box_center.dot(dir);
-        let mut raw_snaps: Vec<AxisSoftSnap> = Vec::new();
-        let mut seen_dists: Vec<f32> = Vec::new();
-
-        for sp in &self.game.scene.parts {
-            if carried.contains(&sp.r) {
-                continue;
-            }
-            if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
-                continue;
-            }
-            // Reject parts whose OBB doesn't overlap our swept slab perpendicular to `dir`.
-            let rel = sp.xf.pos - box_center;
-            let b_p1 = half_extent(&sp.xf, sp.size, perp1);
-            if rel.dot(perp1).abs() > p1_half + b_p1 {
-                continue;
-            }
-            let b_p2 = half_extent(&sp.xf, sp.size, perp2);
-            if rel.dot(perp2).abs() > p2_half + b_p2 {
-                continue;
-            }
-            let part_coord = sp.xf.pos.dot(dir);
-            let part_half = half_extent(&sp.xf, sp.size, dir);
-            if (part_coord - origin_coord).abs() - part_half > 1023.0 {
-                continue;
-            }
-            // Reject glancing-only parts (e.g. spheres/rotated faces with no face normal
-            // within `|n · dir| >= 0.3`, matching Studio `getSoftSnaps.thresholdCast`).
-            let solid = self.solid_of(sp);
-            let has_aligned_face = solid
-                .geometry()
-                .faces
-                .iter()
-                .any(|f| f.normal.dot(dir).abs() >= 0.3);
-            if !has_aligned_face {
-                continue;
-            }
-
-            // Collect target snap planes along `dir`: both front and back faces, plus center for Move.
-            let target_planes: [f32; 3] = [part_coord - part_half, part_coord, part_coord + part_half];
-            let plane_count = if is_scale { 2 } else { 3 };
-            let planes: &[f32] = if is_scale {
-                &[target_planes[0], target_planes[2]]
-            } else {
-                &target_planes[..plane_count]
-            };
-
-            for &tp in planes {
-                for &so in sel_offsets {
-                    let dist = tp - (origin_coord + so);
-                    if dist.abs() > 1023.0 {
-                        continue;
-                    }
-                    if seen_dists.iter().any(|d| (d - dist).abs() < 0.001) {
-                        continue;
-                    }
-                    seen_dists.push(dist);
-                    // World point for the snap indicator dot sits at the dragged anchor
-                    // shifted by `dist` along `dir` (so the dot is right on the gizmo axis!).
-                    let dot_base = if is_scale { box_center + dir * sel_half_along } else { box_center };
-                    let point = dot_base + dir * dist;
-                    raw_snaps.push(AxisSoftSnap { distance: dist, point });
-                }
-            }
-        }
-
-        // Keep the `max_snaps` closest snaps to the starting position.
-        raw_snaps.sort_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()));
-        raw_snaps.truncate(max_snaps);
-        raw_snaps
-    }
-
-    /// Draws live Join Surfaces face outlines and Snap-to-Parts guides/dots during drags.
-    pub(crate) fn draw_drag_overlays(&self, painter: &egui::Painter, rect: Rect) {
-        if let Some(pd) = &self.part_drag {
-            self.draw_joint_highlights(painter, rect, &pd.joint_highlights);
-            self.draw_freeform_soft_snaps(painter, rect, &pd.soft_snap_lines);
-        }
-        if let Some(gd) = &self.drag {
-            self.draw_joint_highlights(painter, rect, &gd.joint_highlights);
-            self.draw_axis_soft_snaps(painter, rect, &gd.soft_snapper);
-        }
-    }
-
-    /// Studio `JointPairs.renderJoints`: renders highlighted face polygons in
-    /// white (`Weld`), blue (`Rotating`), or red (`Invalid`).
-    fn draw_joint_highlights(&self, painter: &egui::Painter, rect: Rect, highlights: &[JointHighlight]) {
-        for h in highlights {
-            if h.verts.len() < 2 {
-                continue;
-            }
-            let color = match h.kind {
-                JointVisualKind::Weld => egui::Color32::WHITE,
-                JointVisualKind::Rotating => egui::Color32::from_rgb(0, 120, 255),
-                JointVisualKind::Invalid => egui::Color32::from_rgb(255, 50, 50),
-            };
-            let stroke = egui::Stroke::new(2.5, color);
-            for i in 0..h.verts.len() {
-                let a = h.verts[i];
-                let b = h.verts[(i + 1) % h.verts.len()];
-                if let (Some(pa), Some(pb)) = (self.game.cam.project(rect, a), self.game.cam.project(rect, b)) {
-                    painter.line_segment([pa, pb], stroke);
-                }
-            }
-        }
-    }
-
-    /// Studio `TargetSoftSnapView`: renders active Freeform soft-snap alignment lines
-    /// extended by `1.5 * handle_scale(mid)` at each end in Studio yellow.
-    fn draw_freeform_soft_snaps(&self, painter: &egui::Painter, rect: Rect, lines: &[(Vec3, Vec3)]) {
-        if lines.is_empty() {
-            return;
-        }
-        let color = egui::Color32::from_rgb(255, 255, 0);
-        let stroke = egui::Stroke::new(2.0, color);
-        for &(a, b) in lines {
-            let dir = (b - a).normalize_or_zero();
-            let mid = (a + b) * 0.5;
-            let ext = 1.5 * handle_scale_at(mid, self.game.cam.pos, self.game.cam.forward(), self.game.cam.fov_deg);
-            let p0 = a - dir * ext;
-            let p1 = b + dir * ext;
-            if let (Some(s0), Some(s1)) = (self.game.cam.project(rect, p0), self.game.cam.project(rect, p1)) {
-                painter.line_segment([s0, s1], stroke);
-            }
-        }
-    }
-
-    /// Studio `SoftSnapper.render`: renders passive snap dots (white) and the active
-    /// soft snap dot (Studio yellow) along the Move/Scale handle axis.
-    fn draw_axis_soft_snaps(&self, painter: &egui::Painter, rect: Rect, snapper: &SoftSnapper) {
-        if snapper.snaps.is_empty() {
-            return;
-        }
-        for (i, snap) in snapper.snaps.iter().enumerate() {
-            let Some(pos) = self.game.cam.project(rect, snap.point) else { continue };
-            if !rect.contains(pos) {
-                continue;
-            }
-            let active = snapper.active == Some(i);
-            let radius = if active { 5.0 } else { 3.5 };
-            let fill = if active {
-                egui::Color32::from_rgb(255, 255, 0)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-            };
-            painter.circle_filled(pos, radius, fill);
-            painter.circle_stroke(pos, radius, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(20, 22, 28, 220)));
-        }
     }
 }
 
 // ------------------------------------------------------------ physical
 
-/// Undirected adjacency map of all enabled rigid joints in `doc`.
-pub(crate) fn build_rigid_links(
-    doc: &rustudio_core::doc::Document,
-) -> rustc_hash::FxHashMap<Ref, Vec<Ref>> {
-    let mut links: rustc_hash::FxHashMap<Ref, Vec<Ref>> = rustc_hash::FxHashMap::default();
+/// Parts joined rigidly (JointInstances: Weld, Motor6D, Snap…, and enabled
+/// WeldConstraints) to any of `start`: the assembly Studio's IK dragger
+/// carries along.
+pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
+    let mut links: std::collections::HashMap<Ref, Vec<Ref>> = std::collections::HashMap::new();
     for i in doc.dom.descendants() {
-        let r = i.referent();
-        if !rustudio_core::body::is_rigid_joint(&i.class) {
+        if !(rustudio_core::doc::is_a(&i.class, "JointInstance") || i.class == "WeldConstraint") {
             continue;
         }
-        if i.class == "AnimationConstraint"
-            && matches!(doc.prop(r, "IsKinematic"), Some(Variant::Bool(false)))
-        {
+        if matches!(i.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))) {
             continue;
         }
-        if !rustudio_core::body::joint_enabled(doc, r) {
-            continue;
+        let get = |k: &str| match i.properties.get(&ustr(k)) {
+            Some(Variant::Ref(r)) if r.is_some() => Some(*r),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (get("Part0"), get("Part1")) {
+            links.entry(a).or_default().push(b);
+            links.entry(b).or_default().push(a);
         }
-        if let Some((a, b)) = rustudio_core::body::joint_parts(doc, r) {
-            if a != b {
-                links.entry(a).or_default().push(b);
-                links.entry(b).or_default().push(a);
-            }
-        }
-    }
-    links
-}
-
-/// BFS over a prebuilt rigid-joint adjacency map (`build_rigid_links`).
-pub(crate) fn rigid_assembly_with_links(
-    links: &rustc_hash::FxHashMap<Ref, Vec<Ref>>,
-    start: &[Ref],
-) -> Vec<Ref> {
-    if start.len() == 1 && !links.contains_key(&start[0]) {
-        return vec![start[0]];
     }
     let mut seen: Vec<Ref> = start.to_vec();
-    let mut visited: rustc_hash::FxHashSet<Ref> = seen.iter().copied().collect();
     let mut i = 0;
     while i < seen.len() {
-        if let Some(neighbors) = links.get(&seen[i]) {
-            for &n in neighbors {
-                if visited.insert(n) {
-                    seen.push(n);
-                }
+        for n in links.get(&seen[i]).into_iter().flatten() {
+            if !seen.contains(n) {
+                seen.push(*n);
             }
         }
         i += 1;
@@ -2107,84 +1056,103 @@ pub(crate) fn rigid_assembly_with_links(
     seen
 }
 
-/// Parts joined rigidly (`Weld`, `ManualWeld`, `Snap`, `Glue`, `ManualGlue`,
-/// `Motor`, `Motor6D`, `WeldConstraint`, `RigidConstraint`, and kinematic
-/// `AnimationConstraint`) to any of `start`: the assembly Studio's IK dragger
-/// carries along and Properties uses for Edit-mode assembly facts.
-pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
-    let links = build_rigid_links(doc);
-    rigid_assembly_with_links(&links, start)
-}
-
 impl Editor {
-    /// Physical mode's drag start: initializes Studio's real IK solver (`IkDragger`)
-    /// with the dragged selection, rigid assemblies, non-rigid constraints, and terrain.
-    /// `custom_center` matches Studio `FreeformDragger._initMovers` (`selectionInfo:getBoundingBox().Position`),
-    /// while `grab` is the clicked surface point used for the camera-plane drag target.
-    fn phys_drag_begin(&self, parts: &[(Ref, Xform)], grab: Vec3, custom_center: Vec3) -> PhysFreeDrag {
+    /// Physical mode's drag start: the grab point and the assembly that
+    /// moves (an anchored assembly doesn't move: IKMoveTo can't solve it).
+    fn phys_drag_begin(&self, parts: &[(Ref, Xform)], grab: Vec3) -> PhysDrag {
         let start: Vec<Ref> = parts.iter().map(|(r, _)| *r).collect();
-        let ik = IkDragger::new(&self.game.doc, &start, custom_center);
-        PhysFreeDrag { grab, ik: IkSession::new(ik), originals: HashMap::new() }
+        let all = rigid_assembly(&self.game.doc, &start);
+        let parts: Vec<(Ref, Xform, Vec3, MeshKind, Variant)> = all
+            .iter()
+            .filter_map(|r| {
+                let sp = self.game.scene.get(*r)?;
+                Some((*r, sp.xf, sp.size, sp.draw.mesh, self.game.doc.prop(*r, "CFrame")?))
+            })
+            .collect();
+        let stuck = parts.iter().any(|(r, ..)| matches!(self.game.doc.prop(*r, "Anchored"), Some(Variant::Bool(true))));
+        PhysDrag { grab, parts, stuck, last: Vec3::ZERO }
+    }
+
+    /// Physical mode: whether the assembly moved by `delta` would overlap a
+    /// CanCollide part outside it (IKCollisionsMode.IncludeContactedMechanisms;
+    /// touching is allowed).
+    fn phys_overlaps(&self, ph: &PhysDrag, delta: Vec3) -> bool {
+        let skip: HashSet<Ref> = ph.parts.iter().map(|p| p.0).collect();
+        ph.parts.iter().any(|(_, xf, size, kind, _)| {
+            let a = Solid { xf: Xform { pos: xf.pos + delta, rot: xf.rot }, size: *size, kind: *kind };
+            let ra = size.length() * 0.5;
+            self.game.scene.parts.iter().zip(&self.game.scene.bounds).any(|(sp, bd)| {
+                !skip.contains(&sp.r)
+                    && (bd.truncate() - a.xf.pos).length() <= ra + bd.w
+                    && !matches!(self.game.doc.prop(sp.r, "CanCollide"), Some(Variant::Bool(false)))
+                    && solids_overlap(&a, &self.solid_of(sp), rustudio_core::mech::COLLISION_OVERLAP)
+            })
+        })
     }
 
     /// FreeformDragger._updatePhysical: DragHelper.getCameraPlaneDragTarget
-    /// (the mouse ray on the plane through the grab point facing the camera) gives
-    /// a translation passed to Studio's `IKMoveTo` (`0.85` translate, `0.4` rotate).
+    /// (the mouse ray on the plane through the grab point facing the
+    /// camera) gives a translation; with Collisions the assembly stops
+    /// against other parts and slides along them, as the IK solve does.
     fn update_phys_drag(&mut self, ray: &Ray) {
-        let Some((grab, ik_session)) = self
-            .part_drag
-            .as_ref()
-            .and_then(|d| d.physical.as_ref().map(|ph| (ph.grab, ph.ik.clone())))
-        else {
+        let Some(ph) = self.part_drag.as_ref().and_then(|d| d.physical.clone()) else { return };
+        if ph.stuck {
             return;
-        };
+        }
         let n = -self.game.cam.forward();
         let dn = ray.dir.dot(n);
         if dn.abs() < 1e-9 {
             return;
         }
-        let t = (grab - ray.origin).dot(n) / dn;
+        let t = (ph.grab - ray.origin).dot(n) / dn;
         if !(t >= 0.0) {
             return;
         }
-        let want = ray.at(t) - grab;
-        let target_delta = Xform { pos: want, rot: Mat3::IDENTITY };
-        let (achieved_delta, moved_parts, orig_cframes) = {
-            let Ok(mut ik) = ik_session.0.lock() else { return };
-            if ik.is_anchored() {
-                return;
+        let want = ray.at(t) - ph.grab;
+        let delta = if self.collisions {
+            // Each axis in turn (largest move first), swept in steps no
+            // longer than a quarter of the smallest part so nothing tunnels:
+            // a blocked axis stops at contact (bisected to
+            // COLLISION_EPS), free ones slide on.
+            let step_len = ph.parts.iter().map(|p| p.2.min_element()).fold(f32::INFINITY, f32::min).max(0.05) * 0.25;
+            let mut g = ph.last;
+            let step = want - ph.last;
+            let mut order = [0usize, 1, 2];
+            order.sort_by(|a, b| step[*b].abs().total_cmp(&step[*a].abs()));
+            for i in order {
+                let (from, to) = (g[i], want[i]);
+                let n = ((to - from).abs() / step_len).ceil().max(1.0) as usize;
+                let at = |v: f32| {
+                    let mut d = g;
+                    d[i] = v;
+                    d
+                };
+                let mut ok = from;
+                for k in 1..=n {
+                    let v = from + (to - from) * (k as f32 / n as f32);
+                    if self.phys_overlaps(&ph, at(v)) {
+                        ok = safe_amount(ok, v, rustudio_core::mech::COLLISION_EPS, |x| self.phys_overlaps(&ph, at(x)));
+                        break;
+                    }
+                    ok = v;
+                }
+                g[i] = ok;
             }
-            let (delta, moved) = ik.move_to(
-                target_delta,
-                rustudio_core::mech::IK_MOVE_TRANSLATE_STIFFNESS,
-                rustudio_core::mech::IK_MOVE_ROTATE_STIFFNESS,
-                self.collisions,
-            );
-            let origs: Vec<(Ref, Xform)> = moved
-                .iter()
-                .filter_map(|(r, _)| ik.original_cframes().get(r).map(|cf| (*r, *cf)))
-                .collect();
-            (delta, moved, origs)
+            g
+        } else {
+            want
         };
-        for (r, cf) in &moved_parts {
-            self.game
-                .doc
-                .set_prop_live(*r, ustr("CFrame"), Variant::CFrame(cf.to_cframe()));
+        for (r, xf, ..) in &ph.parts {
+            let moved = Xform { pos: xf.pos + delta, rot: xf.rot };
+            self.game.doc.set_prop_live(*r, ustr("CFrame"), Variant::CFrame(moved.to_cframe()));
         }
         let pivots = self.part_drag.as_ref().map(|d| d.pivots.clone()).unwrap_or_default();
-        apply_model_pivots(&mut self.game.doc, &pivots, achieved_delta);
+        apply_model_pivots(&mut self.game.doc, &pivots, Xform { pos: delta, rot: Mat3::IDENTITY });
         if let Some(d) = self.part_drag.as_mut() {
-            if let Some(ph) = d.physical.as_mut() {
-                for (r, orig_cf) in orig_cframes {
-                    ph.originals
-                        .entry(r)
-                        .or_insert_with(|| Variant::CFrame(orig_cf.to_cframe()));
-                }
+            if let Some(p) = d.physical.as_mut() {
+                p.last = delta;
             }
-            let delta_moved = achieved_delta.pos.length() > 1e-4
-                || !achieved_delta.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5)
-                || !moved_parts.is_empty();
-            d.moved |= delta_moved;
+            d.moved |= delta.length() > 1e-4;
         }
     }
 }
@@ -2236,8 +1204,7 @@ pub(crate) fn safe_amount(last_good: f32, wanted: f32, eps: f32, overlaps: impl 
     if !overlaps(wanted) {
         return wanted;
     }
-    let start = if overlaps(last_good) && !overlaps(0.0) { 0.0 } else { last_good };
-    let (mut a, mut b) = (start, wanted);
+    let (mut a, mut b) = (last_good, wanted);
     for _ in 0..rustudio_core::mech::COLLISION_STEPS {
         if (a - b).abs() < eps {
             break;
@@ -2249,8 +1216,8 @@ pub(crate) fn safe_amount(last_good: f32, wanted: f32, eps: f32, overlaps: impl 
             a = m;
         }
     }
-    if (a - start).abs() < 0.001 {
-        start
+    if (a - last_good).abs() < 0.001 {
+        last_good
     } else {
         a
     }
@@ -2261,15 +1228,7 @@ impl Editor {
     /// part that isn't among them by more than COLLISION_OVERLAP.
     pub(crate) fn overlaps_others(&self, moved: &[(Ref, Xform, Vec3)]) -> bool {
         let skip: HashSet<Ref> = moved.iter().map(|(r, _, _)| *r).collect();
-        let terrain = self.game.terrain_drawn.as_ref().filter(|(_, tr, _)| {
-            !matches!(self.game.doc.prop(*tr, "CanCollide"), Some(Variant::Bool(false)))
-        });
         moved.iter().any(|(r, xf, size)| {
-            if terrain.is_some_and(|(_, _, vox)| {
-                obb_overlaps_terrain(vox, xf, *size, rustudio_core::mech::COLLISION_OVERLAP)
-            }) {
-                return true;
-            }
             let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
             let a = Solid { xf: *xf, size: *size, kind };
             let ra = size.length() * 0.5;
@@ -2292,10 +1251,7 @@ impl Editor {
     /// (measured: a 202x161 panel 9 px from the corner, 27 px rows, rgb
     /// 32,34,39 behind, key chips rgb 106,111,129).
     pub(crate) fn draw_drag_hotkeys(&self, painter: &egui::Painter, rect: Rect) {
-        if cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || HOTKEY_HELP_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if HOTKEY_HELP_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let free: &[(&str, &str)] = &[
@@ -2341,109 +1297,31 @@ impl Editor {
     }
 }
 
-/// Whether an enabled joint or rigid constraint already connects `a` and `b`.
+/// Whether a joint or weld already connects `a` and `b`.
 fn joined(doc: &rustudio_core::doc::Document, a: Ref, b: Ref) -> bool {
-    let matches_pair = |r: Ref, class: &str| {
-        (rustudio_core::doc::is_a(class, "JointInstance") || rustudio_core::body::is_rigid_joint(class))
-            && rustudio_core::body::joint_enabled(doc, r)
-            && rustudio_core::body::joint_parts(doc, r)
-                .is_some_and(|(p0, p1)| (p0 == a && p1 == b) || (p0 == b && p1 == a))
-    };
     [a, b].iter().any(|&p| {
-        doc.dom.get_by_ref(p).is_some()
-            && doc
-                .dom
-                .descendants_of(p)
-                .any(|i| matches_pair(i.referent(), &i.class))
+        doc.dom.descendants_of(p).any(|i| {
+            (rustudio_core::doc::is_a(&i.class, "JointInstance") || i.class == "WeldConstraint")
+                && {
+                    let get = |k: &str| match i.properties.get(&ustr(k)) {
+                        Some(Variant::Ref(r)) => Some(*r),
+                        _ => None,
+                    };
+                    let (p0, p1) = (get("Part0"), get("Part1"));
+                    (p0 == Some(a) && p1 == Some(b)) || (p0 == Some(b) && p1 == Some(a))
+                }
+        })
     })
 }
 
-/// JointPairs' `hasHumanoidAncestor`: recursively checks every ancestor for a
-/// child of class `Humanoid` (no surface joints inside a character or its accessories).
+/// JointPairs' isAHumanoidModel: no surface joints inside a character.
 fn in_humanoid_model(doc: &rustudio_core::doc::Document, r: Ref) -> bool {
-    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-    while let Some(anc) = cur.filter(|p| p.is_some()) {
-        if let Some(inst) = doc.dom.get_by_ref(anc) {
-            if inst.class == "Workspace" || inst.class == "DataModel" {
-                break;
-            }
-            if inst.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid")) {
-                return true;
-            }
-            cur = Some(inst.parent());
-        } else {
-            break;
-        }
-    }
-    false
+    let Some(parent) = doc.dom.get_by_ref(r).map(|i| i.parent()) else { return false };
+    doc.class_of(parent).is_some_and(|c| c == "Model")
+        && doc.dom.get_by_ref(parent).is_some_and(|m| {
+            m.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+        })
 }
-
-/// Studio `ExtrudeHandles.clampWithStep(val, min, max, step)`: clamps `val` into
-/// `[min, max]` while keeping it aligned to the `step` grid from `val` (shifting by
-/// integer multiples of `step` so shrinking past `MIN_PART_SIZE` stops at the last
-/// valid step instead of collapsing to `0.001`).
-pub(crate) fn clamp_with_step(val: f64, min: f64, max: f64, step: f64) -> f64 {
-    if val < min {
-        if step > 0.01 {
-            let rem = (min - val) % step;
-            if rem.abs() < 1e-9 || (step - rem).abs() < 1e-9 {
-                min
-            } else {
-                min + (step - rem)
-            }
-        } else {
-            min
-        }
-    } else if val > max {
-        if step > 0.01 {
-            let rem = (val - max) % step;
-            if rem.abs() < 1e-9 || (step - rem).abs() < 1e-9 {
-                max
-            } else {
-                max - (step - rem)
-            }
-        } else {
-            max
-        }
-    } else {
-        val
-    }
-}
-
-/// Studio `ExtrudeHandles.mouseDrag` scale snapping relative to increment `origin`:
-/// snaps the drag **delta** (`origin + round((raw_delta - origin) / grid) * grid`)
-/// rather than rounding `extent + raw_delta` to multiples of `grid`, then clamps
-/// with `clamp_with_step`. So scaling a `16.5` part inward with `grid = 8` steps
-/// `16.5 -> 8.5 -> 0.5` instead of snapping to `16.0`.
-pub(crate) fn snap_scale_delta_from(
-    extent: f32,
-    raw_delta: f32,
-    grid: f32,
-    symmetric: bool,
-    origin: f32,
-) -> f32 {
-    let e = extent as f64;
-    let min_size = rustudio_core::mech::MIN_PART_SIZE as f64;
-    let mult = if symmetric { 2.0 } else { 1.0 };
-    let g = grid as f64;
-    let o = origin as f64;
-    let d_snapped = if g > 0.0 {
-        o + (((raw_delta as f64 - o) / g + 0.5).floor() * g)
-    } else {
-        raw_delta as f64
-    };
-    let delta_size = d_snapped * mult;
-    let min_delta = min_size - e;
-    let step = if g > 0.0 { g * mult } else { 0.0 };
-    let clamped = clamp_with_step(delta_size, min_delta, f64::INFINITY, step);
-    (clamped / mult) as f32
-}
-
-/// Studio scale-handle delta snapping from `origin = 0.0`.
-pub(crate) fn snap_scale_delta(extent: f32, raw_delta: f32, grid: f32, symmetric: bool) -> f32 {
-    snap_scale_delta_from(extent, raw_delta, grid, symmetric, 0.0)
-}
-
 /// Scale modifiers from ExtrudeHandlesImplementation: Ctrl centers, Alt scales all axes.
 pub(crate) fn scaled_size(
     size: Vec3,
@@ -2452,9 +1330,8 @@ pub(crate) fn scaled_size(
     symmetric: bool,
     uniform: bool,
 ) -> (Vec3, f32) {
-    let mult = if symmetric { 2.0 } else { 1.0 };
-    let extent = ((size[axis] as f64 + delta as f64 * mult) as f32)
-        .max(rustudio_core::mech::MIN_PART_SIZE);
+    let extent =
+        (size[axis] + delta * if symmetric { 2.0 } else { 1.0 }).max(rustudio_core::mech::MIN_PART_SIZE);
     let mut result = size;
     if uniform {
         let factor = (extent / size[axis]).max(rustudio_core::mech::MIN_PART_SIZE / size.min_element());
@@ -2462,7 +1339,7 @@ pub(crate) fn scaled_size(
     } else {
         result[axis] = extent;
     }
-    (result, (result[axis] as f64 - size[axis] as f64) as f32)
+    (result, result[axis] - size[axis])
 }
 
 #[cfg(test)]
@@ -2528,168 +1405,6 @@ mod tests {
             assert_eq!(Tool::None.toggle(tool), tool);
         }
         assert_eq!(Tool::Move.toggle(Tool::Scale), Tool::Scale);
-    }
-
-    #[test]
-    fn scale_snap_uses_studio_delta_snapping_and_clamp_with_step() {
-        // User repro: scaling a 16.5 part inward with 8-stud increment and Snap to Parts OFF
-        // must NOT snap to 16.0; it snaps the delta in 8-stud steps: 16.5 -> 8.5 -> 0.5.
-        let big = Vec3::splat(16.5);
-        assert_eq!(snap_scale_delta(big.x, -1.0, 8.0, false), 0.0);
-        assert_eq!(scaled_size(big, 0, snap_scale_delta(big.x, -1.0, 8.0, false), false, false).0.x, 16.5);
-        let d1 = snap_scale_delta(big.x, -5.0, 8.0, false);
-        assert_eq!(d1, -8.0);
-        assert_eq!(scaled_size(big, 0, d1, false, false).0.x, 8.5);
-        let d2 = snap_scale_delta(big.x, -13.0, 8.0, false);
-        assert_eq!(d2, -16.0);
-        assert_eq!(scaled_size(big, 0, d2, false, false).0.x, 0.5);
-        // Dragging further past zero clamps with clampWithStep back to -16.0 (0.5, not 0.001).
-        let d3 = snap_scale_delta(big.x, -21.0, 8.0, false);
-        assert_eq!(d3, -16.0);
-        assert_eq!(scaled_size(big, 0, d3, false, false).0.x, 0.5);
-
-        // Soft-snap increment rebasing on Scale: after hitting a soft snap at +1.0 with
-        // increment 2.0, subsequent grid steps advance to +3.0, +5.0, etc.
-        assert_eq!(snap_scale_delta_from(4.0, 2.5, 2.0, false, 1.0), 3.0);
-        assert_eq!(snap_scale_delta_from(4.0, 4.6, 2.0, false, 1.0), 5.0);
-
-        // Default 1.2-tall part with 0.25 snapping steps in exact 0.25 delta increments.
-        let base = Vec3::new(4.0, 1.2, 2.0);
-        for (raw_delta, want_y) in [
-            (-0.75f32, 0.45f32),
-            (-1.00, 0.20),
-            (-1.50, 0.20),
-            (1.50, 2.70),
-            (4.25, 5.45),
-            (0.05, 1.20),
-        ] {
-            let d = snap_scale_delta(base.y, raw_delta, 0.25, false);
-            let (s, grow) = scaled_size(base, 1, d, false, false);
-            assert!((s.y - want_y).abs() < 1e-5, "raw_delta={raw_delta} got={} want={want_y}", s.y);
-            // Bottom face resting on y = 0 (initial pos.y = 0.6) stays anchored at y = 0.
-            let new_pos_y = 0.6 + grow * 0.5;
-            assert!((new_pos_y - want_y * 0.5).abs() < 1e-5, "raw_delta={raw_delta} pos.y={new_pos_y}");
-        }
-        // Zero motion or tiny drag stays at 0.0.
-        assert_eq!(snap_scale_delta(1.2, 0.0, 0.25, false), 0.0);
-        assert_eq!(snap_scale_delta(1.2, -0.05, 0.25, false), 0.0);
-        // Symmetric (Ctrl) resize steps by 2*grid per handle step.
-        let d_up = snap_scale_delta(1.2, 0.25, 0.25, true);
-        assert!((scaled_size(base, 1, d_up, true, false).0.y - 1.70).abs() < 1e-5);
-        let d_dn = snap_scale_delta(1.2, -0.25, 0.25, true);
-        assert!((scaled_size(base, 1, d_dn, true, false).0.y - 0.70).abs() < 1e-5);
-        assert_eq!(snap_scale_delta(1.2, -0.10, 0.25, true), 0.0);
-    }
-
-    #[test]
-    fn scale_snap_min_size_clamp_and_grow_back_stays_on_grid() {
-        // Shrinking an on-grid part past zero stops cleanly at the grid step (0.25),
-        // not MIN_PART_SIZE = 0.001, so growing back never accumulates .001 residue.
-        let mut size = Vec3::new(4.0, 1.0, 2.0);
-        let d_min = snap_scale_delta(size.y, -2.5, 0.25, false);
-        size = scaled_size(size, 1, d_min, false, false).0;
-        assert_eq!(size.y, 0.25);
-        for expected in [0.50f32, 0.75, 1.00, 1.25] {
-            let d = snap_scale_delta(size.y, 0.25, 0.25, false);
-            size = scaled_size(size, 1, d, false, false).0;
-            assert_eq!(size.y, expected);
-        }
-
-        // An existing 0.05-thick part shrinks no further at 0.25 snap (stays 0.05),
-        // and grows by exact 0.25 delta increments (0.30, 0.55).
-        let thin = Vec3::new(1.0, 0.05, 1.0);
-        assert_eq!(snap_scale_delta(thin.y, -0.25, 0.25, false), 0.0);
-        let d1 = snap_scale_delta(thin.y, 0.25, 0.25, false);
-        assert!((scaled_size(thin, 1, d1, false, false).0.y - 0.30).abs() < 1e-5);
-        let d2 = snap_scale_delta(thin.y, 0.40, 0.25, false);
-        assert!((scaled_size(thin, 1, d2, false, false).0.y - 0.55).abs() < 1e-5);
-    }
-
-    #[test]
-    fn free_drag_quarter_stud_snaps_flat_floor_and_terrain_cleanly() {
-        let baseplate = Solid {
-            xf: Xform { pos: Vec3::new(0.0, -10.0, 0.0), rot: Mat3::IDENTITY },
-            size: Vec3::new(512.0, 20.0, 512.0),
-            kind: MeshKind::Block,
-        };
-        // Start from an off-grid part like the bug report (-47.058, 0.25, 17.702),
-        // size (1.25, 0.5, 6.75), and free-drag onto the flat baseplate with 0.25 snap.
-        let start_xf = Xform { pos: Vec3::new(-47.058, 0.25, 17.702), rot: Mat3::IDENTITY };
-        let part_size = Vec3::new(1.25, 0.5, 6.75);
-        let part = Solid { xf: start_xf, size: part_size, kind: MeshKind::Block };
-        let click = Vec3::new(-46.91, 0.5, 18.13);
-        let clicked_face = surface_matrix(&part.geometry(), click, Vec3::Y);
-        let bbox = DragBox::new(start_xf, &[(start_xf, part_size)], 1);
-        let mut d = FreeDrag::begin(bbox, click, Some(clicked_face), Some(0.25), false);
-
-        let hit = Vec3::new(-47.058, 0.0, 17.702);
-        let ray = Ray { origin: hit + Vec3::Y * 20.0, dir: -Vec3::Y };
-        let surf = d.surface(&ray, Some((hit, Vec3::Y, baseplate))).unwrap();
-        let moved = d.target(surf, DragOpts { grid: Some(0.25), align: true, soft: None }).mul(&start_xf);
-        assert!((moved.pos.y - 0.25).abs() < 1e-5, "part sits flush on y=0: {:?}", moved.pos);
-        // All four side faces align to exact multiples of 0.25 (no .058 / .702 residue).
-        let min_x = moved.pos.x - part_size.x * 0.5;
-        let min_z = moved.pos.z - part_size.z * 0.5;
-        assert!((min_x / 0.25 - (min_x / 0.25).round()).abs() < 1e-4, "min_x={min_x} pos={:?}", moved.pos);
-        assert!((min_z / 0.25 - (min_z / 0.25).round()).abs() < 1e-4, "min_z={min_z} pos={:?}", moved.pos);
-
-        // Flat terrain surface (DragHit::Surface) must ALSO snap to the 0.25 world grid,
-        // and extending over empty space afterwards must keep the snapped grid.
-        let mut d_terrain = FreeDrag::begin(bbox, click, Some(clicked_face), Some(0.25), false);
-        let terrain_hit = Vec3::new(-47.058, 0.0, 17.702);
-        let terrain_surf = d_terrain
-            .surface_hit(&ray, Some(DragHit::Surface(terrain_hit, Vec3::Y)))
-            .unwrap();
-        let on_terrain = d_terrain
-            .target(terrain_surf, DragOpts { grid: Some(0.25), align: true, soft: None })
-            .mul(&start_xf);
-        let t_min_x = on_terrain.pos.x - part_size.x * 0.5;
-        let t_min_z = on_terrain.pos.z - part_size.z * 0.5;
-        assert!((on_terrain.pos.y - 0.25).abs() < 1e-5, "terrain pos.y={:?}", on_terrain.pos);
-        assert!((t_min_x / 0.25 - (t_min_x / 0.25).round()).abs() < 1e-4, "t_min_x={t_min_x} pos={:?}", on_terrain.pos);
-        assert!((t_min_z / 0.25 - (t_min_z / 0.25).round()).abs() < 1e-4, "t_min_z={t_min_z} pos={:?}", on_terrain.pos);
-
-        // Extending the terrain plane over empty space still snaps cleanly to 0.25.
-        let ext_hit = Vec3::new(-12.314, 0.0, 8.887);
-        let ext_ray = Ray { origin: ext_hit + Vec3::Y * 20.0, dir: -Vec3::Y };
-        let ext_surf = d_terrain.surface_hit(&ext_ray, None).unwrap();
-        let on_ext = d_terrain
-            .target(ext_surf, DragOpts { grid: Some(0.25), align: true, soft: None })
-            .mul(&start_xf);
-        let e_min_x = on_ext.pos.x - part_size.x * 0.5;
-        let e_min_z = on_ext.pos.z - part_size.z * 0.5;
-        assert!((e_min_x / 0.25 - (e_min_x / 0.25).round()).abs() < 1e-4, "e_min_x={e_min_x} pos={:?}", on_ext.pos);
-        assert!((e_min_z / 0.25 - (e_min_z / 0.25).round()).abs() < 1e-4, "e_min_z={e_min_z} pos={:?}", on_ext.pos);
-    }
-
-    #[test]
-    fn repeated_move_and_resize_steps_have_no_drift() {
-        let mut size = Vec3::new(4.0, 1.2, 2.0);
-        let mut pos_y = 0.6f32;
-        // First resize steps 1.2 -> 1.45 cleanly; 20 more steps of +0.25 reach exact 6.45.
-        let d0 = snap_scale_delta(size.y, 0.30, 0.25, false);
-        let (s0, g0) = scaled_size(size, 1, d0, false, false);
-        size = s0;
-        pos_y += g0 * 0.5;
-        assert!((size.y - 1.45).abs() < 1e-6);
-        assert!((pos_y - 0.725).abs() < 1e-6);
-        for step in 1..=20 {
-            let d = snap_scale_delta(size.y, 0.25, 0.25, false);
-            let (s, g) = scaled_size(size, 1, d, false, false);
-            size = s;
-            pos_y += g * 0.5;
-            let want = 1.45 + 0.25 * step as f32;
-            assert!((size.y - want).abs() < 1e-5);
-            assert!((pos_y - want * 0.5).abs() < 1e-5);
-        }
-        // Repeated snapped Move steps of 0.1 and 0.25 stay exact.
-        let mut x = 0.0f32;
-        for i in 1..=40 {
-            x += rustudio_core::math::snap(0.249, 0.25);
-            assert_eq!(x, 0.25 * i as f32);
-        }
-        assert_eq!(rustudio_core::math::snap(0.375, 0.25), 0.5);
-        assert_eq!(rustudio_core::math::snap(0.36, 0.1), 0.4);
     }
 }
 
@@ -3445,37 +2160,5 @@ mod mode_tests {
         assert!(m.abs_diff_eq(Mat3::IDENTITY, 1e-6), "{m:?}");
         let m = snap_rotation_to_primary(studio_cases::ang(0.0, 80.0, 0.0));
         assert!(m.abs_diff_eq(Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2), 1e-6), "{m:?}");
-    }
-
-    #[test]
-    fn terrain_surface_drag_places_part_on_voxels() {
-        let mut vox = rustudio_core::terrain::Voxels::empty();
-        for x in -4..=4 {
-            for z in -4..=4 {
-                vox.set([x, 0, z], 2, 1.0); // Full grass slab at y=0 -> rendered top surface at y ≈ 6.0
-                vox.set([x, 1, z], rustudio_core::terrain::WATER, 1.0); // Water above is ignored
-            }
-        }
-        let ray = Ray { origin: Vec3::new(0.0, 20.0, 0.0), dir: -Vec3::Y };
-        let (t, hit, n) = ray_terrain_surface(&vox, &ray, 100.0).expect("ray hits solid terrain through water");
-        assert!(t > 12.0 && t < 16.0, "expected hit on rendered top mesh near y=6, got t={t} hit={hit:?}");
-        assert!(hit.y >= 5.5 && hit.y <= 6.5, "hit should sit on actual rendered top (~6.0), got {hit:?}");
-        assert!(n.y > 0.9, "expected upward normal, got {n:?}");
-
-        let part_xf = Xform { pos: Vec3::new(0.0, 10.0, 0.0), rot: Mat3::IDENTITY };
-        let part_size = Vec3::new(4.0, 2.0, 4.0);
-        let mut d = FreeDrag::begin(
-            DragBox::new(part_xf, &[(part_xf, part_size)], 1),
-            part_xf.pos,
-            None,
-            None,
-            false,
-        );
-        let surf = d.surface_hit(&ray, Some(DragHit::Surface(hit, n))).expect("surface on terrain");
-        let moved = d.target(surf, DragOpts { grid: None, align: true, soft: None }).mul(&part_xf);
-        // Bottom of the 2-stud-tall part rests directly on the rendered terrain mesh (never sunk under it).
-        assert!((moved.pos.y - (hit.y + 1.0)).abs() < 0.05, "part should sit flush on terrain: {moved:?} vs hit {hit:?}");
-        assert!(obb_overlaps_terrain(&vox, &Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: Mat3::IDENTITY }, part_size, 0.02));
-        assert!(!obb_overlaps_terrain(&vox, &Xform { pos: Vec3::new(0.0, 10.0, 0.0), rot: Mat3::IDENTITY }, part_size, 0.02));
     }
 }

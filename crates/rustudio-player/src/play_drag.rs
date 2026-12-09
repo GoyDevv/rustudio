@@ -23,6 +23,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
+/// Clears any active drag state when Play stops.
+pub(super) fn reset() {
+    ACTIVE.with(|a| *a.borrow_mut() = None);
+}
+
 /// The face normal of `part`'s box nearest the point `p`.
 fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     let Some(x) = rustudio_render::scene::xform_of(d, part) else { return Vec3::Y };
@@ -93,17 +98,8 @@ impl Game {
             ACTIVE.with(|a| *a.borrow_mut() = None);
             return;
         };
-        let mut edges = buttons.iter().filter_map(|(b, down)| (*b == 1).then_some(*down)).peekable();
-        if edges.peek().is_none() {
-            self.drag_detector_step(player, pointer, false, false);
-        } else {
-            for down in edges {
-                self.drag_detector_step(player, pointer, down, !down);
-            }
-        }
-    }
-
-    fn drag_detector_step(&mut self, player: Ref, pointer: Option<super::game::Pointer>, pressed: bool, released: bool) {
+        let pressed = buttons.iter().any(|(b, d)| *b == 1 && *d);
+        let released = buttons.iter().any(|(b, d)| *b == 1 && !*d);
         let mode = self.mode_key_down();
         let active = ACTIVE.with(|a| *a.borrow());
         // A drag the server dropped (detector destroyed, session restarted).

@@ -91,9 +91,9 @@ pub const START_CAMERA_PITCH_DEG: f32 = -24.0;
 pub const MOVE_SNAP: f32 = 1.0; // studs; the Scale tool snaps to the same increment
 pub const ROTATE_SNAP_DEG: f32 = 45.0; // Studio Home toolbar rotate increment
 pub const MIN_PART_SIZE: f32 = 0.001;
-pub const GIZMO_ARROW_PX: f32 = 180.0;
-pub const GIZMO_RING_PX: f32 = 160.0;
-pub const GIZMO_HIT_PX: f32 = 19.2;
+pub const GIZMO_ARROW_PX: f32 = 90.0;
+pub const GIZMO_RING_PX: f32 = 80.0;
+pub const GIZMO_HIT_PX: f32 = if cfg!(target_os = "android") { 22.0 } else { 10.0 };
 /// Box select starts once the mouse is 3 px from the press
 /// (DraggerFramework DragSelector.updateDrag: `(location - start).Magnitude < 3`).
 pub const DRAG_SELECT_MIN_PX: f32 = 3.0;
@@ -174,21 +174,9 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
             v.clamp(0.0, ENV_SCALE_MAX)
         }
         ("Lighting", "ShadowSoftness") => v.clamp(0.0, SHADOW_SOFTNESS_MAX),
-        // Fire / Smoke / legacy particle clamps (
-        // Fire::setSize, Fire::setHeat, Fire::setLTM,
-        // Smoke::setSize, Smoke::setRiseVelocity,
-        // Smoke::setOpacity, Smoke::setLTM ).
-        ("Fire", "Size" | "size") => v.clamp(FIRE_SIZE_MIN, FIRE_SIZE_MAX),
-        ("Fire", "Heat") => v.clamp(FIRE_HEAT_MIN, FIRE_HEAT_MAX),
-        ("Smoke", "Size") => v.clamp(SMOKE_SIZE_MIN, SMOKE_SIZE_MAX),
-        ("Smoke", "RiseVelocity") => v.clamp(SMOKE_RISE_MIN, SMOKE_RISE_MAX),
-        ("Smoke", "Opacity") => v.clamp(0.0, 1.0),
-        // Explosion setter clamps (BlastRadius, DestroyJointRadiusPercent, LocalTransparencyModifier).
-        ("Explosion", "BlastRadius") => v.clamp(0.0, EXPLOSION_BLAST_RADIUS_MAX),
-        ("Explosion", "DestroyJointRadiusPercent") => v.clamp(0.0, 1.0),
-        ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
-            v.clamp(0.0, 1.0)
-        }
+        ("Humanoid", "WalkSpeed" | "JumpHeight" | "MaxHealth") => v.max(0.0),
+        ("Humanoid", "JumpPower") => v.clamp(0.0, 1000.0),
+        ("Humanoid", "MaxSlopeAngle") => v.clamp(0.0, 89.9),
         _ => return None,
     })
 }
@@ -211,13 +199,9 @@ pub fn format_time_of_day(hours: f32) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 pub const MAX_LIGHTS: usize = 256; // nearest lights drawn per frame
-pub const LIGHT_CELL_STUDS: f32 = 24.0; // light_cells.rs: near cascade cell edge (estimate: rustudio's own culling; a Range-120 light spans 11 cells a side)
-pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // near cascade cells around the camera (576 × 288 × 576 studs)
-pub const LIGHT_CELL_MID_STUDS: f32 = 160.0; // light_cells.rs: mid cascade cell edge for lights reaching past the near box
-pub const LIGHT_CELL_MID_DIMS: [usize; 3] = [24, 12, 24]; // mid cascade cells around the camera (3840 × 1920 × 3840 studs)
-pub const LIGHT_CELL_FAR_DIMS: [usize; 3] = [16, 8, 16]; // far cascade cells fitted to the tight AABB of any light reaching past the mid box
-pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds across all cascades; with more the grid is off for the frame
-pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
+#[cfg(target_os = "android")]
+pub const SHADOW_MAP_TEXELS: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
 pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
@@ -227,10 +211,7 @@ pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8
 pub const LIGHT_TEST_TOLERANCE: u8 = 8; // self-test: lit colours within this many levels (0-255) of Studio's
 // Light grid skylight (lightgrid.rs; Studio measurements "Light grid
 // (skylight)"): read from Studio and a running Studio.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const LIGHTGRID_CHUNKS: [usize; 3] = [8, 4, 8]; // chunks (32×16×32 voxels of 4 studs) in Studio's grid: 1024×256×1024 studs
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32/iOS/Android (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
 pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the shaders read the grid (DefaultUnified*VS, SmoothClusterVS: pos + normal × 6)
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
 pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies) at most this often
@@ -241,14 +222,8 @@ pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light 
 // (Future: shadow maps, hard; Soft: its 4-stud lighting voxels, which a
 // closed room keeps the light in but an open wall lets it round); Shadows
 // off goes through everything.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const LIGHTOCC_CELLS_XZ: usize = 128; // voxels per side
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-pub const LIGHTOCC_CELLS_XZ: usize = 64; // 6× fewer voxels on wasm32/iOS/Android
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const LIGHTOCC_CELLS_Y: usize = 48; // voxels tall
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-pub const LIGHTOCC_CELLS_Y: usize = 32;
 pub const LIGHTOCC_VOXEL_SOFT: f32 = 4.0; // studs per voxel, LightingStyle Soft (Studio's lighting voxels)
 pub const LIGHTOCC_VOXEL_REAL: f32 = 2.0; // studs per voxel, Realistic (finer for its shadow-mapped lights; estimated)
 pub const LIGHTOCC_AHEAD: f32 = 0.6; // grid centre this many half-widths ahead of the camera (estimated: Place B Newer N4's lights are 250 studs ahead)
@@ -263,7 +238,15 @@ pub const LIGHTOCC_MAX_STEPS: f32 = 24.0; // samples per light at most (one per 
 // Studio's encoded SrcAlpha blend (checks/laser-tag-parity/render/findings.md).
 
 // Undo
+#[cfg(target_os = "android")]
+pub const UNDO_LIMIT: usize = 50;
+#[cfg(not(target_os = "android"))]
 pub const UNDO_LIMIT: usize = 500;
+#[cfg(target_os = "android")]
+pub const UNDO_BYTE_BUDGET: usize = 24 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+pub const UNDO_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+pub const UNDO_PENDING_CAP: usize = 10_000;
 pub const UNDO_MERGE_MS: u64 = 700;
 
 // Harness
@@ -321,7 +304,6 @@ pub const CHARACTER_RADIUS: f32 = 1.0;
 pub const CHARACTER_HALF_HEIGHT: f32 = 1.5; // capsule: 5 studs tall
 pub const CHARACTER_HOVER: f32 = 0.05; // the character controller keeps its capsule this far off what it stands on; the rig is lowered by it so the feet touch (Studio: root rests HipHeight + half the root part above the floor exactly, tools/fidelity restingHeight)
 pub const RESPAWN_TIME: f32 = 5.0; // Players.RespawnTime default
-pub const PLAY_JOIN_DELAY_S: f64 = 0.077; // Play: server game time before the local player joins (PlayerAdded, then the client's scripts): Studio 0.679 logs, 187 Play sessions, PlaySolo waypoint kPSMServerRanCB to the server's "Player … added": median 77 ms (p10 55, p90 104; the client had its join snapshot at a median 101 ms)
 pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (estimated)
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default
 pub const PLAYER_NAME: &str = "Player"; // offline Studio names the Play player "Player" (seen in an offline Studio)
@@ -343,13 +325,30 @@ pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
 ];
 pub const JUMP_TAKEOFF_FACTOR: f32 = 1.06; // Humanoid jump: commanded speed (JumpPower, or √(2gh)/1.06) leaves at 1.06× (Studio, constant .rdata Studio); Studio: 7.27 studs at JumpPower 50, 28.86 at 100
 pub const JUMP_SPEED_MAX: f32 = 1000.0; // JumpHeight's commanded speed is clamped to [0, 1000] (Studio, .rdata Studio)
-pub const POINTER_ACTION_WHEEL_PER_NOTCH: f32 = 0.5; // UserInputService.PointerAction's wheel per notch (a MouseWheel InputObject's Position.Z is 1): Studio's camera, which zooms by PointerAction, went 12.5 → 23.375 → 14.917 → 19.146 studs for one Qt wheel event of −3 / +2 / −1 notches, the ZoomController step for 0.5 per notch; Roblox: "On Windows, wheel delta = 0.5 for PointerAction but 1 for InputObjects" (devforum 3505033)
+pub const WHEEL_INPUT_PER_NOTCH: f32 = 0.5; // the game's wheel input (InputObject.Position.Z, PointerAction) per notch: Studio's camera zoomed 12.5 → 23.375 → 14.917 → 19.146 studs for one Qt wheel event of −3 / +2 / −1 notches, the ZoomController step for 0.5 per notch
 pub const CAMERA_TYPE_CUSTOM: u32 = 5; // Enum.CameraType.Custom: a joining client's camera
 pub const CHARACTER_SKIN: [u8; 3] = [245, 205, 48]; // head and arms: Studio's offline Play character (offline Studio: Head / RightUpperArm.Color)
 pub const CHARACTER_SHIRT: [u8; 3] = [13, 105, 172]; // torso (offline Studio: UpperTorso / LowerTorso.Color)
 pub const CHARACTER_PANTS: [u8; 3] = [164, 189, 71]; // legs (offline Studio: RightUpperLeg / LeftLowerLeg.Color)
 pub const WAIT_MIN_S: f64 = 0.0333; // legacy wait(): shortest wait (Roblox docs: about 1/30 s)
 pub const WHEEL_POINTS_PER_NOTCH: f32 = 40.0; // egui's line scroll size
+pub const PINCH_NOTCHES_PER_DOUBLING: f32 = 4.0; // touch screens: a pinch that doubles the distance between the fingers zooms like 4 wheel notches (estimated; Roblox's touch camera zooms about the same distance for that pinch)
+pub const TOUCH_HOLD_MS: u64 = 320; // touch screens: a finger still this long is a press, then a drag (estimated; Android's own long-press timeout is 400 ms)
+pub const TOUCH_SLOP_POINTS: f32 = 8.0; // touch screens: moved this far before the hold, the finger scrolls / turns the camera instead (estimated; Android's touch slop is 8 dp)
+pub const TOUCH_LONG_PRESS_MS: u64 = 650; // touch screens: a finger still this long on the chrome is a right click: context menus, the text fields' Cut / Copy / Paste menu (estimated; Android's own long-press timeout is 400 ms, iOS's 500 ms; leaves a hold-then-drag 330 ms to start moving after the hold)
+pub const TOUCH_FLING_STOP_POINTS_PER_S: f32 = 40.0; // touch screens: a fling slower than this stops (estimated)
+pub const TOUCH_FLING_DECAY_PER_S: f32 = 2.8; // touch screens: fling speed decays by e^-2.8 per second, halving about every 0.25 s (estimated)
+pub const TOUCH_FLING_WINDOW_MS: u64 = 100; // touch screens: the lift's speed is averaged over the finger's last 100 ms (estimated)
+pub const TOUCH_STICK_RADIUS_POINTS: f32 = 56.0; // touch screens, Play: the movement stick's knob moves this far from where the finger landed (estimated; Roblox's dynamic thumbstick is about this size)
+pub const TOUCH_STICK_DEAD_POINTS: f32 = 10.0; // touch screens, Play: the stick does nothing inside this radius (estimated)
+pub const TOUCH_JUMP_SIZE_POINTS: f32 = 72.0; // touch screens, Play: the jump button's side (estimated; Roblox's is 70 × 70)
+pub const TOUCH_JUMP_MARGIN_POINTS: f32 = 28.0; // touch screens, Play: the jump button's distance from the view's bottom-right corner (estimated)
+pub const TOUCH_TAP_MS: u64 = 300; // the game's fingers: lifted within this of landing, and within TOUCH_TAP_SLOP_PX of where, a finger is a tap (UserInputService.TouchTap, TouchTapInWorld, GuiObject.TouchTap) (estimated; Android's tap timeout is 300 ms... iOS's about the same)
+pub const TOUCH_TAP_SLOP_PX: f32 = 12.0; // the game's fingers: a tap moves less than this (estimated; Roblox's own tap tolerance is about this)
+pub const TOUCH_LONG_PRESS_GAME_MS: u64 = 500; // the game's fingers: a finger still this long is a long press (UserInputService.TouchLongPress, state Begin; then Change as it moves, End at the lift) (estimated; iOS's UILongPressGestureRecognizer default, which Roblox's gestures follow)
+pub const TOUCH_PAN_SLOP_PX: f32 = 10.0; // the game's fingers: moved this far, a finger starts a pan (UserInputService.TouchPan) (estimated; iOS's pan recognizer starts at 10 pt)
+pub const TOUCH_SWIPE_MIN_PX_PER_S: f32 = 1000.0; // the game's fingers: a lift faster than this, after a pan, is a swipe (UserInputService.TouchSwipe) (estimated)
+pub const TOUCH_SWIPE_MIN_PX: f32 = 50.0; // the game's fingers: a swipe travels at least this far (estimated)
 pub const R15_HIP_HEIGHT: f32 = 2.0; // Humanoid.HipHeight of Studio's default R15 body (content/avatar/characterR15DynamicHeadV2.rbxm)
 #[cfg_attr(not(test), allow(dead_code))] // checked by rig::hip_tests
 pub const R15_PLAY_HIP_HEIGHT: f32 = 2.192423; // HipHeight of Studio's own Play character with default scales (tools/fidelity physics capture, control place); the body file's legs scaled to R15_DEFAULT_PART_SIZES give the same
@@ -363,57 +362,6 @@ pub const JUMP_POWER: f32 = 50.0; // Humanoid.JumpPower default (used when UseJu
 #[allow(dead_code)] // used by library.luau __rs_seat (same number)
 pub const SEAT_WELD_MIN_ROOT_HEIGHT: f32 = 0.05; // R6 SeatWeld C1.Y = -(max(root.Size.Y, 0.05) × 0.5 + 0.5); R15 from the rig attachments (library.luau __rs_seat)
 pub const PLAYER_SCRIPTS_DEFAULT_IAS: bool = false; // Workspace.PlayerScriptsUseInputActionSystem Default means the classic PlayerScripts (Roblox's rollout phase 1, 2026; phase 2 — Default = Enabled — not before early 2027; devforum "Input Action System: PlayerScripts rollout" t/4678416). Flip when Roblox does.
-// Server Authority (crates/rustudio-core/src/authority.rs)
-pub const USE_FIXED_SIMULATION_DEFAULT: bool = false; // Workspace.UseFixedSimulation Default: off. RolloutState Default tracks the engine's rollout phase and fixed simulation is opt-in today (Roblox's RolloutState docs; the Server Authority "Full Release" post). Flip when Roblox does
-pub const NEXT_GEN_REPLICATION_DEFAULT: bool = false; // Workspace.NextGenerationReplication Default: off, for the same reason (opt-in today)
-pub const SIM_HZ: f64 = 60.0; // fixed simulation (UseFixedSimulation, AuthorityMode Server): simulation frames per second. Roblox's docs, Enum.StepFrequency: "the Roblox simulation pipeline runs at 60 Hz"; Studio 0.749: 1/60 s frames, time() = frame / 60
-pub const SIM_MAX_FRAMES_PER_TICK: u32 = 4; // fixed simulation: most simulation frames one rendered frame runs; the time past them is dropped, not owed (measured, Studio 0.749: frames of 0.9-1.0 s ran 4 on the server; equals MAX_FRAME_DT of 1/15 s)
-pub const SIM_STEP_FRAMES: [u32; 6] = [1, 2, 4, 6, 12, 60]; // Enum.StepFrequency Hz60, Hz30, Hz15, Hz10, Hz5, Hz1: simulation frames between BindToSimulation / BindToAnimation calls, due when the frame number is a multiple (Roblox's docs: each "divides that base rate"; Studio 0.749: deltaTime = this / 60, Hz30 at frames 0, 2, 4…)
-pub const SA_PREDICTION_RADIUS_GROWTH: f32 = 5.3; // Server Authority: the automatic prediction radius grows this many studs a second from 0 when the character spawns (measured, Studio 0.749: ~10 studs at 8 s, ~39 at 14 s, ~202 at 46 s)
-pub const SA_PREDICTION_RADIUS_MAX: f32 = 1024.0; // Server Authority: the prediction radius stops growing here (estimate: the default StreamingTargetRadius; the measurement never reached a cap)
-// Server Authority's attribute limits (NextGenerationReplication, the server's SetAttribute;
-// verified 1:1 from Studio binary, ):
-pub const SA_ATTR_MAX: usize = 64; // attributes an instance may hold: "Attribute count exceeds 64 attributes"
-pub const SA_ATTR_NAME_MAX: usize = 50; // UTF-8 bytes (0x32) in a name: "Attribute name exceeds 50 character limit (\"name\")"
-pub const SA_ATTR_STRING_MAX: usize = 50; // UTF-8 bytes (0x32) in a string value: "Attribute string value exceeds 50 character limit (\"name\")"
-pub const SA_ATTR_PAYLOAD_MAX: usize = 1024; // bytes of Σ (name byte length + SA_ATTR_ENTRY_OVERHEAD + value bytes): "Attribute total payload exceeds 1024 bytes"
-pub const SA_ATTR_ENTRY_OVERHEAD: usize = 6; // bytes per attribute besides its name and value
-/// Exact value bytes per attribute type for SA_ATTR_PAYLOAD_MAX:
-/// Bool 1, Vector2int16 2, Color3uint8 3, Int32/Float32/BrickColor/EnumItem 4,
-/// Vector3int16 6, Float64/Int64/Vector2/UDim/NumberRange 8, Vector3/Color3 12,
-/// UDim2/Rect 16, Font 21 (0x15), CFrame 49 (0x31). Strings are `4 + len`,
-/// ColorSequence is `4 + 20 * keypoints`, NumberSequence is `4 + 12 * keypoints`.
-pub const SA_ATTR_VALUE_BYTES: &[(&str, usize)] = &[
-    ("bool", 1),
-    ("Vector2int16", 2),
-    ("Color3uint8", 3),
-    ("Int32", 4),
-    ("Float32", 4),
-    ("BrickColor", 4),
-    ("EnumItem", 4),
-    ("Vector3int16", 6),
-    ("number", 8),
-    ("Vector2", 8),
-    ("UDim", 8),
-    ("NumberRange", 8),
-    ("Vector3", 12),
-    ("Color3", 12),
-    ("UDim2", 16),
-    ("Rect", 16),
-    ("Font", 21),
-    ("CFrame", 49),
-    ("other", 16),
-];
-pub const SA_ATTR_STRING_OVERHEAD: usize = 4;
-pub const SA_ATTR_COLOR_SEQ_KEYPOINT_BYTES: usize = 20; // 0x14
-pub const SA_ATTR_NUMBER_SEQ_KEYPOINT_BYTES: usize = 12; // 0x0c
-// AuroraService client prediction, misprediction & rollback constants
-pub const SA_WORLD_STEPS_PER_SIM_FRAME: u32 = 4; // 240 Hz world steps per 60 Hz sim frame
-pub const SA_MISPREDICT_TOLERANCE: f32 = 0.1; // 100 * 0.001f (iRam_14cafa840 * DAT_148aa58c8)
-pub const SA_MISPREDICT_STEP_WINDOW: u32 = 4; // iRam_14cafa858 (1) * 4 world steps = 1/60 s
-pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // DAT_148a6d730 = 0.5f in |a-b| > (|a|+1)*tol*0.5
-pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
-pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
@@ -436,7 +384,6 @@ pub const SWIM_FLOAT_SPEED_R6: f32 = 0.446; // the same for R6 (Studio: 0.446 ev
 pub const SWIM_SURFACE_GAP: f32 = 0.19; // the float fades to 0 at the water's surface − this (root centre, studs) …
 pub const SWIM_SURFACE_FADE: f32 = 0.27; // … over this depth (Studio R15 in an 8-deep pool: 1.63 at 7.21, 1.28 at 7.60, 0.26 at 7.77, round 23 movement_probe water; was a step at the capsule centre + 1.5, which stopped at 7.19)
 pub const SWIM_ENTER_WATER: f32 = 0.5; // water occupancy at the root that starts Swimming
-pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plastic 0.7 float, Concrete 2.4 / Metal 7.85 sink)
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table Studio), else (index 1, "UpperTorso" .rdata Studio)
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table Studio), else (index 6, "Torso" .rdata Studio)
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty
@@ -444,78 +391,35 @@ pub const BENCH_WARMUP_S: f32 = 3.0; // frames ignored after load / Play start b
 pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)
 pub const JOURNAL_LIMIT: usize = 1_000_000; // change-journal entries kept before readers must rebuild
-pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch cell: each is culled, and rebuilt when its parts change, on its own
+pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch culling cell
 pub const LOD_MIN_PX: f32 = 1.0; // parts whose bounding radius covers fewer pixels are skipped
-pub const STATIC_SETTLE_S: f32 = 0.5; // a cell's new parts join its static batches this long after the first of them arrived
-pub const PENDING_MAX: usize = 4096; // ...or as soon as this many wait in one cell
+pub const STATIC_SETTLE_S: f32 = 0.5; // new parts join the static batches after this long without more new parts
+pub const PENDING_MAX: usize = 4096; // ...or as soon as this many are waiting
 pub const DYNAMIC_SETTLE_S: f32 = 5.0; // a per-frame part this long without changes rejoins the static batches
-pub const STATIC_CELL_BUDGET_MS: f32 = 2.0; // static cells snapshotted and written per frame for at most this long, nearest the camera first (the sorting runs on a worker); the rest wait (estimated; Roblox gives part updates FIntGfxPartInvalidationBudgetMs = 4 a frame, the draw resolve has 4 of its own here)
-pub const STATIC_CELL_BUILDS: usize = 64; // static cells being sorted on the worker at once (estimated)
-pub const STATIC_COMPACT_MIN: usize = 16; // a cell is rebuilt without its removed parts' slots once this many and a quarter of its slots are such (estimated)
+pub const STATIC_REBUILD_MIN_S: f32 = 3.0; // static rebuilds (a full re-sort + upload) at most this often
 pub const DEPTH_BIAS_STEP: f32 = 4e-7; // per-part relative depth nudge (16 steps) against coplanar flicker
-pub const DECAL_DEPTH_BIAS: i32 = 16; // Decals / Textures sit on their face's plane and win its depth test by this depth bias toward the camera: Studio's decal technique's RasterizerState depthBias (MaterialGenerator::createDecalMaterial)
-pub const DEPTH_BIAS_SLOPE_PER_UNIT: f32 = 1.0 / 32.0; // a depth bias's slope scale per unit of bias: Studio's Metal setDepthBias slopeScale and GL glPolygonOffset factor (depthBias × 0.03125)
-pub const DEPTH_BIAS_CLAMP_PER_UNIT: f32 = 1.0 / 524_288.0; // a depth bias's clamp per unit of bias: Studio's Metal setDepthBias clamp (depthBias × 2^-19)
-pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame, nearest the camera first; the rest wait for later frames, in Play a whole new scene too [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs = 4]; the editor still resolves a whole new scene at once
-pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
-pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
-pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
-pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
-pub const ANIM_LOD_INVERSE_VISIBILITY: [f32; 2] = [1000.0, 10000.0]; // the same ramp for a rig in view over 1/coverage − 1 of its bounding sphere; the smaller proportion wins [verified: matches Roblox, AnimationLodInverseVisibilityMinLod0/1]
-pub const ANIM_LOD_OUTSIDE_VIEW_DIST2: f32 = 10.0; // a rig out of view farther than this squared distance (studs²) is at proportion 2 [verified: matches Roblox, AnimationLodOutsideFrustumDistanceMaxLod0, compared with the squared distance]
-pub const ANIM_LOD_MAX_FRAMES_TO_SKIP: f32 = 8.0; // proportion p (0..3) poses a rig every ⌊(p − 1) / 2 · this⌋ frames, every frame below 2 [verified: matches Roblox, AnimationLodThrottleMaxFramesToSkip]
-pub const POSE_PARALLEL_MIN_RIGS: usize = 8; // a frame posing at least this many rigs simulated elsewhere solves them on POSE_THREADS threads, fewer on the calling thread (estimated: Roblox steps its Animators in a parallel-for; a few rigs cost less than waking workers)
-pub const POSE_THREADS: usize = 4; // threads other rigs' poses are solved on at most (estimated, as the character pool's 4)
 pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a world step runs on the stepping thread instead of rapier's rayon pool (fan-out costs more than it saves on small active sets). the NPC test place, 205 awake NPC bodies, release, load ~19: 2.5 ms of physics per frame on one thread against 4.6-7.7 ms on the pool
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
-pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
-// Replication apply budget (apply_budget.rs), Roblox's client packet budget
-// [verified: matches Roblox, with its DFInt defaults named below; its
-// ClientPacketLimiting fast flag is on].
-pub const APPLY_HEALTHY_PERCENT: f64 = 15.0; // a healthy apply step takes this share of the average frame (DFInt ClientPacketHealthyAllocationPercent)
-pub const APPLY_MIN_US: f64 = 1600.0; // ...and at least this long (DFInt ClientPacketMinMicroseconds)
-pub const APPLY_MAX_FRAME_US: f64 = 48_000.0; // a frame counts this long at most in the frame average (DFInt ClientPacketMaxFrameMicroseconds)
-pub const APPLY_FRAME_AVG_WEIGHT: f64 = 0.05; // the frame average's weight of each new frame [verified: matches Roblox]
-pub const APPLY_EXCESS_US: f64 = 500.0; // a step this much over its allowance was unhealthy (DFInt ClientPacketExcessMicroseconds)
-pub const APPLY_MAX_DELAY_MS: f64 = 100.0; // data older than this after an unhealthy step leaves the healthy budget for catch-up (DFInt ClientPacketMaxDelayMs)
-pub const APPLY_HEALTHY_MS_PER_S: f64 = 300.0; // unhealthy steps may take this many ms a second (a 0.3 s bucket draining over 2 s) before catch-up starts (DFInt ClientPacketHealthyMsPerSecondLimit)
-pub const APPLY_CATCH_UP_MS_PER_S: f64 = 750.0; // healthy steps fill this bucket (0.75 s draining over 2 s); once full, catch-up ends (DFInt ClientPacketUnhealthyContEscMsPerSecond)
-pub const APPLY_BUCKET_S: f64 = 2.0; // both buckets drain their capacity over this long [verified: matches Roblox]
-pub const APPLY_CATCH_UP_RATE: f64 = 60.0; // catch-up steps accrue at this rate [verified: matches Roblox]
-pub const APPLY_CATCH_UP_STEPS_PER_FRAME: f64 = 5.0; // catch-up steps a frame at most (DFInt MaxProcessPacketsStepsPerCyclic)
-pub const APPLY_CATCH_UP_STEPS_KEPT: f64 = 15.0; // catch-up steps carried to later frames at most (DFInt MaxProcessPacketsStepsAccumulated)
-pub const APPLY_CATCH_UP_WAITING_MAX: usize = 5; // waiting packets counted at most in a catch-up allowance [verified: matches Roblox]
-pub const APPLY_CATCH_UP_SCALING: f64 = 10.0; // packets × steps at most in a catch-up allowance (DFInt MaxProcessPacketsJobScaling)
-pub const APPLY_CATCH_UP_UNIT_S: f64 = 1.0 / 120.0; // a catch-up allowance is that many of these: at most 83 ms
 pub const BENCH_TURN_DEG_PER_S: f32 = 36.0; // edit-mode benchmark camera turn rate
 pub const BODY_MOVER_P_SCALE: f32 = 1.0; // legacy BodyMover P/D read as force (torque) per stud (radian) and per stud/s (rad/s) (estimated)
 pub const ALIGN_DAMPING_RATIO: f32 = 1.0; // AlignPosition/AlignOrientation: damped spring with natural frequency = Responsiveness (estimated)
 pub const CONSTRAINT_RIGID_FRACTION: f32 = 1.0; // LinearVelocity/AngularVelocity and RigidityEnabled aligns close this fraction of the error per step (estimated)
 pub const TERRAIN_COLLIDER_CELL: f32 = 64.0; // studs per side of one terrain triangle-mesh collider (estimated)
-pub const TERRAIN_STORE_LOG_MAX: usize = 16_384; // a shared terrain grid lists this many chunk changes for its readers to catch up by; a reader further behind copies the whole grid (terrain_store.rs; estimated: some hundreds of frames of a streamed map's arrivals)
 pub const TERRAIN_FRICTION: f32 = 0.4; // terrain collider friction, one value for all materials (estimated)
 pub const TERRAIN_ELASTICITY: f32 = 0.1; // terrain collider elasticity, one value for all materials (estimated)
 pub const CLICK_DISTANCE: f32 = 32.0; // ClickDetector.MaxActivationDistance default (Roblox docs)
 pub const CLICK_SEE_THROUGH: f32 = 0.95; // a ClickDetector click passes parts above this Transparency that have no detector (Studio probe: 0.95 blocks, 0.96 passes)
 pub const MOVE_TO_REACHED: f32 = 1.0; // Humanoid:MoveTo counts as reached within this many studs (estimated)
 pub const MOVE_TO_TIMEOUT_S: f32 = 8.0; // Humanoid:MoveTo gives up after 8 s (Roblox docs)
-pub const EXPLOSION_BLAST_RADIUS_MAX: f32 = 100.0; // Explosion.BlastRadius setter clamp
-pub const EXPLOSION_IMPULSE_SCALE: f32 = 0.00021929825; // Explosion linear impulse = dir * primRadius^2 * BlastPressure / 4560
-pub const EXPLOSION_ANGULAR_IMPULSE_FACTOR: f32 = 0.5; // Explosion angular impulse = linearImpulse * 0.5 * primRadius
-pub const EXPLOSION_MAX_PART_RADIUS_RATIO: f32 = 2.0; // parts with primRadius >= 2 * BlastRadius are skipped by Explosion
-pub const EXPLOSION_LIFETIME_BASE_S: f32 = 3.0; // Explosion auto-cleanup base duration: (r >= 1 ? 3 - 1/r : 3) / max(TimeScale, 0.01)
-pub const EXPLOSION_MIN_TIMESCALE: f32 = 0.01; // minimum TimeScale divisor for Explosion auto-cleanup
-pub const EXPLOSION_CRATER_BOUND_MAX: f32 = 128_004.0; // Explosion terrain crater upper coordinate guard
-pub const EXPLOSION_CRATER_BOUND_MIN: f32 = -128_000.0; // Explosion terrain crater lower coordinate guard
-pub const EXPLOSION_FLASH_S: f32 = 0.6; // legacy 2D flash timer (unused by 3D ExplosionEmitter)
+pub const EXPLOSION_PUSH: f32 = 0.0004; // speed change per (BlastPressure / mass) for unanchored parts hit (estimated)
+pub const EXPLOSION_MAX_SPEED: f32 = 150.0; // cap on that speed change, studs/s (estimated)
+pub const EXPLOSION_FLASH_S: f32 = 0.6; // how long the explosion flash shows (estimated)
 pub const CHAT_SHOW_S: f32 = 30.0; // chat lines stay over the viewport this long (estimated)
-pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API reports Pending is asked for again this many times (Roblox retries Pending items; the count is estimated)
-pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)
 pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may fall behind before it must rebuild
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
@@ -594,16 +498,6 @@ pub const ALIGN_DRAGGED_BY_DEFAULT: bool = true;
 /// Studio.DraggerSoftSnapMarginFactor (GlobalSettings_13.xml default 1):
 /// Snap to Parts snaps within 0.02 · sin(FieldOfView) · depth · this.
 pub const SOFT_SNAP_MARGIN: f32 = 1.0;
-/// Studio.DraggerMaxSoftSnaps (GlobalSettings_13.xml default 32): maximum
-/// soft snap candidates collected along a Move / Scale handle axis.
-pub const MAX_SOFT_SNAPS: usize = 32;
-/// Physical dragger IK solver (`PartMover.moveToWithIk` / `rotateToWithIk`):
-/// 16 outer iterations, move stiffness (0.85, 0.4), rotate stiffness (0.4, 0.85).
-pub const IK_STEP_ITERS: usize = 16;
-pub const IK_MOVE_TRANSLATE_STIFFNESS: f32 = 0.85;
-pub const IK_MOVE_ROTATE_STIFFNESS: f32 = 0.4;
-pub const IK_ROTATE_TRANSLATE_STIFFNESS: f32 = 0.4;
-pub const IK_ROTATE_ROTATE_STIFFNESS: f32 = 0.85;
 /// Collisions: a handle move that would overlap another part by more than
 /// this is pulled back (PartMover.isIntersectingOthers, ArePartsTouchingOthers).
 pub const COLLISION_OVERLAP: f32 = 0.001;
@@ -637,16 +531,6 @@ pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per 
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
 pub const FX_TRAIL_MAX_POINTS: usize = 2000; // trail points kept per Trail (estimated cap; MinLength 0.1 at 60 fps needs ~60 / s of Lifetime)
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
-pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)
-pub const FX_FAST_FORWARD_MAX_FRAMES: u32 = 10_000; // safety guard on FastForward(numFrames)
-pub const FIRE_SIZE_MIN: f32 = 2.0; // Studio Fire::getSize / setSize
-pub const FIRE_SIZE_MAX: f32 = 30.0; // Studio Fire::getSize / setSize
-pub const FIRE_HEAT_MIN: f32 = -25.0; // Studio Fire::getHeat / setHeat
-pub const FIRE_HEAT_MAX: f32 = 25.0; // Studio Fire::getHeat / setHeat
-pub const SMOKE_SIZE_MIN: f32 = 0.1; // Studio Smoke::getSize / setSize
-pub const SMOKE_SIZE_MAX: f32 = 100.0; // Studio Smoke::getSize / setSize
-pub const SMOKE_RISE_MIN: f32 = -25.0; // Studio Smoke::getRiseVelocity / setRiseVelocity
-pub const SMOKE_RISE_MAX: f32 = 25.0; // Studio Smoke::getRiseVelocity / setRiseVelocity
 pub const FX_MOON_PER_BRIGHTNESS: f32 = 0.115; // night: the moon lights a LightInfluence 1 particle at this × Lighting.Brightness, no N·L (measured: calibration o/n, offline Studio at ClockTime 0, Ambient 0.2, OutdoorAmbient 0.3: a white particle's light reads 0.308 at Brightness 2 and 0.07 at Brightness 0, inverting the tone curve; parts take MOON_IRRADIANCE_PER_BRIGHTNESS)
 pub const FX_LOCAL_SLOPE: f32 = 0.055; // a local light's light on effects falls this much per stud per unit of Brightness × Color², straight down to 0 at Range + FX_LOCAL_REACH, no N·L (measured: calibration q, offline Studio, PointLights Range 8 / 16 / 30 at Brightness 1 and 4: a white LightInfluence 1 particle reads 0.050–0.055 per stud at Range 8, 0.05–0.07 at 16, 0.04–0.056 at 30; Studio lights effects from its voxel light grid)
 pub const FX_LOCAL_REACH: f32 = 4.0; // studs past Range a local light still reaches effects (measured: calibration q, the light reaches 0 at Range + 4 for Range 8 and 16, + 2.5 for Range 30)
@@ -770,51 +654,29 @@ pub const GUI_TOPBAR_LEFT_CHAT: f32 = 128.0; // ... with the chat button (TopBar
 pub fn gui_topbar_left(chat: bool) -> f32 {
     if chat { GUI_TOPBAR_LEFT_CHAT } else { GUI_TOPBAR_LEFT }
 }
-// Device Simulator (devices.rs, crates/rustudio-player/src/device_view.rs)
-pub const DEVICE_FIT_PADDING_PX: f32 = 17.0; // Fit to window: free space round a device's frame (body and side buttons), measured on Studio's iPhone 14: 17 px in a 718 px panel upright, the landscape frame's buttons 17-19 px from the panel's edge; a frameless device fills the panel (Xbox One is 1080 high in 718 px)
-pub const DEVICE_BAR_HEIGHT: f32 = 27.0; // the simulator bar over the view (Studio 0.748, measured 1:1)
-pub const DEVICE_PILL_HEIGHT: f32 = 22.0; // the device / LAN / Q pills (measured), fully rounded
-pub const DEVICE_BAR_ICON: f32 = 13.0; // bar icons (measured: 12-14 px glyphs)
-pub const DEVICE_BAR_STEP: f32 = 20.0; // from one bar button to the next (measured: 19-20 px)
-pub const DEVICE_BAR_TEXT: f32 = 12.5; // the pills' text size (measured cap height; estimate)
-pub const DEVICE_SCROLLBAR: f32 = 8.0; // the view's scroll bar track while a device shows (measured: 12 screen px at 1.5x)
-pub const DEVICE_MENU_WIDTH: f32 = 168.0; // the device dropdown's width (measured: 250 screen px at 1.5x); names past it end in an ellipsis
-pub const DEVICE_NAME_MAX: usize = 200; // Manage devices: a custom device's name length (measured: Studio's device service refuses longer)
-pub const DEVICE_WIDTH_RANGE: (u32, u32) = (1, 7680); // custom device width in points (measured, Studio's device service limits)
-pub const DEVICE_HEIGHT_RANGE: (u32, u32) = (1, 4320); // ... height (measured)
-pub const DEVICE_DENSITY_RANGE: (u32, u32) = (72, 10000); // ... pixel density, PPI (measured)
-pub const DEVICE_KEYBOARD_RANGE: (u32, u32) = (0, 4320); // ... on-screen keyboard heights (measured)
-pub const DEVICE_MEMORY_MIN_GB: f32 = 0.5; // ... memory: a smaller Custom value is raised to this when the field loses focus, with no message (measured)
-pub const DEVICE_CALIBRATE_DPI: (f32, f32, f32) = (80.0, 250.0, 96.0); // Calibrate physical scaling: the slider's range and default, in screen DPI (measured: 80 at the left end, 96 at 9.4 % of the track; the right end from the slider's position, +-5)
-pub const DEVICE_CARD_INCHES: [f32; 2] = [3.37, 2.125]; // Calibrate's card: an ID card, 85.6 x 54 mm (Studio's text: "8.56 cm or 3.37 in wide")
-pub const TOUCH_LONG_PRESS_S: f64 = 0.5; // mouse-as-touch: a still press this long is TouchLongPress (measured in Studio's simulator: Begin after 0.5 s)
-pub const TOUCH_ROTATE_START_RAD: f32 = 0.1; // LeftAlt + drag: TouchRotate begins once the turn passes this (measured, about 0.1 rad)
-pub const TOUCH_TAP_SLOP: f32 = 8.0; // a press that moves less than this (GUI points) is still a tap, and pans only past it (estimate)
-pub const TOUCH_SWIPE_MIN_SPEED: f32 = 400.0; // a drag let go at this speed or faster (points/s) is a TouchSwipe (estimate)
-pub const TOUCH_MARKER_SIZE: f32 = 46.0; // the disc drawn per finger while LeftAlt is held (measured: about 46 points across)
-pub const DEVICE_MENU_ROW: f32 = 17.5; // a dropdown row (measured: 26 screen px at 1.5x)
 pub const GUI_FONT_EM_PER_TEXT_SIZE: f32 = 1.04; // font em = TextSize × this / (line height per em): a line is TextSize tall; the 1.04 matches TextService widths ("START GAME" in Oswald 14/18/24/32 → 46/58/78/104 px in Studio)
 pub const GUI_LEGACY_TEXT_SCALE: f32 = 1.5; // Font.Legacy (Arimo) is drawn at TextSize x this: a default TextLabel (Legacy 8) in Studio 0.747 draws "row 1" 26 px wide, 8 px tall (checks/plugins/widgets/captures/studio-wleft.png), Arimo at TextSize 12; other sizes not measured
 pub const GUI_MESSAGE_FILL: [f32; 4] = [0.5, 0.5, 0.5, 0.5]; // a Message's full-screen box, RGBA (Studio 0.747 Message::renderFullScreen: Adorn::rect2d over the whole view in Color4 (0.5, 0.5, 0.5, 0.5); a black sky reads 64,64,64 under it in the Roblox client)
 pub const GUI_MESSAGE_TEXT_SIZE: f32 = 14.0; // Message / Hint text: Font Legacy at this size, white, centred (Studio 0.747 Message::renderFullScreen / Hint::render2d: setPropsForLegacyAdornDraw2DTextCall(size 14, Legacy, XAlign centre, YAlign centre); a Message adds a black stroke, a Hint none)
 pub const GUI_MIN_FONT_SIZE: f32 = 0.01; // a text size of 0 or NaN (TextSize 0, TextScaled in a 0-tall box) is laid out at this size: Roblox draws nothing, and epaint refuses 0 (estimated; anything this small draws no visible glyph)
 pub const GUI_HINT_HEIGHT: f32 = 20.0; // a Hint's bar: opaque black, this many px from the top of the view, full width (Studio 0.747 Hint::render2d)
-pub const GUI_CULL_MARGIN: f32 = 64.0; // a GUI object whose box, grown by this many px (× its scale), misses its clip draws nothing of its own; its layout, text bounds and children are still worked out (estimated: room for text overflow and shadows outside the box)
-pub const GUI_BUTTON_HOVER_DARKEN: f32 = 0.3; // AutoButtonColor: background darkened 30% under the mouse
-pub const GUI_BUTTON_PRESS_LIGHTEN: f32 = 0.3; // AutoButtonColor: background lightened 30% toward white while pressed
+pub const GUI_BUTTON_HOVER_DARKEN: f32 = 0.3; // AutoButtonColor: background darkened this much under the mouse (estimated)
+pub const GUI_BUTTON_PRESS_DARKEN: f32 = 0.5; // ... and while pressed (estimated)
 pub const GUI_SELECTION_RGB: [u8; 3] = [0, 162, 255]; // GuiService.SelectedObject outline (estimated)
 pub const GUI_VIEWPORT_MAX_TRIS: usize = 3000; // ViewportFrame meshes are thinned to about this many triangles
 pub const GUI_SURFACE_LIFT: f32 = 0.01; // SurfaceGuis sit this far off the face (studs, estimated)
-pub const GUI_SURFACE_AFFINE_ERR_PX: f32 = 0.5; // AlwaysOnTop SurfaceGui triangles (world ones are projected by the GPU) whose colour / texture varies are split until screen-space (affine) interpolation is within this many pixels of perspective-correct; flat-colour ones never (projection keeps their edges exact). Round 20: the old fixed 40 px split made 2.1M triangles per Place B frame
+pub const GUI_SURFACE_AFFINE_ERR_PX: f32 = 0.5; // SurfaceGui triangles whose colour / texture varies are split until screen-space (affine) interpolation is within this many pixels of perspective-correct; flat-colour ones never (projection keeps their edges exact). Round 20: the old fixed 40 px split made 2.1M triangles per Place B frame
 pub const GUI_SCROLL_PX_PER_POINT: f32 = 1.0; // ScrollingFrame: CanvasPosition pixels per pixel of the scroll event
 pub const GUI_SCROLL_EASE_PULL: f32 = 0.21; // ScrollingFrame wheel glide, per 60 Hz frame: the speed wanted is this share of the distance left …
 pub const GUI_SCROLL_EASE_BLEND: f32 = 0.5; // … and the speed moves this far toward it (fitted to Studio 0.747's CanvasPosition per frame for two notches, checks/plugins/widgets/captures/studio-widgets.txt: 0,8,24,42,56,68,77,84,89,92 | 103,120,139,154 … 200; within 3 px)
+pub const GUI_TOUCH_FLING_BLEND: f32 = 0.6; // ScrollingFrame under a finger: each move's speed moves the finger's remembered speed this far toward it (rustudio's own; no capture of Roblox's touch scrolling)
+pub const GUI_TOUCH_FLING_HOLD_MS: u64 = 80; // … a finger whose last move is older than this when it lifts had stopped: no fling (rustudio's own)
+pub const GUI_TOUCH_FLING_MIN_PX_S: f32 = 60.0; // … slower than this (GUI pixels a second) flings nothing (rustudio's own)
+pub const GUI_TOUCH_FLING_DECAY: f32 = 0.95; // … the flung canvas keeps this share of its speed each 60 Hz frame, and stops under half a pixel a frame (rustudio's own; Roblox's curve isn't captured)
 pub const GUI_SCROLL_PX_PER_NOTCH: f32 = 100.0; // FInt ScrollWheelDeltaAmount default (.data Studio, registered by Studio, used at Studio)
 pub const QUERY_GRID_CELL: f32 = 16.0; // studs: spatial grid cell for Raycast / GetPartBoundsInBox / GetPartsInPart
 pub const QUERY_GRID_MAX_CELLS: usize = 512; // parts spanning more cells than this are always tested
 pub const QUERY_GRID_SCAN_CELLS: usize = 4096; // queries covering more cells than this scan every part
-pub const MODEL_PART_LISTS: usize = 32; // models whose BasePart lists PivotTo / GetBoundingBox keep at once (chosen: a cache bound, no behaviour)
-pub const HANDLER_SPARE_THREADS: usize = 32; // finished signal-handler threads kept for reuse (chosen: a cache bound, no behaviour)
 pub const TELEPORT_MIN_STUDS: f32 = 0.5; // a script moving the HumanoidRootPart further than this teleports the character (estimated)
 
 /// How much each Material darkens a part's colour in Studio's Future
@@ -927,7 +789,7 @@ pub const SSAO_UPSAMPLE_DEPTH: f32 = 0.0008; // composite: neighbours within thi
 pub const LAMP0_GAIN: f32 = 0.9; // Lamp0 = this × Brightness × mix(k², k², ColorShift_Top²); k = the sky level (SKY_LEVELS)
 pub const LAMP1_GAIN: f32 = 0.36; // Lamp1 = this × Brightness × mix(k², 0, ColorShift_Bottom²): lights faces turned away from Lamp0
 pub const LAMP_COLOR_MEAN: f32 = 0.3333; // the colour mix's channel mean factor
-pub const LAMP_MOON_BELOW_SUN_Y: f32 = -0.3; // Lamp0 switches from sun to moon (-x, -y, +z) once sun.y drops below this
+pub const LAMP_MOON_BELOW_SUN_Y: f32 = -0.3; // Lamp0 comes from the moon (−sun) once the sun is lower than this
 
 // Local light shadows (Future / Realistic), as Studio (2026-11-05;
 // Studio measurements "Local light shadows"): its tiled part shading and a
@@ -940,29 +802,33 @@ pub const EVSM_SHADOW_BIAS: f32 = 0.0075; // Globals.shadowBias: minimum varianc
 pub const EVSM_BLEED_CUT: f32 = 0.2; // light-bleed reduction: clamp((p − 0.2) × 1.25) (the shader's constants)
 pub const LSHADOW_TAN_HALF_FOV: f32 = 1.053_774; // each cube face's projection scale 0.94896 = 1/tan(46.5°): 93° faces
 pub const LSHADOW_NEAR: f32 = 0.1; // face near plane (far = Range)
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(target_os = "android")]
+pub const LSHADOW_ATLAS: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 pub const LSHADOW_ATLAS: u32 = 2048; // rustudio's atlas side (Studio packs faces at 3/32 × 1/20 of its atlas; its size isn't read yet)
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub const LSHADOW_ATLAS: u32 = 1024; // 4× smaller VRAM (~12 MB vs ~48 MB) on iOS/Android while keeping 32×32 = 1024 faces (160 blocks)
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub const LSHADOW_FACE: u32 = 64; // pixels per small face; a light whose Studio chart is 256 px or more gets faces twice this (lshadow.rs big_faces). Studio's charts are 128-384 px; half of that here (estimate: a 2048 atlas holds a lobby's ~80 shadowed lights at 64 px; at 128 px only 42 fit)
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub const LSHADOW_FACE: u32 = 32;
-pub const LSHADOW_MAX_LIGHTS: usize = 128; // shadowed lights at once: Studio's 128 slots; a 2048 atlas has 10 × 16 = 160 blocks of six 64 px faces
-pub const LSHADOW_UPDATES_MIN: usize = 2; // lights whose shadow faces are brought up to date per frame at quality level 1: Studio's FInt RenderLocalLightUpdatesMin (lshadow.rs)
-pub const LSHADOW_UPDATES_MAX: usize = 8; // ... at level 21 (linear between): FInt RenderLocalLightUpdatesMax
-pub const LSHADOW_FADE_IN_S: f32 = 0.5; // a newly drawn light's shadow fades in: FInt RenderLocalLightFadeInMs 500
-pub const LSHADOW_ATLAS_USE: f32 = 0.65; // big faces only while the atlas stays this full: Studio's FInt RenderMaxShadowAtlasUsageBeforeDownscale 650 ‰
+#[cfg(target_os = "android")]
+pub const LSHADOW_FACE: u32 = 64;
+#[cfg(not(target_os = "android"))]
+pub const LSHADOW_FACE: u32 = 128; // pixels per face: 16×16 faces on a 2048 atlas (Studio shrinks faces as its atlas fills)
+pub const LSHADOW_MAX_LIGHTS: usize = 42; // shadowed lights at once: (2048/128)² faces / 6 (Studio has 128 slots)
 // The sun's shadow cascades (sun_shadow.rs; docs/MECHANICS.md "Sun shadow cascades").
 pub const SUN_CASCADE_SPLITS: [f32; 5] = [1e-5, 20.0, 45.0, 140.0, 600.0]; // view depths the four cascades span
+#[cfg(target_os = "android")]
+pub const SUN_CASCADE_TILES: [u32; 4] = [192, 384, 512, 1024];
+#[cfg(not(target_os = "android"))]
 pub const SUN_CASCADE_TILES: [u32; 4] = [384, 768, 1024, 2048]; // texels across each cascade's tile (a running Studio's atlas matrices)
 pub const SUN_CASCADE_SNAP: f32 = 8.0; // cascades 1..3 sit on a light-space grid of 2 × radius / this
 pub const SUN_CASCADE_PANCAKE: f32 = 64.0; // studs toward the sun a cascade's depth reaches beyond its sphere (a running Studio's matrices are 2 × radius + 64 deep)
 pub const SUN_CASCADE_CASTER_DEPTH: f32 = 2000.0; // studs toward the sun casters are gathered from
-pub const SUN_SHADOW_SWEEP: f32 = 2000.0; // studs a caster out of view is swept the way the sun's light travels: it casts only if that reaches the view (Studio 0.748 ShadowCascadeDispatchView::shouldVisitNode, its constant 2000)
 pub const SUN_CASCADE_UP_FLIP: f32 = 0.7; // light space's up turns from +Y to +Z when the light's |y| reaches this
 pub const SHADOW_SOFTNESS_BLUR: [f32; 2] = [1.71, 0.05]; // the blur's reach in studs = ShadowSoftness × [0] + [1] (as Studio); also what a cascade's sphere gives up for the shader's test
+#[cfg(target_os = "android")]
+pub const SUN_SHADOW_ATLAS: [u32; 2] = [1600, 1024];
+#[cfg(not(target_os = "android"))]
 pub const SUN_SHADOW_ATLAS: [u32; 2] = [3200, 2048]; // rustudio's atlas for the four tiles (Studio shares a 4096 × 7680 one with the local lights)
+#[cfg(target_os = "android")]
+pub const SUN_CASCADE_ORIGINS: [[u32; 2]; 4] = [[1408, 512], [1024, 512], [1024, 0], [0, 0]];
+#[cfg(not(target_os = "android"))]
 pub const SUN_CASCADE_ORIGINS: [[u32; 2]; 4] = [[2816, 1024], [2048, 1024], [2048, 0], [0, 0]]; // each tile's corner in that atlas
 pub const SUN_DIST: f32 = 580.0; // Globals.sunDist: the sun's map hands off to the voxel sun from here, over 1 / HYBRID_LERP_SLOPE studs
 pub const LIGHT_INNER: f32 = 0.71; // light record m1 = Range × 1000 + this: full brightness to this × Range (all lights read)
@@ -1203,7 +1069,6 @@ pub const HUMANOID_AIR_ACCEL: f32 = 143.0;
 // Instance collector (crates/rustudio-engine/src/runtime.rs Runtime::collect, src/play.rs collect_garbage).
 pub const GC_INTERVAL: f64 = 0.5; // seconds of Play between collector passes
 pub const GC_BUDGET: usize = 20_000; // unparented instances looked at per pass and side
-pub const GC_PASS_MS: f64 = 4.0; // wall time a collector pass may take per side; a pass cut short goes on the next frame (estimated: a welded map destroyed piece by piece made 37–57 ms passes twice a second; Roblox frees instances incrementally, its per-frame LuauGc job bounded by FInt LuaGcMaxKb)
 pub const GC_CYCLE_PASSES: usize = 2; // collector passes a Luau GC cycle is stepped over (each steps heap / this KB; keeps weak instance values clearing on quiet scripts)
 pub const GC_STEP_MIN_KB: usize = 256; // least Luau GC work per collector pass
 pub const GC_STEP_MAX_KB: usize = 16 * 1024; // most Luau GC work per collector pass (bounds the pass's time on huge heaps)
@@ -1288,15 +1153,8 @@ pub const GRASS_NEAR_SAMPLE_POINTS: [[f32; 2]; 32] = [
 /// A panel window (src/panels.rs) eframe couldn't show this many frames in
 /// a row is docked back into the main window (app.rs panel_windows).
 pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
-
-// Asset work off the render path (crates/rustudio-core/src/asset_work.rs, assets.rs MeshCache).
-pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the cores, at least one; estimated)
-pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
-pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
-pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame, so a cached AudioPlayer asset is ready in the frame it's parented; the rest decode on the workers (estimated: mp3s decoded here at 5-14 MB/s, so at most ~12 ms a frame; Roblox hands every AudioPlayer load off)
-pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box (and TextBounds) a layout-change pass works out; the rest wait for the next passes, their Changed that many frames late (estimated: a first read is ~50 µs, plus ~45 µs for its TextBounds; a game's ~2,200 at its start took 75-135 ms in one pass)
-pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
-pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the RobloxPlayer 0.747 binary names an "Is30FpsThrottleEnabled" setting)
+pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame; larger or later AudioPlayers decode on workers (upstream 91c5e9a)
+pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box a layout-change pass works out per frame (upstream 93b42d2)
 
 // --------------------------------------------------- physical properties
 
@@ -1379,17 +1237,13 @@ impl PhysicalProperties {
             .copied();
         let (_, density, elasticity, friction, ew, fw) =
             row.unwrap_or(("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0));
-        let acoustic_absorption = match name {
-            "Plastic" => 0.3,
-            _ => DEFAULT_ACOUSTIC_ABSORPTION,
-        };
         PhysicalProperties {
             density,
             friction,
             elasticity,
             friction_weight: fw,
             elasticity_weight: ew,
-            acoustic_absorption,
+            acoustic_absorption: DEFAULT_ACOUSTIC_ABSORPTION,
             default: false,
         }
     }

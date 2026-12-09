@@ -26,8 +26,6 @@ pub struct Artifacts {
     lib_dir: PathBuf,
     libs: Vec<String>,
     cpp_stdlib: Option<String>,
-    extra_link_dirs: Vec<PathBuf>,
-    extra_static_libs: Vec<String>,
 }
 
 impl Default for Build {
@@ -133,22 +131,6 @@ impl Build {
             fs::remove_dir_all(&build_dir).unwrap();
         }
 
-        let is_wasm_unknown = target == "wasm32-unknown-unknown";
-        let wasi_sdk: Option<PathBuf> = if is_wasm_unknown {
-            println!("cargo:rerun-if-env-changed=WASI_SDK_PATH");
-            let candidate = env::var_os("WASI_SDK_PATH")
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/wasi-sdk")));
-            let sdk = candidate
-                .filter(|p| p.join("bin/clang++").is_file() && p.join("share/wasi-sysroot").is_dir())
-                .expect(
-                    "Building Luau for wasm32-unknown-unknown requires wasi-sdk (set WASI_SDK_PATH or install to ~/.local/wasi-sdk)",
-                );
-            Some(sdk)
-        } else {
-            None
-        };
-
         // Configure C++
         let mut config = cc::Build::new();
         config
@@ -156,48 +138,6 @@ impl Build {
             .cargo_metadata(false)
             .std("c++17")
             .cpp(true);
-
-        if let Some(ref sdk) = wasi_sdk {
-            let sysroot = sdk.join("share/wasi-sysroot");
-            config
-                .compiler(sdk.join("bin/clang++"))
-                .archiver(sdk.join("bin/llvm-ar"))
-                .target("wasm32-wasip1")
-                .flag("--target=wasm32-wasip1")
-                .flag(format!("--sysroot={}", sysroot.display()))
-                // Re-enable standard Wasm-native C++ exceptions (try_table, matching wasi-sdk's eh/libc++.a).
-                .flag("-fexceptions")
-                .flag("-fwasm-exceptions")
-                .flag("-mllvm")
-                .flag("-wasm-use-legacy-eh=false")
-                .flag("-msimd128")
-                .flag("-mbulk-memory")
-                .flag("-mnontrapping-fptoint")
-                .flag("-msign-ext")
-                .define("_WASI_EMULATED_PROCESS_CLOCKS", None)
-                .define("_WASI_EMULATED_SIGNAL", None)
-                .define("_WASI_EMULATED_GETPID", None);
-            if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
-                config.opt_level(3);
-            }
-        }
-
-        // rustudio: Luau raises its errors as C++ exceptions (no
-        // LUA_USE_LONGJMP) and frees temporaries in destructors as they
-        // unwind (lvmload.cpp TempBuffer). cc passes no /EH flag to an
-        // MSVC-style compiler, and cl.exe without one catches C++ exceptions
-        // but runs no destructors on the way out: a bytecode load failing
-        // while it held a buffer (a constant table keyed by a nil constant)
-        // leaked it, and lua_close then failed close_state's
-        // `g->freepages[i] == NULL` assert, a __debugbreak (the engine lib
-        // tests died on Windows CI with STATUS_BREAKPOINT in
-        // damaged_bytecode_fails_the_load; reproduced with cl.exe 19.52
-        // under wine, 2026-12-05). /EHs unwinds as GCC and Clang do
-        // elsewhere; without `c`, an extern "C" function (the lua_* API)
-        // may throw too, as it does.
-        if config.get_compiler().is_like_msvc() {
-            config.flag("/EHs");
-        }
 
         // Extra compiler flags and include directories for the vendored C++.
         //
@@ -256,6 +196,11 @@ impl Build {
             config.define("NDEBUG", None);
             // this flag allows compiler to lower sqrt() into a single CPU instruction
             config.flag_if_supported("-fno-math-errno");
+            if !target.contains("msvc") {
+                config.flag_if_supported("-O3");
+                config.flag_if_supported("-ffp-contract=fast");
+                config.flag_if_supported("-fomit-frame-pointer");
+            }
         }
 
         config.include(&common_include_dir);
@@ -275,13 +220,34 @@ impl Build {
         let codegen_lib_name = "luaucodegen";
         let codegen_source_dir = luau_source_dir.join("CodeGen").join("src");
         let codegen_include_dir = luau_source_dir.join("CodeGen").join("include");
-        if self.enable_codegen && !is_wasm_unknown {
+        if self.enable_codegen {
             if target.ends_with("emscripten") {
                 panic!("codegen (jit) is not supported on emscripten");
             }
 
-            config
-                .clone()
+            let mut codegen = config.clone();
+            let native_codegen = target.starts_with("x86_64") || target.starts_with("aarch64");
+            if !native_codegen {
+                codegen
+                    .include(&codegen_include_dir)
+                    .include(&vm_include_dir)
+                    .define("LUACODEGEN_API", "extern \"C\"")
+                    .file(luau_source_dir.join("CodeGen").join("stub").join("lcodegen_unsupported.cpp"))
+                    .out_dir(&build_dir)
+                    .compile(codegen_lib_name);
+            } else {
+            if target.contains("android") {
+                // rustudio: CodeBlockUnwind.cpp declares __register_frame /
+                // __deregister_frame weak, so that a platform without them
+                // runs without native code. On Android they live in the
+                // libunwind.a every library links statically (Rust's std
+                // brings it in), and a weak reference pulls nothing out of
+                // an archive: strong references, so the link takes them (or
+                // says so: crates/rustudio-android/build.rs --no-undefined),
+                // instead of native code silently staying off.
+                codegen.define("LUAU_ENABLE_REGISTER_FRAME", None);
+            }
+            codegen
                 .include(&codegen_include_dir)
                 .include(&vm_include_dir)
                 .include(&vm_source_dir)
@@ -289,6 +255,7 @@ impl Build {
                 .add_files_by_ext_sorted(&codegen_source_dir, "cpp")
                 .out_dir(&build_dir)
                 .compile(codegen_lib_name);
+            }
         }
 
         // Build `Common` library
@@ -389,51 +356,6 @@ impl Build {
             .out_dir(&build_dir)
             .compile(vm_lib_name);
 
-        let mut extra_link_dirs = Vec::new();
-        let mut extra_static_libs = Vec::new();
-
-        if let Some(ref sdk) = wasi_sdk {
-            let sysroot = sdk.join("share/wasi-sysroot");
-            let shim_src = source_base_dir.join("wasi_shim.c");
-            println!("cargo:rerun-if-changed={}", shim_src.display());
-            cc::Build::new()
-                .warnings(false)
-                .cargo_metadata(false)
-                .compiler(sdk.join("bin/clang"))
-                .archiver(sdk.join("bin/llvm-ar"))
-                .target("wasm32-wasip1")
-                .flag("--target=wasm32-wasip1")
-                .flag(format!("--sysroot={}", sysroot.display()))
-                .file(&shim_src)
-                .out_dir(&build_dir)
-                .compile("luauwasishim");
-
-            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1/eh"));
-            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1"));
-            if let Ok(entries) = fs::read_dir(sdk.join("lib/clang")) {
-                for entry in entries.flatten() {
-                    let rt = entry.path().join("lib/wasm32-unknown-wasip1");
-                    if rt.is_dir() {
-                        extra_link_dirs.push(rt);
-                        break;
-                    }
-                }
-            }
-            for lib in [
-                "c++",
-                "c++abi",
-                "unwind",
-                "luauwasishim",
-                "c",
-                "wasi-emulated-process-clocks",
-                "wasi-emulated-signal",
-                "wasi-emulated-getpid",
-                "clang_rt.builtins",
-            ] {
-                extra_static_libs.push(lib.to_string());
-            }
-        }
-
         let mut artifacts = Artifacts {
             lib_dir: build_dir,
             libs: vec![
@@ -447,16 +369,10 @@ impl Build {
                 custom_lib_name.to_string(),
                 require_lib_name.to_string(),
             ],
-            cpp_stdlib: if is_wasm_unknown {
-                None
-            } else {
-                Self::get_cpp_link_stdlib(target, host)
-            },
-            extra_link_dirs,
-            extra_static_libs,
+            cpp_stdlib: Self::get_cpp_link_stdlib(target, host),
         };
 
-        if self.enable_codegen && !is_wasm_unknown {
+        if self.enable_codegen {
             artifacts.libs.push(codegen_lib_name.to_string());
         }
 
@@ -474,6 +390,17 @@ impl Build {
     fn get_cpp_link_stdlib(target: &str, host: &str) -> Option<String> {
         // Try to get value from the `CXXSTDLIB` env variable
         let kind = if host == target { "HOST" } else { "TARGET" };
+        // rustudio: the Android build sets these (.cargo/config.toml [env],
+        // c++_static); a change must rerun this script, or a cached build
+        // keeps linking the other library.
+        for name in [
+            format!("CXXSTDLIB_{target}"),
+            format!("CXXSTDLIB_{}", target.replace('-', "_")),
+            format!("{kind}_CXXSTDLIB"),
+            "CXXSTDLIB".to_string(),
+        ] {
+            println!("cargo:rerun-if-env-changed={name}");
+        }
         let res = env::var(format!("CXXSTDLIB_{target}"))
             .or_else(|_| env::var(format!("CXXSTDLIB_{}", target.replace('-', "_"))))
             .or_else(|_| env::var(format!("{kind}_CXXSTDLIB")))
@@ -507,17 +434,19 @@ impl Artifacts {
 
     pub fn print_cargo_metadata(&self) {
         println!("cargo:rustc-link-search=native={}", self.lib_dir.display());
-        for dir in &self.extra_link_dirs {
-            println!("cargo:rustc-link-search=native={}", dir.display());
-        }
         for lib in &self.libs {
-            println!("cargo:rustc-link-lib=static={lib}");
-        }
-        for lib in &self.extra_static_libs {
             println!("cargo:rustc-link-lib=static={lib}");
         }
         if let Some(ref cpp_stdlib) = self.cpp_stdlib {
             println!("cargo:rustc-link-lib={cpp_stdlib}");
+            // rustudio: the NDK's static libc++ is two archives; libc++abi
+            // (__cxa_throw, the personality routine, typeinfo) is the part
+            // that makes a Luau error unwind inside this library, with the
+            // libunwind.a the library carries (docs/ANDROID.md "Luau native
+            // code"). The NDK's clang adds it itself; a Rust link doesn't.
+            if cpp_stdlib == "c++_static" {
+                println!("cargo:rustc-link-lib=c++abi");
+            }
         }
         if let Some(version) = self.version() {
             println!("cargo:rustc-env=LUAU_VERSION={version}");

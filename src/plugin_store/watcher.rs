@@ -13,8 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-use rustudio_core::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::runtime::PluginRuntime;
 use super::{scan_local, Store};
@@ -39,15 +38,8 @@ pub struct Watcher {
 }
 
 fn stamp(p: &Path) -> Stamp {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return (None, super::web_fs::len(p).unwrap_or(0));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let m = std::fs::metadata(p).ok();
-        (m.as_ref().and_then(|m| m.modified().ok()), m.map(|m| m.len()).unwrap_or(0))
-    }
+    let m = std::fs::metadata(p).ok();
+    (m.as_ref().and_then(|m| m.modified().ok()), m.map(|m| m.len()).unwrap_or(0))
 }
 
 impl Watcher {
@@ -130,7 +122,6 @@ pub enum Level {
     Info,
     Warn,
     Error,
-    System,
 }
 
 /// Acts on folder changes when `reload_on_change` is on (else nothing, as

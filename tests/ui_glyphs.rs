@@ -34,17 +34,14 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                         (file, ch),
                         // Unicode transport/segmentation test data.
                         ("scripts.rs" | "writer.rs", '🦊')
-                            | ("jupiter.rs", '🦊' | '世' | '界')
                             | ("globals_parity.rs", '\u{200d}')
                         // The Studio font fixtures exercise runtime-provided fonts.
                             | ("gui.rs", 'ו' | 'ל' | 'ם' | 'ע' | 'ש' | '\u{200d}' | '\u{fe0f}' | '🛒')
-                            | ("ti.rs", '\u{0E00}'..='\u{0E7F}')
-                        // The Output stack marker and zero-width space are stripped before display.
+                        // The Output stack marker is stripped before display.
                             | ("runtime.rs" | "ui_shots.rs", '\u{2063}')
-                            | ("script_editor.rs", '\u{200b}')
-                    ) || (path.ends_with(Path::new("mcp").join("mod.rs"))
-                        && matches!(ch, '\u{0E00}'..='\u{0E7F}'))
-                    {
+                        // The Android clipboard's seed text is never shown.
+                            | ("clipboard.rs", '\u{200b}')
+                    ) {
                         continue;
                     }
                     glyphs

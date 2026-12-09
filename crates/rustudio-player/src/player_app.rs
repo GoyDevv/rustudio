@@ -26,13 +26,8 @@ struct PlayerApp {
     game: Game,
     host: PlayerHost,
     run: RunHarness,
-    /// Explicit multi-client count (`--play-multi N`, 0..=8) if passed; when
-    /// `None`, falls back to `rustudio_settings::clients()` (`--clients N` /
-    /// `RUSTUDIO_CLIENTS`) and uses multi-client Play when > 1.
-    multi_clients: Option<usize>,
     last_frame: Instant,
     last_work_ms: f32,
-    applied_theme_rev: u64,
     /// Ctrl+F6: the profiler over the lower part of the window.
     profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
 }
@@ -45,17 +40,9 @@ impl PlayerApp {
         open: Option<PathBuf>,
         run: RunHarness,
         demo: bool,
-        multi_clients: Option<usize>,
     ) -> Self {
         rustudio_engine::ti::install(ctx);
         theme::apply(ctx);
-        // Ctrl+Q is the game's, not a quit: egui closes the window on
-        // Command+Q by default, which is Ctrl+Q off macOS, and a game bound
-        // to Ctrl or Q lost the session. Roblox's Windows client doesn't quit
-        // on it; a Mac app does on Cmd+Q, so macOS keeps it.
-        if !cfg!(target_os = "macos") {
-            ctx.options_mut(|o| o.quit_shortcuts.clear());
-        }
         rustudio_engine::mouse_lock::note_window(wayland);
         let mut game = Game::new(rs);
         game.info(format!(
@@ -74,6 +61,9 @@ impl PlayerApp {
                 Ok(doc) => {
                     let n = doc.dom.descendants().count();
                     game.doc = doc;
+                    rustudio_engine::bytecode_cache::prewarm(
+                        rustudio_engine::bytecode_cache::collect_script_sources(&game.doc),
+                    );
                     if !game.use_saved_camera() {
                         game.frame_all();
                     }
@@ -103,9 +93,7 @@ impl PlayerApp {
         game.keep_game_settings = run.bench.is_none() && run.screenshot.is_none()
             && run.input.actions.is_empty() && run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
-        game.show_core_gui = run.show_core_gui;
-        game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
+        Self { game, host: PlayerHost::default(), run, last_frame: Instant::now(), last_work_ms: 0.0, profiler: None }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -113,11 +101,6 @@ impl PlayerApp {
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
-        let cur_theme_rev = theme::rev();
-        if cur_theme_rev != self.applied_theme_rev {
-            theme::apply(&ctx);
-            self.applied_theme_rev = cur_theme_rev;
-        }
         let frame_start = Instant::now();
         let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = frame_start;
@@ -132,14 +115,6 @@ impl PlayerApp {
             }
             let _scope = rustudio_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
-            if rustudio_core::motion_trace::on() {
-                if let (Some(s), Some(p)) = (game.play.as_ref(), rustudio_core::motion_trace::own_root(&game.doc)) {
-                    let c = game.cam.pos;
-                    rustudio_core::motion_trace::record('D', format_args!(
-                        "{dt:.6} {:.6} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}", s.time, p.x, p.y, p.z, c.x, c.y, c.z
-                    ));
-                }
-            }
             // A play-testing teleport: this session ends, the destination's begins.
             if game.poll_teleport() {
                 game.stop_play(&mut self.host);
@@ -153,7 +128,7 @@ impl PlayerApp {
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
         game.scene.sync(&mut game.doc);
         game.game_keys(&ctx, true);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
             let _scope = rustudio_core::bench::scope("viewport");
             game.player_viewport(ui, self.run.started);
         });
@@ -196,17 +171,7 @@ impl PlayerApp {
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
-            let multi = self.multi_clients.or_else(|| {
-                let n = rustudio_core::rustudio_settings::clients();
-                (n > 1).then_some(n)
-            });
-            if let Some(n) = multi {
-                if game.use_gameplay_worker() {
-                    game.start_play_multi_threaded(n, &mut self.host, false, None);
-                } else {
-                    game.start_play_multi(n, &mut self.host, false, None);
-                }
-            } else if game.use_gameplay_worker() {
+            if game.use_gameplay_worker() {
                 game.start_play_threaded(RunMode::Play, &mut self.host, false, None);
             } else {
                 game.start_play(RunMode::Play, &mut self.host, false, None);
@@ -217,11 +182,8 @@ impl PlayerApp {
             .or_else(|| self.run.tick_shots(game, &ctx, |_, _, _| {}));
         self.last_work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         crate::profiler_counters::sample(game);
-        if let Some(rs) = game.render_state.as_ref().filter(|_| rustudio_render::gpu_timing::on()) {
-            // (after the frame's submits, which may still be on the render
-            // thread; a job only while GPU spans are timed)
-            let (device, queue) = (rs.device.clone(), rs.queue.clone());
-            rustudio_render::render_thread::run(move || rustudio_render::gpu_timing::end_frame(&device, &queue));
+        if let Some(rs) = game.render_state.as_ref() {
+            rustudio_render::gpu_timing::end_frame(&rs.device, &rs.queue);
         }
         let bench_done = self.run.bench_frame(game, &ctx, self.last_work_ms, dt);
         if let Some(reason) = reason.or(bench_done.then_some("bench")) {
@@ -232,12 +194,7 @@ impl PlayerApp {
         {
             self.run.finish_run(game, &ctx, "leave", []);
         }
-        // RunService:setThrottleFramerateEnabled(true): the next frame waits.
-        if rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed) {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
-        } else {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
 }
 
@@ -250,7 +207,7 @@ impl eframe::App for PlayerApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let now = self.run.now();
-        self.run.input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), now, raw, |_, _| {});
+        self.run.input.inject(self.game.viewport_rect, self.game.lock_center_held(), now, raw, |_, _| {});
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
             crate::keys::PhysicalKeys::keep_tab_for_game(raw);
         }
@@ -284,8 +241,6 @@ pub fn run() -> eframe::Result<()> {
     let mut result = None;
     let mut headless = false;
     let mut no_render = false;
-    let mut show_core_ui: Option<bool> = None;
-    let mut multi_clients: Option<usize> = None;
     let mut args = argv.iter().skip(1).cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -402,40 +357,17 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
                 }
             }
-            "--clients" => {
-                let v = args.next().unwrap_or_default();
-                match v.parse::<usize>() {
-                    Ok(n) if n >= 1 => rustudio_core::rustudio_settings::set_clients(n),
-                    _ => {
-                        eprintln!("--clients: expected integer >= 1, got {v:?}");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            "--play-multi" => {
-                let n: usize = args
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(|| {
-                        eprintln!("--play-multi requires a client count (0..=8)");
-                        std::process::exit(2);
-                    });
-                multi_clients = Some(n.min(8));
-            }
             "--luau" => {
-                // --luau server|client[:N] FILE@S
+                // --luau server|client|core FILE@S
                 let side = args.next().unwrap_or_default();
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(f, at)| {
                     Some((std::fs::read_to_string(f).ok()?, at.parse::<f32>().ok()?))
                 }) {
-                    Some((code, at)) => match HarnessAction::parse_luau(&side, code) {
-                        Ok(act) => actions.push((at, act)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            std::process::exit(2);
-                        }
-                    },
+                    Some((code, at)) if side == "core" => actions.push((at, HarnessAction::LuauCore(code))),
+                    Some((code, at)) => {
+                        actions.push((at, HarnessAction::Luau(side != "client", code)))
+                    }
                     None => eprintln!("--luau: can't read {v:?} (FILE@SECONDS)"),
                 }
             }
@@ -457,18 +389,6 @@ pub fn run() -> eframe::Result<()> {
                     }
                 }
             }
-            "--rtt" => {
-                let v = args.next().unwrap_or_default();
-                match v.parse::<f64>() {
-                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
-                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
-                    }
-                    _ => {
-                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
-                        std::process::exit(2);
-                    }
-                }
-            }
             "--result" => result = args.next().map(PathBuf::from),
             "--demo" => demo = true,
             "--headless" => headless = true,
@@ -476,12 +396,10 @@ pub fn run() -> eframe::Result<()> {
                 headless = true;
                 no_render = true;
             }
-            "--show-core-ui" => show_core_ui = Some(true),
-            "--hide-core-ui" | "--no-core-ui" => show_core_ui = Some(false),
             // (read at the start of main)
             "--audio" | "--play" | "--play-only" | "--no-ui" => {}
             "-h" | "--help" => {
-                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--seconds N] [--result FILE]");
+                println!("usage: rustudio-player [PLACE] [--headless | --no-render] [--seconds N] [--result FILE]");
                 return Ok(());
             }
             _ if a.starts_with("--") => {
@@ -515,25 +433,14 @@ pub fn run() -> eframe::Result<()> {
     if profile_capture.is_none() {
         rustudio_core::profiler::load_saved_config();
     }
-    // A place played from the start: its client's CoreScripts decode while
-    // the window makes its GPU device.
-    #[cfg(not(target_arch = "wasm32"))]
-    if open.is_some() {
-        crate::play::prefetch_for_play();
-    }
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
     demo |= screenshot.is_some() && open.is_none();
-    let (show_core_gui, show_core_gui_explicit) = crate::run_harness::resolve_show_core_gui(
-        show_core_ui,
-        std::env::var("RUSTUDIO_SHOW_CORE_UI").ok().as_deref(),
-        headless,
-    );
     let run = RunHarness {
             shot_after,
             log_out,
-            input: HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
+            input: HarnessInput { actions, pointer: None, shift: false },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,
@@ -550,8 +457,6 @@ pub fn run() -> eframe::Result<()> {
             last_frame: None,
             no_ui: true,
             no_render,
-            show_core_gui,
-            show_core_gui_explicit,
             end_after: (seconds_given && bench.is_none() && profile_capture.is_none()).then_some(seconds),
             fail_on_error,
             result,
@@ -576,19 +481,17 @@ pub fn run() -> eframe::Result<()> {
     if headless {
         let code = offscreen::run(
             wgpu_options,
-            // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
-            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients),
+            offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode },
+            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo),
             PlayerApp::frame,
         );
-        drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));
     }
-    // The standalone player has no redraw pacing of its own (the editor's
-    // native_loop.rs paces mailbox frames): it keeps vsync.
+    // Uncap FPS via AutoNoVsync by default while still honoring explicit
+    // Presentation settings and RUSTUDIO_PRESENT_MODE overrides.
     let mut wgpu_options = wgpu_options;
     if !bench_mode {
-        wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoVsync;
+        wgpu_options.surface.present_mode = crate::offscreen::present_mode(true);
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -599,28 +502,13 @@ pub fn run() -> eframe::Result<()> {
     let result = eframe::run_native("rustudio-player", options, Box::new(move |cc| {
         use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
         let wayland = cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients)))
+        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo)))
     }));
-    drain_render_thread();
     let code = EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);
     if code != 0 {
         std::process::exit(code);
     }
     result
-}
-
-/// The render thread finishes what it was handed before the process exits,
-/// and worker threads using the device (the light grid's uploads, pipeline
-/// builds, world-GUI mips) are refused new work and waited for: exit
-/// handlers tearing the GPU device down under a job still freeing or
-/// creating buffers crashed the driver at exit. A job's panic, re-raised by
-/// `wait`, doesn't stop the exit.
-fn drain_render_thread() {
-    let _ = std::panic::catch_unwind(rustudio_render::render_thread::wait);
-    let limit = std::time::Duration::from_secs_f32(rustudio_core::mech::GPU_WORKER_EXIT_WAIT_S);
-    if !rustudio_render::render_thread::quiesce(limit) {
-        eprintln!("rustudio: a GPU worker was still busy at exit");
-    }
 }
 
 fn window_arg(argv: &[String]) -> Option<(u32, u32)> {

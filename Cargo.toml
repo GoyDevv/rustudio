@@ -1,11 +1,13 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+# The root package is a member by itself (Cargo adds it); listing it as "."
+# as well makes xbuild refuse the workspace ("Did not expect a [workspace]").
+members = ["crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-android"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.10.3"
+version = "1.1.3"
 
 [package]
 name = "rustudio"
@@ -15,21 +17,32 @@ edition.workspace = true
 license.workspace = true
 default-run = "rustudio"
 
-[features]
-default = ["desktop"]
-desktop = []
-web-editor = []
+# The app is a library (src/lib.rs) with two front ends: the desktop binary
+# (src/main.rs) and the Android cdylib (crates/rustudio-android), which is
+# what xbuild packages into the APK. No doctests: the `///` comments quote
+# Luau and shell, not Rust.
+[lib]
+name = "rustudio"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "rustudio"
+path = "src/main.rs"
 
 [dependencies]
 log = "0.4"
-rustudio-addons = { path = "crates/rustudio-addons" }
+rustudio-account = { path = "crates/rustudio-account" }
 rustudio-core = { path = "crates/rustudio-core" }
 rustudio-physics = { path = "crates/rustudio-physics" }
 rustudio-render = { path = "crates/rustudio-render" }
 rustudio-engine = { path = "crates/rustudio-engine" }
 rustudio-player = { path = "crates/rustudio-player" }
 rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
+rustudio-net = { path = "crates/rustudio-net" }
+libc = "0.2"
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
+winit = { version = "0.30", default-features = false }
 egui = "0.36"
 egui-wgpu = "0.36"
 egui_dock = { version = "0.21", features = ["serde"] }
@@ -41,52 +54,33 @@ rbx_reflection = "7"
 rbx_types = "3"
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga"] }
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+pollster = "0.4"
+mlua = { version = "0.12", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+notify = "8"
 glob = "0.3"
 toml = "0.9"
 rustc-hash = "2"
+# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
+ureq = "3"
+# HttpService:CreateWebStreamClient (WebSocket type). Mozilla's roots too:
+# Android's CA store is one rustls-native-certs can't read (as
+# crates/rustudio-account), which would leave wss:// with no roots.
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+zstd = "0.13"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 blake2 = "0.10"
 blake3 = "1"
-chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
-rustudio-account = { path = "crates/rustudio-account" }
-rustudio-net = { path = "crates/rustudio-net" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libc = "0.2"
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
-winit = { version = "0.30", default-features = false }
-pollster = "0.4"
-mlua = { version = "0.12", features = ["luau"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
-notify = "8"
-# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
-ureq = "3"
-zstd = "0.13"
 dirs = "6"
-
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
-# HttpService:CreateWebStreamClient (WebSocket type)
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-
-[target.'cfg(target_os = "ios")'.dependencies]
-# rustls-native-certs uses Unix certificate files on iOS, not the system trust store.
-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
-mlua = { version = "0.12", features = ["luau"] }
-js-sys = "0.3"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "CloseEvent", "Crypto", "Document", "DomRect", "Element", "ErrorEvent", "Event", "EventTarget", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Location", "MessageEvent", "Storage", "Url", "VisibilityState", "WebSocket", "Window"] }
+chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
 
 [profile.dev]
 opt-level = 1
@@ -94,49 +88,55 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-[profile.release-web]
-inherits = "release"
-lto = "fat"
+[profile.release]
+opt-level = 3
+lto = "thin"
 codegen-units = 1
-
-# Fast optimized web profile for local / Tailscale iteration (scripts/build-web-fast.sh).
-[profile.web-fast]
-inherits = "release"
-lto = false
-incremental = true
-codegen-units = 256
-strip = "debuginfo"
+strip = "symbols"
 
 # `cargo build --profile profiling` for perf: release speed with symbols.
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
 
-[target.'cfg(windows)'.dependencies]
-# The Recycle Bin (platform.rs); thread/process CPU time, cycles and peak
-# memory for --bench / --result (bench.rs, app.rs); Roblox Studio clipboard (os_clipboard.rs).
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_ProcessStatus", "Win32_System_DataExchange", "Win32_System_Memory"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# The Finder trash (platform.rs), the app menu and Finder's Open (macos.rs),
-# and the Roblox Studio pasteboard (os_clipboard.rs).
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSData", "NSArray"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent", "NSPasteboard"] }
-
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Desktop only: rfd 0.15 has no Android backend (its FileDialog traits
+# aren't implemented there). Android's picker is src/android/storage.rs.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "android-native-activity", "default_fonts", "links"] }
-android-activity = { version = "0.6", features = ["native-activity"] }
+# NativeActivity glue (android_main, the lifecycle, the soft keyboard) comes
+# through eframe's own winit; the feature must be on for eframe to build at
+# all on Android (NativeOptions::android_app).
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# JNI bridges (src/android/): Vibrator, setRequestedOrientation, WindowInsets,
+# the launch Intent; ndk-context hands over the JavaVM and the Activity.
+jni = "0.22"
+ndk-context = "0.1"
+# AAssetManager (api-dump.json out of the APK), ASensorManager (accelerometer
+# / gyroscope / rotation for UserInputService), ALooper.
+ndk = "0.9"
+ndk-sys = "0.6"
+# log → logcat (eframe, wgpu and rustudio's own lines; stdout / stderr are
+# piped there too, see src/android/logcat.rs).
+log = "0.4"
+android_logger = "0.15"
+# The Vulkan loader, for the probe that checks which driver answers after
+# the Turnip swap (src/android/turnip.rs): the same crate and version
+# wgpu-hal drives Vulkan with, so nothing extra is built.
+ash = "0.38"
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
-# Custom-MIME OS clipboard for Roblox Studio interoperability (os_clipboard.rs).
-x11rb = { version = "0.13", default-features = false }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+[target.'cfg(windows)'.dependencies]
+# The Recycle Bin (platform.rs); thread/process CPU time, cycles and peak
+# memory for --bench / --result (bench.rs, app.rs).
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_ProcessStatus"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Finder trash (platform.rs), the app menu and Finder's Open (macos.rs).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent"] }
 
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -169,8 +169,7 @@ parry3d = { path = "vendor/parry3d" }
 # its 8 most recent entries in front of the map (types/app_data.rs).
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
-# triple click select on the press, not the release, like Studio. Its
-# widget_text.rs fills epaint's TextFormat::outline (below).
+# triple click select on the press, not the release, like Studio.
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
@@ -180,32 +179,25 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
 # ~94% of each trial on a game's ~1,000 TextScaled signs, so the per-frame text
 # budget ran a handful of trials and the signs stayed unfitted for the whole
-# session, their GUIs walked again every frame (round 3). And
-# TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
-# glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
+# session, their GUIs walked again every frame (round 3).
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
 egui_dock = { path = "vendor/egui_dock" }
-# rbx_dom_weak 4.2.0 + detach_children / detach_descendants, COW PropMap,
-# and streaming PropTemplate helpers for low-peak-RSS decoding and Play.
+# rbx_dom_weak 4.2.0 + detach_children / detach_descendants and an
+# end-first child removal: bulk Destroy / ClearAllChildren without a scan
+# of the parent's child list per child (round 2 perf, bulk).
 rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
-# rbx_binary 3.0.1 + streaming class-level PropTemplate sharing during
-# deserialization (avoids allocating ~4–5 GiB of duplicate property vectors
-# on 1M+ instance places before WeakDom::share_properties runs).
-rbx_binary = { path = "vendor/rbx_binary" }
 # rapier3d 0.36.1 + CollisionPipeline::contact_recycle_distance (marked
 # rustudio): the Studio solver port (the default; src/solver) runs
 # rapier's collision detection alone and needs its contact recycling to cost
 # what the narrow phase costs inside rapier's own pipeline
 # (checks/humanoid-physics/solver/HARNESS.md "The switch").
 rapier3d = { path = "vendor/rapier3d" }
-# winit 0.30.13 patched (src/platform_impl/android/mod.rs, keycodes.rs, marked
-# rustudio): emit WindowEvent::MouseWheel / CursorMoved / MouseInput for
-# Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
-# from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
-# back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
-# work on Android.
+# winit 0.30.13 patched (src/platform_impl/android/mod.rs): emit
+# WindowEvent::ModifiersChanged from Android KeyEvent meta_state + modifier
+# key edges, clear on LostFocus/Pause, and suppress text when Ctrl/Alt/Super
+# is held so hardware keyboard shortcuts work on Android.
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

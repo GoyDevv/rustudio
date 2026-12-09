@@ -5,25 +5,23 @@
 use std::sync::atomic::Ordering;
 
 use glam::Vec3;
-use rbx_dom_weak::types::{Ref, UDim, UDim2, Variant};
+use rbx_dom_weak::types::{Content, Ref, UDim, UDim2, Variant};
 use rbx_dom_weak::InstanceBuilder;
 
 use super::categories::Kind;
 use super::insert::{self, Home, Prepared, Ready, Target};
 use super::ui::ToolboxDrag;
-use super::Ask;
+use super::{Ask, Msg};
 use crate::app::Editor;
 
 impl Editor {
     /// Once a frame (panel shown or not): session, worker replies, inserts.
     pub fn toolbox_tick(&mut self, ctx: &egui::Context) {
-        let t0 = rustudio_core::time::Instant::now();
-        #[cfg(target_arch = "wasm32")]
-        self.toolbox.pool.set_ctx(ctx);
+        let t0 = std::time::Instant::now();
         // The account's client is locked by its own jobs (sign-in, avatar):
         // never wait for it here, and look at most twice a second.
         if self.toolbox.ui.session_checked.is_none_or(|t| t.elapsed().as_millis() > 500) {
-            self.toolbox.ui.session_checked = Some(rustudio_core::time::Instant::now());
+            self.toolbox.ui.session_checked = Some(std::time::Instant::now());
             if let Some(c) = self.game.account.shared_client() {
                 let got = c.try_lock().ok().map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
@@ -39,13 +37,11 @@ impl Editor {
                 // (cancelled after its file was read: nothing is inserted)
                 Ok(ready) if !self.toolbox.inserts.iter().any(|j| j.job == ready.job && !j.cancel.load(Ordering::Relaxed)) => {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
-                    self.toolbox.pending_drop_targets.remove(&ready.job);
                     self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
                 }
                 Ok(ready) => self.toolbox_ready(ready),
                 Err((job, id, e)) => {
                     self.toolbox.inserts.retain(|j| j.job != job);
-                    self.toolbox.pending_drop_targets.remove(&job);
                     let msg = format!("Toolbox failed to insert asset {id}: {}", e.describe());
                     self.toolbox.harness.insert(format!("insert_{id}"), serde_json::json!({"ok": false, "error": e.describe()}));
                     if e != super::api::Failure::Cancelled {
@@ -55,27 +51,38 @@ impl Editor {
             }
         }
         // Plugin installs started here: done when the store isn't busy with them.
-        {
-            let installing: Vec<u64> = self.toolbox.ui.installing.iter().copied().collect();
-            for id in installing {
-                let cid = crate::plugin_store::cloud_id(id);
-                if self.plugin_store.busy.contains(&cid) {
-                    continue;
+        let installing: Vec<u64> = self.toolbox.ui.installing.iter().copied().collect();
+        for id in installing {
+            let cid = crate::plugin_store::cloud_id(id);
+            if self.plugin_store.busy.contains(&cid) {
+                continue;
+            }
+            self.toolbox.ui.installing.remove(&id);
+            let err = self.plugin_store.errors.get(&cid).cloned();
+            let entry = self.plugin_store.store.get(&cid);
+            let file_ok = entry.as_ref().is_some_and(super::ui::plugin_file_healthy);
+            let ok = err.is_none() && file_ok;
+            self.toolbox.harness.insert(format!("install_{id}"), serde_json::json!({"ok": ok, "error": err}));
+            if ok {
+                self.toolbox.owned.insert(id, true);
+                if let Some(p) = entry {
+                    if !p.enabled && !p.moderated {
+                        let client = self.game.account.shared_client();
+                        self.plugin_store.set_enabled(client, &cid, true);
+                    } else if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(id) {
+                        self.plugin_store.reload(&cid);
+                    }
                 }
-                self.toolbox.ui.installing.remove(&id);
-                let ok = self.plugin_store.store.get(&cid).is_some();
-                let err = self.plugin_store.errors.get(&cid).cloned();
-                self.toolbox.harness.insert(format!("install_{id}"), serde_json::json!({"ok": ok, "error": err}));
-                if ok {
-                    self.toolbox.owned.insert(id, true);
-                    self.info(format!("Installed plugin {id}"));
-                }
+                self.info(format!("Installed plugin {id}"));
+            } else {
+                let reason = err.unwrap_or_else(|| "plugin file missing or empty after download".into());
+                self.error(format!("Failed to install plugin {id}: {reason}"));
             }
         }
         for (err, line) in std::mem::take(&mut self.toolbox.log) {
             if err { self.error(line) } else { self.info(line) }
         }
-        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
+        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || !self.toolbox.ui.installing.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some(a) = self.toolbox.player.audio.as_mut() {
@@ -102,41 +109,36 @@ impl Editor {
         let ray = self.game.cam.ray(rect, rect.center());
         match self.ray_distance(&ray).filter(|t| *t <= 2048.0) {
             Some(t) => ray.origin + ray.dir * t,
-            None => self.game.cam.pos + ray.dir * 64.0,
+            None => {
+                if ray.dir.y < -1e-3 && ray.origin.y > 0.0 {
+                    let t = -ray.origin.y / ray.dir.y;
+                    if t > 0.0 && t <= 2048.0 {
+                        return ray.origin + ray.dir * t;
+                    }
+                }
+                self.game.cam.pos + ray.dir * 64.0
+            }
         }
     }
 
-    pub(crate) fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
+    fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
         let Some(ws) = self.game.doc.workspace() else { return Vec::new() };
         insert_boxes(&self.game.doc, ws)
     }
 
     fn toolbox_ready(&mut self, ready: Ready) {
-        // Download & decode are complete: clear the progress row immediately so
-        // waiting on (or replacing) a confirmation dialog never leaks a stuck row.
-        self.toolbox.inserts.retain(|j| j.job != ready.job);
         // Questions first (Studio's dialogs), then the insert.
         if let Prepared::Model { scripts, .. } = &ready.prepared {
             let mine = ready.asset.creator.id != 0 && ready.asset.creator.id == self.toolbox.user_id && ready.asset.creator.kind != 2;
             if *scripts > 0 && !mine && std::env::var_os("RUSTUDIO_TOOLBOX_NO_SCRIPT_PROMPT").is_none() {
                 let count = *scripts;
-                if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
-                    self.toolbox.ask.replace(Ask::Scripts { ready, count })
-                {
-                    self.toolbox.inserts.retain(|j| j.job != prev.job);
-                    self.toolbox.pending_drop_targets.remove(&prev.job);
-                }
+                self.toolbox.push_ask(Ask::Scripts { ready, count });
                 return;
             }
             if let Prepared::Model { dom, .. } = &ready.prepared {
                 let tool = dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| insert::home_of(i.class.as_str(), &ready.asset.sub_types) == Home::AskToolHome));
                 if tool && !matches!(ready.target, Target::Parent(_)) {
-                    if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
-                        self.toolbox.ask.replace(Ask::ToolHome { ready })
-                    {
-                        self.toolbox.inserts.retain(|j| j.job != prev.job);
-                        self.toolbox.pending_drop_targets.remove(&prev.job);
-                    }
+                    self.toolbox.push_ask(Ask::ToolHome { ready });
                     return;
                 }
             }
@@ -151,8 +153,8 @@ impl Editor {
             Ask::Scripts { ready, .. } => {
                 if !insert_it {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
-                    self.toolbox.pending_drop_targets.remove(&ready.job);
                     self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
+                    self.toolbox.pop_next_ask();
                     return;
                 }
                 let tool = matches!(&ready.prepared, Prepared::Model { dom, .. } if dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| matches!(i.class.as_str(), "Tool" | "HopperBin"))));
@@ -165,7 +167,7 @@ impl Editor {
             Ask::ToolHome { ready } => {
                 if !insert_it {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
-                    self.toolbox.pending_drop_targets.remove(&ready.job);
+                    self.toolbox.pop_next_ask();
                     return;
                 }
                 let home = if starter_pack { self.game.doc.find_child(self.game.doc.dom.root_ref(), "StarterPack") } else { None };
@@ -186,14 +188,12 @@ impl Editor {
                 }
             }
         }
+        self.toolbox.pop_next_ask();
     }
 
     /// The UI thread part of an insert: placement and one undo step.
     pub fn toolbox_apply(&mut self, ready: Ready, tool_parent: Option<Ref>) {
-        let Ready { job, asset, kind, mut target, prepared } = ready;
-        if let Some(updated) = self.toolbox.pending_drop_targets.remove(&job) {
-            target = updated;
-        }
+        let Ready { job, asset, kind, target, prepared } = ready;
         self.toolbox.inserts.retain(|j| j.job != job);
         let label = insert::waypoint(asset.id, kind);
         let id = asset.id;
@@ -205,6 +205,7 @@ impl Editor {
             _ => None,
         };
         let source_id = Variant::Int64(id as i64);
+        let rev_before = self.game.doc.revision;
         let inserted: Vec<Ref> = match prepared {
             Prepared::Plugin => {
                 self.toolbox_install_plugin(asset);
@@ -220,86 +221,26 @@ impl Editor {
             }
             Prepared::Sound => {
                 let parent = explicit.or(sel_first).unwrap_or(ws);
+                let uri = format!("rbxassetid://{id}");
                 let b = InstanceBuilder::new("Sound")
                     .with_name(name.clone())
-                    .with_property("SoundId", Variant::ContentId(format!("rbxassetid://{id}").into()))
+                    .with_property("SoundId", Variant::ContentId(uri.clone().into()))
+                    .with_property("AudioContent", Variant::Content(Content::from_uri(uri)))
                     .with_property("SourceAssetId", source_id);
                 self.toolbox_insert_built(vec![(b, parent)], &label)
             }
             Prepared::Video => {
                 let parent = explicit.or(sel_first).unwrap_or(ws);
+                let uri = format!("rbxassetid://{id}");
                 let b = InstanceBuilder::new("VideoFrame")
                     .with_name(name.clone())
-                    .with_property("Video", Variant::ContentId(format!("rbxassetid://{id}").into()))
+                    .with_property("Video", Variant::ContentId(uri.clone().into()))
+                    .with_property("VideoContent", Variant::Content(Content::from_uri(uri)))
                     .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))))
                     .with_property("SourceAssetId", source_id);
                 self.toolbox_insert_built(vec![(b, parent)], &label)
             }
             Prepared::Model { mut dom, .. } => {
-                // If a freshly uploaded model/texture previously failed while
-                // moderating, re-inserting it should retry those asset IDs
-                // immediately and keep retrying on a bounded backoff if Roblox
-                // hasn't finished moderating/propagating the texture yet.
-                let (retry_ids, retry_packs) = crate::asset_manager::api::extract_dom_asset_ids(&dom);
-                if !retry_ids.is_empty() || !retry_packs.is_empty() {
-                    let mut cleared = self.game.assets.retry_ids(&retry_ids);
-                    cleared |= self.game.textures.retry_ids(&retry_ids);
-                    for &pack in &retry_packs {
-                        cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
-                    }
-                    if cleared {
-                        self.game.asset_gen += 1;
-                    }
-                    self.schedule_inserted_asset_retries(retry_ids.clone(), retry_packs.clone());
-                }
-                // Best-effort: if an experience is open and this asset is one
-                // of the signed-in user's / group's or recently uploaded assets,
-                // grant the experience "Use" permission on the model and its
-                // child Mesh / Texture / TexturePack assets so textures load
-                // in live Roblox games too.
-                let open_universe = self
-                    .game
-                    .doc
-                    .cloud
-                    .as_ref()
-                    .map(|c| c.universe_id)
-                    .filter(|&u| u > 0)
-                    .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
-                let likely_own = self.asset_manager.persist.recent_uploads.iter().any(|a| a.id == id)
-                    || (self.asset_manager.user_id != 0 && asset.creator.id == self.asset_manager.user_id)
-                    || asset.creator.kind == 2;
-                if let Some(uid) = open_universe.filter(|_| likely_own) {
-                    if let Some(sess) = self.asset_manager.session.as_ref().map(|s| s.downloader()) {
-                        let mut grant_ids = vec![id];
-                        for aid in &retry_ids {
-                            if !grant_ids.contains(aid) {
-                                grant_ids.push(*aid);
-                            }
-                        }
-                        let grant_packs = retry_packs.clone();
-                        #[cfg(not(target_arch = "wasm32"))]
-                        self.asset_manager.pool.spawn(move |_| {
-                            crate::asset_manager::api::grant_model_asset_permissions(
-                                &sess,
-                                uid,
-                                grant_ids,
-                                &grant_packs,
-                            );
-                            None
-                        });
-                        #[cfg(target_arch = "wasm32")]
-                        self.asset_manager.pool.spawn_web(move |_| async move {
-                            crate::asset_manager::api::grant_model_asset_permissions_async(
-                                &sess,
-                                uid,
-                                grant_ids,
-                                &grant_packs,
-                            )
-                            .await;
-                            None
-                        });
-                    }
-                }
                 let roots = dom.root().children().to_vec();
                 for r in &roots {
                     if let Some(i) = dom.get_by_ref_mut(*r) {
@@ -323,97 +264,200 @@ impl Editor {
                             }
                         }
                     }
-                    let bytes = insert::encode(&dom, &roots);
-                    let refs = self.game.doc.paste_groups(vec![(bytes, parent)], &label);
+                    let refs = self.game.doc.paste_dom_groups(dom, vec![(roots, parent)], &label);
                     self.select(refs.clone());
+                    refs
+                } else if (kind == Kind::Accessory || insert::is_accessory_dom(&dom, &roots))
+                    && explicit.is_none()
+                    && tool_parent.is_none()
+                    && {
+                        let candidate = match target {
+                            Target::Drop { part: Some(p), .. } if self.game.doc.exists(p) => Some(p),
+                            _ => sel_first,
+                        };
+                        insert::selected_humanoid_model(&self.game.doc.dom, candidate).is_some()
+                    }
+                {
+                    let candidate = match target {
+                        Target::Drop { part: Some(p), .. } if self.game.doc.exists(p) => Some(p),
+                        _ => sel_first,
+                    };
+                    let rig = insert::selected_humanoid_model(&self.game.doc.dom, candidate).expect("checked");
+                    let refs = self.game.doc.paste_dom_groups(dom, vec![(roots, rig)], &label);
+                    if !refs.is_empty() {
+                        self.select(refs.clone());
+                    }
                     refs
                 } else {
-                    // Solve character rig joints (Motor6D / AccessoryWeld) for
-                    // all inserted roots — including non-Workspace targets
-                    // (ReplicatedStorage, ServerStorage, StarterPack, etc.) —
-                    // before routing and AABB + MoveTo so R15/R6/custom rigs
-                    // with stale limb CFrames snap together instead of piling
-                    // at origin.
-                    if !roots.is_empty() {
-                        insert::pose_rigs(&mut dom, &roots);
-                    }
-                    let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
-                    let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
-                    let terrain = self.game.doc.workspace().and_then(|w| {
-                        self.game
-                            .doc
-                            .dom
-                            .get_by_ref(w)?
-                            .children()
-                            .iter()
-                            .copied()
-                            .find(|r| self.game.doc.class_of(*r).is_some_and(|c| c == "Terrain"))
-                    });
-                    let world_parent = tool_parent.or(explicit).unwrap_or(ws);
-                    let mut groups: Vec<(Vec<u8>, Ref)> = Vec::new();
-                    let (world, light, terr, mats) = if explicit.is_none() && tool_parent.is_none() {
-                        let mut routed = insert::route_roots(&dom, &roots, &asset.sub_types);
-                        if lighting.is_none() {
-                            routed.world.append(&mut routed.lighting);
-                        }
-                        if terrain.is_none() {
-                            routed.world.append(&mut routed.terrain);
-                        }
-                        if material.is_none() {
-                            routed.world.append(&mut routed.material);
-                        }
-                        for r in routed
-                            .world
-                            .iter()
-                            .chain(routed.lighting.iter())
-                            .chain(routed.terrain.iter())
-                            .chain(routed.material.iter())
-                        {
-                            if let Some(i) = dom.get_by_ref_mut(*r) {
-                                i.properties.insert("SourceAssetId".into(), source_id.clone());
+                    let is_anim_asset = kind == Kind::Animation
+                        || (!roots.is_empty()
+                            && roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                })
+                            })
+                            && !roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    rustudio_core::doc::is_a(d.class.as_str(), "BasePart")
+                                })
+                            }));
+                    if is_anim_asset && explicit.is_none() && tool_parent.is_none() {
+                        // When a rig Model (or any part inside it) is selected, place the
+                        // animation into its AnimSaves folder (creating AnimSaves in one undo step).
+                        let selected_rig = sel_first.and_then(|start| {
+                            let mut cur = start;
+                            while cur.is_some() {
+                                if crate::studio_panels::anim_editor::is_rig_model_ref(&self.game.doc, cur) {
+                                    return Some(cur);
+                                }
+                                cur = self.game.doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+                            }
+                            None
+                        });
+                        let (paste_roots, target_parent) = if let Some(rig_r) = selected_rig {
+                            let existing_saves = self.game.doc.dom.get_by_ref(rig_r).and_then(|i| {
+                                i.children().iter().copied().find(|&c| {
+                                    self.game.doc.dom.get_by_ref(c).is_some_and(|ci| ci.name == "AnimSaves")
+                                })
+                            });
+                            if let Some(saves_r) = existing_saves {
+                                (roots, saves_r)
+                            } else {
+                                let dom_root = dom.root_ref();
+                                let saves_in_dom = dom.insert(dom_root, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+                                for r in &roots {
+                                    dom.transfer_within(*r, saves_in_dom);
+                                }
+                                (vec![saves_in_dom], rig_r)
+                            }
+                        } else {
+                            (roots, ws)
+                        };
+                        let refs = self.game.doc.paste_dom_groups(dom, vec![(paste_roots, target_parent)], &label);
+                        if !refs.is_empty() {
+                            self.select(refs.clone());
+                            // Auto-load into the Animation Editor if a KeyframeSequence/CurveAnimation was inserted.
+                            let clip_r = refs.iter().find_map(|&r| {
+                                self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                        .then_some(d.referent())
+                                })
+                            });
+                            if let Some(cr) = clip_r {
+                                self.select_imported_clip(cr);
                             }
                         }
-                        (routed.world, routed.lighting, routed.terrain, routed.material)
+                        refs
                     } else {
-                        (roots.clone(), Vec::new(), Vec::new(), Vec::new())
-                    };
-                    // Placement: only what goes into Workspace, and not when it
-                    // was dropped on an Explorer row (Studio keeps the
-                    // model's own position there).
-                    let in_world = explicit.is_none() && tool_parent.is_none_or(|p| p == ws);
-                    if in_world && !world.is_empty() {
-                        if let Some((lo, hi)) = insert::aabb(&dom, &world) {
-                            let to = match target {
-                                Target::Drop { at: Some(p), .. } => {
-                                    if self.game.snap_move { insert::snap(p, self.game.move_inc) } else { p }
+                    let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
+                    let terrain = self.game.doc.workspace().and_then(|w| self.game.doc.find_child(w, "Terrain"));
+                    let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
+                    let world_parent = tool_parent.or(explicit).unwrap_or(ws);
+                    let mut world = Vec::new();
+                    let mut light = Vec::new();
+                    let mut terr = Vec::new();
+                    let mut mats = Vec::new();
+                    for r in &roots {
+                        let is_env_wrapper = explicit.is_none() && dom.get_by_ref(*r).is_some_and(|inst| {
+                            matches!(inst.class.as_str(), "Model" | "Folder")
+                                && !inst.children().is_empty()
+                                && inst.children().iter().all(|c| {
+                                    dom.get_by_ref(*c).is_some_and(|ci| {
+                                        matches!(insert::home_of(ci.class.as_str(), &asset.sub_types), Home::Lighting | Home::Terrain)
+                                    })
+                                })
+                                && !dom.descendants_of(*r).skip(1).any(|d| {
+                                    rustudio_core::doc::is_a(d.class.as_str(), "BasePart")
+                                        || matches!(d.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                                })
+                        });
+                        if is_env_wrapper {
+                            let kids = dom.get_by_ref(*r).map(|i| i.children().to_vec()).unwrap_or_default();
+                            for c in kids {
+                                if let Some(ci) = dom.get_by_ref_mut(c) {
+                                    ci.properties.insert("SourceAssetId".into(), source_id.clone());
                                 }
-                                Target::Drop { at: None, ray_origin, ray_dir, .. } => ray_origin + ray_dir * 64.0,
-                                _ => self.toolbox_insert_point(),
-                            };
-                            let boxes = self.world_boxes();
-                            let d = insert::move_to(lo, hi, to, &boxes);
-                            insert::translate(&mut dom, &world, d);
+                                let Some(ci) = dom.get_by_ref(c) else { continue };
+                                match insert::home_of(ci.class.as_str(), &asset.sub_types) {
+                                    Home::Lighting if lighting.is_some() => light.push(c),
+                                    Home::Terrain if terrain.is_some() => terr.push(c),
+                                    _ => world.push(c),
+                                }
+                            }
+                            continue;
+                        }
+                        let Some(i) = dom.get_by_ref(*r) else { continue };
+                        match insert::home_of(i.class.as_str(), &asset.sub_types) {
+                            Home::Lighting if explicit.is_none() && lighting.is_some() => light.push(*r),
+                            Home::Terrain if explicit.is_none() && terrain.is_some() => terr.push(*r),
+                            Home::MaterialService if explicit.is_none() && material.is_some() => mats.push(*r),
+                            _ => world.push(*r),
                         }
                     }
-                    if !world.is_empty() {
-                        groups.push((insert::encode(&dom, &world), world_parent));
+                    // Placement: only what goes into Workspace (excluding non-Workspace
+                    // service containers like ReplicatedStorage/ServerStorage/StarterGui),
+                    // and not when dropped on an Explorer row (Studio keeps the model's
+                    // own position there).
+                    let in_world = explicit.is_none() && tool_parent.is_none_or(|p| p == ws);
+                    if in_world && !world.is_empty() {
+                        let placeable: Vec<Ref> = world
+                            .iter()
+                            .copied()
+                            .filter(|r| {
+                                dom.get_by_ref(*r).is_some_and(|i| {
+                                    let class = i.class.as_str();
+                                    !rustudio_core::doc::is_service(class) || class == "Workspace"
+                                })
+                            })
+                            .collect();
+                        if !placeable.is_empty() {
+                            if let Some((lo, hi)) = insert::aabb(&dom, &placeable) {
+                                let to = match target {
+                                    Target::Drop { at: Some(p), .. } => {
+                                        if self.game.snap_move { insert::snap(p, self.game.move_inc) } else { p }
+                                    }
+                                    Target::Drop { at: None, ray_origin, ray_dir, .. } => ray_origin + ray_dir * 64.0,
+                                    _ => self.toolbox_insert_point(),
+                                };
+                                let boxes = self.world_boxes();
+                                let d = insert::move_to(lo, hi, to, &boxes);
+                                insert::translate(&mut dom, &placeable, d);
+                            }
+                        }
                     }
-                    if !light.is_empty() {
-                        groups.push((insert::encode(&dom, &light), lighting.unwrap_or(ws)));
+                    let mut groups: Vec<(Vec<Ref>, Ref)> = Vec::new();
+                    for (refs_group, target_parent) in [
+                        (world, world_parent),
+                        (light, lighting.unwrap_or(ws)),
+                        (terr, terrain.unwrap_or(ws)),
+                        (mats, material.unwrap_or(ws)),
+                    ] {
+                        if !refs_group.is_empty() {
+                            groups.push((refs_group, target_parent));
+                        }
                     }
-                    if !terr.is_empty() {
-                        groups.push((insert::encode(&dom, &terr), terrain.unwrap_or(ws)));
+                    let refs = self.game.doc.paste_dom_groups(dom, groups, &label);
+                    if !refs.is_empty() {
+                        self.select(refs.clone());
+                        // Auto-load into the Animation Editor whenever an inserted Toolbox asset
+                        // contains a KeyframeSequence or CurveAnimation (including Rig+Animation
+                        // bundles like "Best Walk Animation R6" / "Best Run Animation R6").
+                        let clip_r = refs.iter().find_map(|&r| {
+                            self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                    .then_some(d.referent())
+                            })
+                        });
+                        if let Some(cr) = clip_r {
+                            self.select_imported_clip(cr);
+                        }
                     }
-                    if !mats.is_empty() {
-                        groups.push((insert::encode(&dom, &mats), material.unwrap_or(ws)));
-                    }
-                    let refs = self.game.doc.paste_groups(groups, &label);
-                    self.select(refs.clone());
                     refs
+                    }
                 }
             }
         };
-        if inserted.is_empty() {
+        if inserted.is_empty() && self.game.doc.revision == rev_before {
             self.error(format!("Toolbox failed to insert asset {id}: nothing to insert"));
             self.toolbox.harness.insert(format!("insert_{id}"), serde_json::json!({"ok": false, "error": "empty"}));
             return;
@@ -441,13 +485,18 @@ impl Editor {
             if d.builtin {
                 self.toolbox.harness.insert(format!("drag_builtin_{id}"), serde_json::json!(inserted.len()));
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
                 self.plugin_mouse_drag_enter(inserted.clone());
                 self.toolbox.harness.insert(format!("drag_enter_{id}"), serde_json::json!(inserted.len()));
             }
         }
         // Studio counts the insert (and Roblox's Recent list follows it).
-        self.toolbox.track_insert(id);
+        let m = super::api::insert_tracking_request(id);
+        if !self.toolbox.dry_run {
+            self.toolbox.pool.run(move |h| {
+                let _ = h.post(&m.url, "application/json", b"");
+                None::<Msg>
+            });
+        }
         let names: Vec<serde_json::Value> = inserted
             .iter()
             .filter_map(|r| self.game.doc.dom.get_by_ref(*r).map(|i| serde_json::json!({"class": i.class.as_str(), "name": i.name, "parent": self.game.doc.dom.get_by_ref(i.parent()).map(|p| p.class.to_string()).unwrap_or_default()})))
@@ -460,31 +509,57 @@ impl Editor {
     }
 
     fn toolbox_insert_built(&mut self, items: Vec<(InstanceBuilder, Ref)>, label: &str) -> Vec<Ref> {
-        let mut groups = Vec::new();
+        let mut tmp = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = tmp.root_ref();
+        let mut groups = Vec::with_capacity(items.len());
         for (b, parent) in items {
-            let mut tmp = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = tmp.root_ref();
             let r = tmp.insert(root, b);
-            groups.push((insert::encode(&tmp, &[r]), parent));
+            groups.push((vec![r], parent));
         }
-        let refs = self.game.doc.paste_groups(groups, label);
+        let refs = self.game.doc.paste_dom_groups(tmp, groups, label);
         self.select(refs.clone());
         refs
     }
 
     /// Install: owned → install now; free and not owned → Studio's "Get" dialog.
+    /// If already recorded in `plugin_store`, repairs missing/empty files, enables disabled plugins,
+    /// or reloads plugins not currently running in `PluginHost`.
     pub fn toolbox_install_plugin(&mut self, asset: super::model::Asset) {
+        let cid = crate::plugin_store::cloud_id(asset.id);
+        if self.plugin_store.busy.contains(&cid) {
+            return;
+        }
+        if let Some(p) = self.plugin_store.store.get(&cid) {
+            if !super::ui::plugin_file_healthy(&p) {
+                self.toolbox_reinstall_plugin(asset.id);
+                return;
+            }
+            if p.moderated {
+                self.warn(format!("Plugin {} is moderated and cannot be enabled.", p.name));
+                return;
+            }
+            if !p.enabled {
+                self.toolbox_enable_plugin(asset.id);
+                return;
+            }
+            if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(asset.id) {
+                self.toolbox_reload_plugin(asset.id);
+                return;
+            }
+            self.info(format!("Plugin {} \"{}\" is already installed.", asset.id, asset.name));
+            return;
+        }
         if !self.toolbox.signed_in {
             self.warn("Sign in to install plugins.");
             return;
         }
         let owned = self.toolbox.owned.get(&asset.id).copied().unwrap_or(false);
         if !owned && !asset.price.is_free() && asset.price != super::model::Price::Unknown {
-            self.toolbox.ask = Some(Ask::Paid { asset });
+            self.toolbox.push_ask(Ask::Paid { asset });
             return;
         }
         if !owned {
-            self.toolbox.ask = Some(Ask::GetPlugin { asset });
+            self.toolbox.push_ask(Ask::GetPlugin { asset });
             return;
         }
         let client = self.game.account.shared_client();
@@ -492,6 +567,84 @@ impl Editor {
         self.toolbox.ui.installing.insert(asset.id);
         self.toolbox.note_recent(asset.id, asset.type_id);
         self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
+    }
+
+    /// Re-downloads and dynamically reloads a plugin into `PluginHost` without restarting.
+    pub fn toolbox_reinstall_plugin(&mut self, asset_id: u64) {
+        if !self.toolbox.signed_in {
+            self.warn("Sign in to reinstall plugins.");
+            return;
+        }
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        if self.plugin_store.busy.contains(&cid) {
+            return;
+        }
+        if self.plugin_store.store.get(&cid).is_some_and(|p| !p.enabled && !p.moderated) {
+            let _ = self.plugin_store.store.set_enabled(&cid, true);
+        }
+        let client = self.game.account.shared_client();
+        self.plugin_store.install(client, asset_id);
+        self.toolbox.ui.installing.insert(asset_id);
+        if let Some(a) = self.toolbox.asset(asset_id) {
+            let type_id = a.type_id;
+            let name = a.name.clone();
+            self.toolbox.note_recent(asset_id, type_id);
+            self.info(format!("Reinstalling plugin {asset_id} \"{name}\"…"));
+        } else {
+            self.info(format!("Reinstalling plugin {asset_id}…"));
+        }
+    }
+
+    /// Enables a disabled plugin on disk and immediately loads it into `PluginHost`.
+    /// Falls back to reinstalling if the local file is missing or empty.
+    pub fn toolbox_enable_plugin(&mut self, asset_id: u64) {
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        let Some(p) = self.plugin_store.store.get(&cid) else {
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        };
+        if p.moderated {
+            self.warn(format!("Plugin {} is moderated and cannot be enabled.", p.name));
+            return;
+        }
+        if !super::ui::plugin_file_healthy(&p) {
+            self.info(format!("Plugin {} file is missing or empty; reinstalling…", p.name));
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        }
+        let client = self.game.account.shared_client();
+        self.plugin_store.set_enabled(client, &cid, true);
+        if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(asset_id) {
+            self.plugin_store.reload(&cid);
+        }
+        self.info(format!("Enabled plugin {} ({asset_id})", p.name));
+    }
+
+    /// Dynamically reloads an installed plugin from disk into `PluginHost`.
+    /// Falls back to reinstalling if the local file is missing or empty.
+    pub fn toolbox_reload_plugin(&mut self, asset_id: u64) {
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        let Some(p) = self.plugin_store.store.get(&cid) else {
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        };
+        if p.moderated {
+            self.warn(format!("Plugin {} is moderated and cannot be loaded.", p.name));
+            return;
+        }
+        if !super::ui::plugin_file_healthy(&p) {
+            self.info(format!("Plugin {} file is missing or empty; reinstalling…", p.name));
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        }
+        if !p.enabled {
+            let _ = self.plugin_store.store.set_enabled(&cid, true);
+        }
+        if !self.plugin_store.loading_on() {
+            self.warn(format!("Plugins are disabled in this session; cannot reload {}.", p.name));
+            return;
+        }
+        self.plugin_store.reload(&cid);
     }
 
     /// Insert button / click on a card / deep link.
@@ -507,7 +660,7 @@ impl Editor {
             }
             if let super::model::Price::Cents(_) = a.price {
                 if !self.toolbox.owned.get(&id).copied().unwrap_or(false) {
-                    self.toolbox.ask = Some(Ask::Paid { asset: a.clone() });
+                    self.toolbox.push_ask(Ask::Paid { asset: a.clone() });
                     return None;
                 }
             }
@@ -554,7 +707,7 @@ impl Editor {
             // at most `secs` of wall time.
             if self.toolbox.ask.is_none() {
                 let at = self.harness.run.unheld_now();
-                let deadline = rustudio_core::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
                 self.toolbox.ui.await_ask = Some((at, self.harness.run.held, deadline, secs));
             } else {
                 self.toolbox_awaited(0.0);
@@ -803,7 +956,7 @@ impl Editor {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 self.toolbox_awaited(waited);
-            } else if rustudio_core::time::Instant::now() >= deadline {
+            } else if std::time::Instant::now() >= deadline {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 let why = format!("await-ask: no prompt within {secs} s (wall clock)");
@@ -875,38 +1028,6 @@ impl Editor {
         }
     }
 
-    /// Best pointer position for Toolbox drag/drop checks: falls back from
-    /// `pointer_interact_pos` to `pointer_hover_pos` and `latest_pos` so
-    /// release frames never lose the drop coordinate.
-    fn toolbox_pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
-        ctx.pointer_interact_pos()
-            .or_else(|| ctx.pointer_hover_pos())
-            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
-    }
-
-    /// True when `p` lies inside the 3D view and is not covered by a floating
-    /// panel or popup stacked above the viewport layer.
-    fn toolbox_pointer_over_viewport(ui: &egui::Ui, rect: egui::Rect, p: egui::Pos2) -> bool {
-        if !rect.contains(p) {
-            return false;
-        }
-        ui.ctx()
-            .layer_id_at(p)
-            .is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
-    }
-
-    pub(crate) fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
-        let ray = self.game.cam.ray(rect, p);
-        let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
-        let part = self.pick(rect, p, true);
-        let face = part.and_then(|r| {
-            let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
-            let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
-            Some(insert::face_of(&xf, size, hit?))
-        });
-        Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }
-    }
-
     /// The 3D view's drop target for Toolbox cards (call after the view
     /// drew, with its rect and response).
     pub fn toolbox_viewport_drop(&mut self, ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response) {
@@ -914,22 +1035,26 @@ impl Editor {
             return;
         }
         let Some(payload) = egui::DragAndDrop::payload::<ToolboxDrag>(ui.ctx()) else { return };
-        let Some(p) = Self::toolbox_pointer_pos(ui.ctx())
-            .filter(|p| Self::toolbox_pointer_over_viewport(ui, rect, *p))
-        else {
-            return;
-        };
+        let Some(p) = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_latest_pos()).filter(|p| rect.contains(*p)) else { return };
+        let ray = self.game.cam.ray(rect, p);
+        let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
+        let part = self.pick(rect, p, true);
         // Preview: a marker at the drop point (and the face for decals).
+        let pal = crate::studio_ui::theme::current();
         let painter = ui.painter_at(rect);
-        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::select()));
+        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, pal.accent));
         if let Some(a) = self.toolbox.asset(payload.0) {
-            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), rustudio_engine::theme::text());
+            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), pal.text);
         }
-        let released = ui.ctx().input(|i| i.pointer.any_released() || !i.pointer.primary_down());
+        let released = ui.ctx().input(|i| i.pointer.any_released());
         if released || resp.dnd_release_payload::<ToolboxDrag>().is_some() {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            let target = self.toolbox_drop_target(rect, p);
-            self.toolbox_insert(payload.0, target);
+            let face = part.and_then(|r| {
+                let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
+                let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
+                Some(insert::face_of(&xf, size, hit?))
+            });
+            self.toolbox_insert(payload.0, Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face });
         }
     }
 }
@@ -958,8 +1083,8 @@ impl Editor {
     fn toolbox_drag_in(&mut self, ui: &egui::Ui, rect: egui::Rect) -> bool {
         let ctx = ui.ctx();
         let payload = egui::DragAndDrop::payload::<ToolboxDrag>(ctx).map(|p| p.0);
-        let pointer = Self::toolbox_pointer_pos(ctx);
-        let inside = pointer.is_some_and(|p| Self::toolbox_pointer_over_viewport(ui, rect, p));
+        let pointer = ctx.pointer_hover_pos().or_else(|| ctx.pointer_latest_pos());
+        let inside = pointer.is_some_and(|p| rect.contains(p));
         let released = ctx.input(|i| i.pointer.any_released()) || !ctx.input(|i| i.pointer.primary_down());
         let Some(d) = self.toolbox.drag_in.clone() else {
             // Starts when a card enters the view.
@@ -969,8 +1094,15 @@ impl Editor {
             }
             let builtin = self.plugins.active_plugin().is_none();
             let p = pointer.unwrap_or(rect.center());
-            let target = self.toolbox_drop_target(rect, p);
-            let Some(job) = self.toolbox_insert(id, target) else { return false };
+            let ray = self.game.cam.ray(rect, p);
+            let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
+            let part = self.pick(rect, p, true);
+            let face = part.and_then(|r| {
+                let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
+                let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
+                Some(insert::face_of(&xf, size, hit?))
+            });
+            let Some(job) = self.toolbox_insert(id, Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }) else { return false };
             self.toolbox.drag_in = Some(insert::DragIn {
                 id,
                 job: Some(job),
@@ -981,53 +1113,25 @@ impl Editor {
                 moved: Vec::new(),
                 face: None,
                 at: None,
-                last_target: Some(target),
             });
             self.toolbox.harness.insert("drag_in".into(), serde_json::json!({"id": id, "builtin": builtin}));
             ctx.request_repaint();
             return true;
         };
-        // If a confirmation dialog (scripts warning / Tool home) opened for
-        // this drag's insert job, hand off cleanly to the dialog instead of
-        // cancelling when the cursor moves toward its buttons.
-        if let Some(job) = d.job {
-            let asked = matches!(
-                &self.toolbox.ask,
-                Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
-            );
-            if asked {
-                if let Some(target) = pointer
-                    .filter(|p| rect.contains(*p))
-                    .map(|p| self.toolbox_drop_target(rect, p))
-                    .or(d.last_target)
-                {
-                    self.toolbox.pending_drop_targets.insert(job, target);
-                }
-                if payload == Some(d.id) {
-                    egui::DragAndDrop::clear_payload(ctx);
-                }
-                self.toolbox.drag_in = None;
-                return true;
-            }
-        }
         ctx.request_repaint();
         if payload != Some(d.id) || released {
             // Let go (or the drag was dropped): in the view the insert stays
-            // (a job still loading lands at the release point); outside, it goes.
+            // (a job still loading lands as a plain drop); outside, it goes.
             // (outside the view the panel under the pointer may take it: an
             // Explorer row inserts it there)
-            if released && inside && payload == Some(d.id) {
+            let release_pos = pointer.or_else(|| if released { d.at.map(|[x, y]| egui::pos2(x, y)) } else { None });
+            let release_inside = release_pos.is_some_and(|p| rect.contains(p));
+            if released && release_inside && payload == Some(d.id) {
                 egui::DragAndDrop::clear_payload(ctx);
             }
-            if inside {
-                if let Some(p) = pointer {
-                    if let Some(job) = d.job {
-                        let target = self.toolbox_drop_target(rect, p);
-                        self.toolbox.pending_drop_targets.insert(job, target);
-                    }
+            if release_inside {
+                if let Some(p) = release_pos {
                     self.toolbox_dragger_move(rect, p);
-                } else if let (Some(job), Some(target)) = (d.job, d.last_target) {
-                    self.toolbox.pending_drop_targets.insert(job, target);
                 }
                 self.toolbox_dragger_end();
             } else {
@@ -1042,18 +1146,6 @@ impl Editor {
             return true;
         }
         if let Some(p) = pointer {
-            if d.job.is_some() && d.inserted.is_empty() {
-                let target = self.toolbox_drop_target(rect, p);
-                if let Some(live) = self.toolbox.drag_in.as_mut() {
-                    live.last_target = Some(target);
-                }
-                let painter = ui.painter_at(rect);
-                painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::select()));
-                if let Some(a) = self.toolbox.asset(d.id) {
-                    let text = if a.name.is_empty() { format!("Asset {}", d.id) } else { a.name.clone() };
-                    painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(12.0), rustudio_engine::theme::text());
-                }
-            }
             self.toolbox_dragger_move(rect, p);
         }
         true
@@ -1080,12 +1172,7 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| {
-                    self.ray_part(&ray, sp)
-                        .map(|(t, _)| t)
-                        .filter(|t| *t > 0.0)
-                        .map(|t| (t, sp.r, sp.xf, sp.size))
-                })
+                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0).map(|t| (t, sp.r, sp.xf, sp.size)))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((t, part, xf, size)) = hit {
                 if self.game.doc.exists(decal) {
@@ -1112,7 +1199,7 @@ impl Editor {
                 .parts
                 .iter()
                 .filter(|sp| sp.draw.alpha > 0.02 && !made.contains(&sp.r))
-                .filter_map(|sp| self.ray_part(&ray, sp).map(|(t, _)| t).filter(|t| *t > 0.0))
+                .filter_map(|sp| ray.hit_obb(&sp.xf, sp.size).filter(|t| *t > 0.0))
                 .min_by(f32::total_cmp)
                 .filter(|t| *t <= 2048.0);
             let to = match t {
@@ -1130,8 +1217,13 @@ impl Editor {
             let delta = insert::move_to(lo, hi, to, &boxes);
             if delta.length_squared() > 1e-8 && delta.is_finite() {
                 let mut edits: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
-                for r in world.iter().flat_map(|r| std::iter::once(*r).chain(self.game.doc.dom.descendants_of(*r).map(|i| i.referent()))) {
+                let mut stack = world.clone();
+                while let Some(r) = stack.pop() {
                     let Some(i) = self.game.doc.dom.get_by_ref(r) else { continue };
+                    if matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                        continue;
+                    }
+                    stack.extend_from_slice(i.children());
                     let part = rustudio_core::doc::is_a(i.class.as_str(), "BasePart");
                     for key in ["CFrame", "WorldPivotData", "WorldPivot"] {
                         let name = rbx_dom_weak::ustr(key);
@@ -1206,11 +1298,8 @@ impl Editor {
         if let Some(job) = d.job {
             self.toolbox.cancel_insert(job);
             self.toolbox.inserts.retain(|j| j.job != job);
-            self.toolbox.pending_drop_targets.remove(&job);
             // (its scripts warning or Tool dialog goes too)
-            if matches!(&self.toolbox.ask, Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job) {
-                self.toolbox.ask = None;
-            }
+            self.toolbox.cancel_ask_job(job);
             self.toolbox.harness.insert(format!("drag_cancel_{}", d.id), serde_json::json!(job));
         }
         let made: std::collections::HashSet<Ref> = d.made.iter().copied().collect();
@@ -1238,6 +1327,9 @@ fn insert_boxes_except(doc: &rustudio_core::doc::Document, root: Ref, skip: &std
         if matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false))) {
             continue;
         }
+        if matches!(doc.prop(r, "Transparency"), Some(Variant::Float32(t)) if t >= 0.99) {
+            continue;
+        }
         let half = size * 0.5;
         let ext = xf.rot.x_axis.abs() * half.x + xf.rot.y_axis.abs() * half.y + xf.rot.z_axis.abs() * half.z;
         out.push((xf.pos - ext, xf.pos + ext));
@@ -1260,136 +1352,4 @@ fn variant_text(v: &Variant) -> String {
 /// AABBs of the parts under `root` (what an insert must not overlap).
 fn insert_boxes(doc: &rustudio_core::doc::Document, root: Ref) -> Vec<(Vec3, Vec3)> {
     insert_boxes_except(doc, root, &std::collections::HashSet::new())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rbx_dom_weak::types::ContentId;
-    use rbx_dom_weak::WeakDom;
-
-    #[test]
-    fn toolbox_skybox_insert_routes_lighting_and_overrides_existing_sky() {
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let root = doc.dom.root_ref();
-        let ws = doc.workspace().unwrap();
-        let lighting = doc.find_child(root, "Lighting").unwrap();
-        let terrain = doc
-            .find_child(ws, "Terrain")
-            .unwrap_or_else(|| doc.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain")));
-        // Pre-existing Baseplate-like Sky and Atmosphere.
-        doc.insert(
-            lighting,
-            InstanceBuilder::new("Sky")
-                .with_name("Sky")
-                .with_property("SkyboxBk", ContentId::from("rbxassetid://1001")),
-        );
-        doc.insert(
-            lighting,
-            InstanceBuilder::new("Atmosphere")
-                .with_name("Atmosphere")
-                .with_property("Offset", 0.25f32),
-        );
-
-        let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
-            &ctx,
-            None,
-            None,
-            None,
-            crate::app::Harness::test_empty(),
-            false,
-        );
-        app.ed.game.doc = doc;
-        let ed = &mut app.ed;
-        ed.toolbox.dry_run = true;
-        assert_eq!(rustudio_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
-
-        // Build a Toolbox skybox asset like 7108851308 ("Aesthetic sky"):
-        // Sky + renamed Atmosphere + BloomEffect + BlurEffect + ColorCorrectionEffect + SunRaysEffect + Clouds.
-        let mut asset_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let ar = asset_dom.root_ref();
-        asset_dom.insert(
-            ar,
-            InstanceBuilder::new("Sky")
-                .with_name("AestheticSky")
-                .with_property("SkyboxBk", ContentId::from("http://www.roblox.com/asset/?id=777777")),
-        );
-        asset_dom.insert(
-            ar,
-            InstanceBuilder::new("Atmosphere")
-                .with_name("AestheticAtmosphere")
-                .with_property("Offset", 0.65f32)
-                .with_property("Density", 0.55f32),
-        );
-        asset_dom.insert(ar, InstanceBuilder::new("BloomEffect").with_property("Intensity", 0.42f32));
-        asset_dom.insert(ar, InstanceBuilder::new("BlurEffect").with_property("Size", 6.0f32));
-        asset_dom.insert(
-            ar,
-            InstanceBuilder::new("ColorCorrectionEffect").with_property("Contrast", 0.18f32),
-        );
-        asset_dom.insert(
-            ar,
-            InstanceBuilder::new("SunRaysEffect").with_property("Intensity", 0.12f32),
-        );
-        asset_dom.insert(ar, InstanceBuilder::new("Clouds").with_property("Cover", 0.8f32));
-
-        let ready = Ready {
-            job: 1,
-            asset: crate::toolbox::model::Asset {
-                id: 7108851308,
-                name: "Aesthetic sky".into(),
-                type_id: 10,
-                ..Default::default()
-            },
-            kind: Kind::Model,
-            target: Target::Click,
-            prepared: Prepared::Model { dom: asset_dom, scripts: 0 },
-        };
-        ed.toolbox_apply(ready, None);
-
-        // Nothing leaked into Workspace besides Terrain/Baseplate/etc.
-        let ws_classes: Vec<String> = ed
-            .game
-            .doc
-            .dom
-            .get_by_ref(ws)
-            .unwrap()
-            .children()
-            .iter()
-            .filter_map(|r| ed.game.doc.class_of(*r).map(|c| c.to_string()))
-            .collect();
-        for cls in ["Sky", "Atmosphere", "BloomEffect", "BlurEffect", "ColorCorrectionEffect", "SunRaysEffect", "Clouds"] {
-            assert!(!ws_classes.iter().any(|c| c == cls), "{cls} leaked into Workspace: {ws_classes:?}");
-        }
-
-        // Lighting received Sky, Atmosphere, and all PostEffects; Terrain received Clouds.
-        assert_eq!(
-            rustudio_render::lighting::sky_faces(&ed.game.doc)[0],
-            "http://www.roblox.com/asset/?id=777777"
-        );
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.65).abs() < 1e-5);
-        let fx = rustudio_render::lighting::effects(&ed.game.doc, None);
-        assert!(fx.bloom.is_some());
-        assert!((fx.blur - 6.0).abs() < 1e-5);
-        assert!(fx.cc.is_some());
-        assert!(fx.sun_rays.is_some());
-        let terrain_kids: Vec<String> = ed
-            .game
-            .doc
-            .dom
-            .get_by_ref(terrain)
-            .unwrap()
-            .children()
-            .iter()
-            .filter_map(|r| ed.game.doc.class_of(*r).map(|c| c.to_string()))
-            .collect();
-        assert!(terrain_kids.iter().any(|c| c == "Clouds"), "Clouds missing from Terrain: {terrain_kids:?}");
-
-        // Single undo restores the original Sky and Atmosphere cleanly.
-        ed.undo();
-        assert_eq!(rustudio_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
-    }
 }

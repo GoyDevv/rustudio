@@ -1,12 +1,6 @@
 target/
-dist/
 shots/
 __pycache__/
-web/studio-boot.pack.gz
-web/studio-extra.pack.gz
-web/studio-coreui.pack.gz
-web/DataModelPatch.rbxm
-web/rbx-assets/
 
 # Generated probes and editor lock files
 tools/parity_probe/*/runs/
@@ -21,6 +15,5 @@ tools/fidelity/truss/tests.log
 checks/**/dosdevices/
 checks/**/waxley-data/
 
-
-/compress.sh
-/apply-patch.sh
+# Prebuilt Android libraries fetched by tools/android/fetch-turnip.sh
+crates/rustudio-android/libs/**/*.so

@@ -14,9 +14,6 @@
 use egui::{Color32, Pos2, Rect, Stroke};
 use glam::Vec3;
 use rbx_dom_weak::types::{BinaryString, Ref, Variant};
-
-#[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
 use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
@@ -25,7 +22,6 @@ use crate::terrain_brush::{self as brush, BrushOp, FlattenMode, Pivot, PlaneLock
 use crate::terrain_gen::{self as gen, Biome};
 use rustudio_core::terrain_region::{self as region, Region, Rot};
 use crate::terrain_ui::{self as tui, Seg, TileIcon};
-use rustudio_engine::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -77,20 +73,27 @@ impl Tool {
     /// Studio's tile icons are white line art with one coloured mark;
     /// these are Tabler glyphs in the same spirit (no Roblox art shipped).
     fn icon(self) -> TileIcon {
-        let green = Color32::from_rgb(52, 214, 120);
+        let pal = crate::studio_ui::theme::current();
+        let green = pal.success;
+        let red = pal.danger;
+        let purple = if pal.is_light {
+            Color32::from_rgb(122, 68, 212)
+        } else {
+            Color32::from_rgb(160, 110, 255)
+        };
         let (icon, mark) = match self {
-            Tool::Import => ("mountain", Some(("arrow-narrow-left", Color32::WHITE))),
+            Tool::Import => ("mountain", Some(("arrow-narrow-left", pal.text))),
             Tool::Generate => ("mountain", Some(("arrow-narrow-up", green))),
-            Tool::Clear => ("mountain", Some(("eraser", Color32::from_rgb(240, 96, 110)))),
+            Tool::Clear => ("mountain", Some(("eraser", red))),
             Tool::Select => ("pointer-filled", None),
             Tool::Transform => ("vector-bezier", None),
             Tool::Fill => ("bucket-droplet", None),
             Tool::SeaLevel => ("ripple", None),
             Tool::Draw => ("mountain", Some(("plus", green))),
             Tool::Sculpt => ("arrow-big-up-lines", Some(("", green))),
-            Tool::Smooth => ("hemisphere", Some(("diamond-filled", Color32::from_rgb(160, 110, 255)))),
+            Tool::Smooth => ("hemisphere", Some(("diamond-filled", purple))),
             Tool::Paint => ("mountain", Some(("brush", green))),
-            Tool::Flatten => ("box-align-bottom", Some(("mountain", Color32::from_rgb(240, 96, 110)))),
+            Tool::Flatten => ("box-align-bottom", Some(("mountain", red))),
         };
         TileIcon { icon, mark: mark.filter(|m| !m.0.is_empty()) }
     }
@@ -206,15 +209,18 @@ struct RegionDrag {
     sea: bool,
 }
 
+type OrigChunks = rustc_hash::FxHashMap<[i32; 3], Option<(Box<[u8]>, Box<[u8]>)>>;
+
 /// A brush stroke in progress: the grid before it (for undo), the plane
-/// Plane Lock Auto keeps, Flatten's plane height, the terrain Draw
-/// raycasts against, the time of the last step and the operation's state.
+/// Plane Lock Auto keeps, Flatten's plane height, incremental per-touched-chunk
+/// pre-stroke snapshots for Draw raycasting (zero full-world clone/decode),
+/// the time of the last step and the operation's state.
 struct BrushStroke {
     before: Option<Variant>,
     plane: Option<(Vec3, Vec3)>,
     plane_y: f32,
-    snapshot: Option<Voxels>,
-    last: rustudio_core::time::Instant,
+    orig_chunks: Option<OrigChunks>,
+    last: std::time::Instant,
     state: brush::StrokeState,
     applied: bool,
 }
@@ -281,6 +287,9 @@ pub struct TerrainEditor {
     pub import_material: u8,
     /// The brush's centre and the surface normal there (last frame).
     pub hover: Option<(Vec3, Vec3)>,
+    /// Cached hover raycast `(doc_rev, ray_origin, ray_dir, ignore_water, ignore_parts, hit)`
+    /// to skip redundant voxel ray marching while pointer and camera are stationary.
+    hover_ray_cache: Option<(u64, [f32; 3], [f32; 3], bool, bool, Option<(Vec3, Vec3)>)>,
     stroke: Option<BrushStroke>,
     pub clipboard: Option<(Region, RegionBox)>,
     lift: Option<Lift>,
@@ -346,6 +355,7 @@ impl Default for TerrainEditor {
             colormap: None,
             import_material: 2,
             hover: None,
+            hover_ray_cache: None,
             stroke: None,
             clipboard: None,
             lift: None,
@@ -358,20 +368,6 @@ impl Default for TerrainEditor {
 }
 
 impl TerrainEditor {
-    /// Whether a terrain brush stroke or region handle drag is currently active.
-    pub fn stroke_active(&self) -> bool {
-        self.stroke.is_some() || self.region_drag.is_some()
-    }
-
-    /// Clears the active tool, brush stroke, region drag, and hover state
-    /// (used when closing the mobile Terrain drawer or starting Play).
-    pub fn clear_active_tool(&mut self) {
-        self.tool = None;
-        self.stroke = None;
-        self.region_drag = None;
-        self.hover = None;
-    }
-
     /// Plane Lock Manual's plane: PlaneTransform = CFrame.Angles(π/2, 0, 0)
     /// (normal +Y) turned by the Rotation row, at the Position row.
     pub fn manual_plane(&self) -> (Vec3, Vec3) {
@@ -393,16 +389,28 @@ fn snap4(v: f32) -> f32 {
 // ------------------------------------------------------------ editor glue
 
 impl Editor {
-    pub(crate) fn terrain_ref(&self) -> Option<Ref> {
+    fn terrain_ref(&self) -> Option<Ref> {
         self.game.doc.workspace().and_then(|ws| self.game.doc.find_child(ws, "Terrain"))
     }
 
     /// The voxels as the document holds them now.
-    pub(crate) fn terrain_voxels(&self) -> Voxels {
+    fn terrain_voxels(&self) -> Voxels {
         match Voxels::from_dom(&self.game.doc.dom) {
             Some(Ok(v)) => v,
             _ => Voxels::empty(),
         }
+    }
+
+    /// The already-decoded `terrain_drawn` grid when it is guaranteed in sync
+    /// with the current document (avoids redundant `SmoothGrid` decodes).
+    fn synced_terrain_drawn(&self) -> Option<&Voxels> {
+        if self.game.terrain_brushed.is_some() || self.game.scene.terrain_dirty {
+            return None;
+        }
+        let t = self.terrain_ref()?;
+        self.game.terrain_drawn.as_ref().and_then(|(id, r, v)| {
+            (*id == self.game.doc.id && *r == t).then_some(v)
+        })
     }
 
     /// Writes a whole new grid as one undo step (Generate, Clear, Sea
@@ -444,9 +452,12 @@ impl Editor {
         let mut action: Option<&'static str> = None;
         let sel_before = self.terrain_ed.selection;
         let tool_before = self.terrain_ed.tool;
-        let has_terrain = self.game.terrain_brushed.as_ref().is_some_and(|(v, _, _)| v.count() > 0)
-            || self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
-            || self.terrain_voxels().count() > 0;
+        // Only needed for Clear's button; check live brushed/drawn grids first
+        // so we never decode the entire SmoothGrid every frame while brushing.
+        let has_terrain = self.terrain_ed.tool == Some(Tool::Clear)
+            && (self.game.terrain_brushed.as_ref().is_some_and(|(v, _, _)| v.count() > 0)
+                || self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
+                || self.terrain_voxels().count() > 0);
         ui.spacing_mut().item_spacing.y = 0.0;
         let te = &mut self.terrain_ed;
         if tui::tabs(ui, &["Create", "Edit"], &mut te.tab) {
@@ -454,7 +465,7 @@ impl Editor {
         }
         if !allowed {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("   Stop the game to edit terrain.").color(theme::text_dim()));
+            ui.label(egui::RichText::new("   Stop the game to edit terrain.").color(crate::studio_ui::theme::current().text_dim));
         }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.add_enabled_ui(allowed, |ui| {
@@ -471,9 +482,7 @@ impl Editor {
                 if let Some(tool) = te.tool {
                     action = settings_panel(ui, te, tool, has_terrain);
                 }
-                let mobile_pad = cfg!(target_os = "android")
-                    || rustudio_core::rustudio_settings::mobile_ui();
-                ui.add_space(if mobile_pad { 56.0 } else { 12.0 });
+                ui.add_space(12.0);
             });
         });
         if self.terrain_ed.tool != tool_before {
@@ -572,7 +581,7 @@ impl Editor {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_done = done.clone();
-        let spawned = rustudio_core::task::spawn_named("terrain-generate", move || {
+        let spawned = std::thread::Builder::new().name("terrain-generate".into()).spawn(move || {
             let mut v = Voxels::decode(&bytes).unwrap_or_else(|_| Voxels::empty());
             gen::generate_with_progress(&mut v, b.lo, b.size, &opts, Some(&worker_done));
             let _ = tx.send(v.encode());
@@ -632,7 +641,7 @@ impl Editor {
             return;
         }
         use crate::file_dialog::{Kind, Purpose};
-        let d = rfd::AsyncFileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]);
+        let d = crate::file_dialog::Request::new().add_filter("Image", &["png", "jpg", "jpeg"]);
         self.dialogs.start(Purpose::TerrainImage { height }, d, Kind::PickFile);
     }
 
@@ -707,31 +716,9 @@ impl Editor {
             self.terrain_ed.hover = None;
             return false;
         };
-        let (ctrl, shift, down, primary_pressed, b_held, delta, multi_touch) = ctx.input(|i| {
-            (
-                i.modifiers.command,
-                i.modifiers.shift,
-                i.pointer.primary_down(),
-                i.pointer.primary_pressed(),
-                i.key_down(egui::Key::B),
-                i.pointer.delta(),
-                i.multi_touch().is_some(),
-            )
+        let (ctrl, shift, down, b_held, delta) = ctx.input(|i| {
+            (i.modifiers.command, i.modifiers.shift, i.pointer.primary_down(), i.key_down(egui::Key::B), i.pointer.delta())
         });
-        let on_pad = self.mobile_ui.joystick_active
-            || self.mobile_ui.joystick_touch.is_some()
-            || self.mobile_ui.altitude_touch.is_some()
-            || pointer.is_some_and(|p| {
-                self.mobile_ui.joystick_zone_rect.contains(p)
-                    || self.mobile_ui.altitude_zone_rect.contains(p)
-            });
-        // Yield to 2-finger camera pan/zoom and the mobile Fly Pad whenever no
-        // brush stroke is currently active so mobile users can navigate freely
-        // while the Terrain drawer is open.
-        if (multi_touch || on_pad) && self.terrain_ed.stroke.is_none() {
-            self.terrain_ed.hover = None;
-            return false;
-        }
         // B held: drag sideways to resize (Shift: strength), as Studio's
         // ShortcutController.onBrushChanged (ΔX / 10 per move).
         if b_held && rect.contains(pointer.unwrap_or_default()) {
@@ -773,13 +760,31 @@ impl Editor {
                     return brush::ray_plane(ray.origin, ray.dir, o, n).map(|q| (q, n));
                 }
             }
-            let v = te
-                .stroke
+            let can_cache = te.stroke.is_none()
+                && self.game.terrain_brushed.is_none()
+                && !self.game.scene.terrain_dirty;
+            let ray_o = ray.origin.to_array();
+            let ray_d = ray.dir.to_array();
+            if can_cache {
+                if let Some((rev, co, cd, ciw, cip, cached_hit)) = te.hover_ray_cache {
+                    if rev == self.game.doc.revision
+                        && co == ray_o
+                        && cd == ray_d
+                        && ciw == te.ignore_water
+                        && cip == te.ignore_parts
+                    {
+                        return cached_hit;
+                    }
+                }
+            }
+            let v = self
+                .game
+                .terrain_brushed
                 .as_ref()
-                .and_then(|s| s.snapshot.as_ref())
-                .or(self.game.terrain_brushed.as_ref().map(|(v, _, _)| v))
+                .map(|(v, _, _)| v)
                 .or(self.game.terrain_drawn.as_ref().map(|(_, _, v)| v));
-            let mut best = v.and_then(|v| ray_voxels(v, ray.origin, ray.dir, 10000.0, te.ignore_water));
+            let orig = te.stroke.as_ref().and_then(|s| s.orig_chunks.as_ref());
+            let mut best = v.and_then(|v| ray_voxels_with_orig(v, orig, ray.origin, ray.dir, 10000.0, te.ignore_water));
             if !te.ignore_parts {
                 if let Some(t) = self.ray_distance(&ray) {
                     if best.is_none_or(|(q, _)| (q - ray.origin).length() > t) {
@@ -787,22 +792,31 @@ impl Editor {
                     }
                 }
             }
-            best.or_else(|| {
+            let resolved = best.or_else(|| {
                 brush::ray_plane(ray.origin, ray.dir, Vec3::ZERO, Vec3::Y).map(|q| (q, brush::camera_look_plane(look)))
-            })
+            });
+            if can_cache {
+                self.terrain_ed.hover_ray_cache = Some((
+                    self.game.doc.revision,
+                    ray_o,
+                    ray_d,
+                    self.terrain_ed.ignore_water,
+                    self.terrain_ed.ignore_parts,
+                    resolved,
+                ));
+            }
+            resolved
         });
         let hit = hit.map(|(p, n)| (if self.terrain_ed.snap_voxels { brush::snap_to_voxel(p) } else { p }, n));
         self.terrain_ed.hover = hit.map(|(p, n)| (brush::brush_center(p, &params, false), n));
         if let (Some((c, _)), Some((p, _))) = (self.terrain_ed.hover, hit) {
             self.paint_brush_gizmo(rect, painter, c, p, &params);
         }
-        let in_viewport = pointer.is_some_and(|p| rect.contains(p));
         let pressed = resp.drag_started_by(egui::PointerButton::Primary)
             || resp.clicked_by(egui::PointerButton::Primary)
-            || (in_viewport && (primary_pressed || (down && resp.is_pointer_button_down_on())));
+            || (resp.is_pointer_button_down_on() && down && self.terrain_ed.stroke.is_none());
         let editing_plane = op != BrushOp::Flatten && self.terrain_ed.plane_lock == PlaneLock::Manual && self.terrain_ed.editing_plane;
-        let just_started = pressed && self.terrain_ed.stroke.is_none() && in_viewport && !b_held && !editing_plane;
-        if just_started {
+        if pressed && self.terrain_ed.stroke.is_none() && (resp.hovered() || hit.is_some()) && !b_held && !editing_plane {
             let before = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
             // Plane Lock Auto: the plane through the click, facing the
             // camera's nearest axis (frozen for the stroke).
@@ -812,73 +826,65 @@ impl Editor {
             } else {
                 hit.map(|(p, _)| brush::convert_for_pivot(params.pivot, p, params.height_studs()).y).unwrap_or(0.0)
             };
-            // (decoded from the grid before the stroke; skipped for very
-            // large terrains, where it would stall the click)
-            let small = self
-                .game
-                .terrain_brushed
-                .as_ref()
-                .map(|(v, _, _)| v.count() < 2_000_000)
-                .or_else(|| self.game.terrain_drawn.as_ref().map(|(_, _, v)| v.count() < 2_000_000))
-                .unwrap_or(true);
-            let snapshot = (op == BrushOp::Draw && self.terrain_ed.plane_lock == PlaneLock::Off && small)
-                .then(|| grid_of(before.as_ref()));
+            // Incremental copy-on-write chunk snapshot for Draw raycasting:
+            // O(1) click latency, only copies chunks touched by the stroke.
+            let orig_chunks = (op == BrushOp::Draw && self.terrain_ed.plane_lock == PlaneLock::Off)
+                .then(rustc_hash::FxHashMap::default);
             self.terrain_ed.stroke = Some(BrushStroke {
                 before,
                 plane,
                 plane_y,
-                snapshot,
-                last: rustudio_core::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(1))
-                    .unwrap_or_else(rustudio_core::time::Instant::now),
+                orig_chunks,
+                last: std::time::Instant::now() - std::time::Duration::from_secs(1),
                 state: brush::StrokeState::default(),
                 applied: false,
             });
         }
-        let fallback_terrain = if (down || just_started)
-            && self.game.terrain_brushed.is_none()
-            && self.game.terrain_drawn.is_none()
-        {
-            self.terrain_ref().map(|r| (self.game.doc.id, r, self.terrain_voxels()))
-        } else {
-            None
-        };
         let Some(stroke) = self.terrain_ed.stroke.as_mut() else {
-            return in_viewport;
+            return resp.hovered();
         };
-        if down || just_started {
+        if down || (pressed && !stroke.applied) {
             let ticks = (stroke.last.elapsed().as_secs_f32() / brush::INTERVAL_S).floor().min(4.0) as usize;
-            let ticks = if just_started { ticks.max(1) } else { ticks };
             if let (true, Some((p, _))) = (ticks > 0, hit) {
-                stroke.last = rustudio_core::time::Instant::now();
+                stroke.last = std::time::Instant::now();
                 params.plane_y = stroke.plane_y;
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
-                if let Some((mut v, mut prev_dirty, prev_water)) = self.game.terrain_brushed.take() {
-                    let mut changed: Option<([i32; 3], [i32; 3])> = None;
-                    for _ in 0..steps {
-                        if let Some((lo, hi)) = brush::step(&mut v, &params, p, &mut stroke.state) {
-                            changed = Some(match changed {
-                                None => (lo, hi),
-                                Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
-                            });
-                        }
+                let prev_brushed = self.game.terrain_brushed.take();
+                let taken = match (prev_brushed, self.game.terrain_drawn.take()) {
+                    (Some((pv, pdirty, pwater)), Some((id, r, _))) => Some((id, r, pv, Some((pdirty, pwater)))),
+                    (None, Some((id, r, v))) => Some((id, r, v, None)),
+                    (Some((pv, pdirty, pwater)), None) => {
+                        self.game.terrain_brushed = Some((pv, pdirty, pwater));
+                        None
                     }
-                    if let Some((lo, hi)) = changed {
-                        stroke.applied = true;
-                        let water = prev_water || params.material == WATER || !params.ignore_water;
-                        for chunk in rustudio_core::terrain::dirty_box(lo, hi) {
-                            if !prev_dirty.contains(&chunk) {
-                                prev_dirty.push(chunk);
+                    (None, None) => None,
+                };
+                if let Some((id, r, mut v, prev_meta)) = taken {
+                    let mut changed: Option<([i32; 3], [i32; 3])> = None;
+                    let mut water = params.material == WATER;
+                    for _ in 0..steps {
+                        let need_bounds = stroke.orig_chunks.is_some() || (!water && !params.ignore_water);
+                        let bounds = if need_bounds {
+                            brush::step_bounds(&params, p, &stroke.state)
+                        } else {
+                            None
+                        };
+                        if let Some((blo, bhi)) = bounds {
+                            if !water && !params.ignore_water && v.has_water_in_box(blo, bhi) {
+                                water = true;
+                            }
+                            if let Some(orig) = stroke.orig_chunks.as_mut() {
+                                for cy in (blo[1] >> 5)..=(bhi[1] >> 5) {
+                                    for cz in (blo[2] >> 5)..=(bhi[2] >> 5) {
+                                        for cx in (blo[0] >> 5)..=(bhi[0] >> 5) {
+                                            orig.entry([cx, cy, cz]).or_insert_with(|| {
+                                                v.chunk_bytes([cx, cy, cz]).map(|(m, o)| (m.into(), o.into()))
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         }
-                        self.game.terrain_brushed = Some((v, prev_dirty, water));
-                        self.game.scene.terrain_dirty = true;
-                    } else {
-                        self.game.terrain_brushed = Some((v, prev_dirty, prev_water));
-                    }
-                } else if let Some((id, r, mut v)) = self.game.terrain_drawn.take().or(fallback_terrain) {
-                    let mut changed: Option<([i32; 3], [i32; 3])> = None;
-                    for _ in 0..steps {
                         if let Some((lo, hi)) = brush::step(&mut v, &params, p, &mut stroke.state) {
                             changed = Some(match changed {
                                 None => (lo, hi),
@@ -888,10 +894,23 @@ impl Editor {
                     }
                     if let Some((lo, hi)) = changed {
                         stroke.applied = true;
-                        let water = params.material == WATER || !params.ignore_water;
-                        self.game.terrain_brushed = Some((v, rustudio_core::terrain::dirty_box(lo, hi), water));
+                        self.terrain_ed.hover_ray_cache = None;
+                        let mut dirty = rustudio_core::terrain::dirty_box(lo, hi);
+                        if let Some((mut prev_dirty, prev_water)) = prev_meta {
+                            water |= prev_water;
+                            for c in dirty {
+                                if !prev_dirty.contains(&c) {
+                                    prev_dirty.push(c);
+                                }
+                            }
+                            dirty = prev_dirty;
+                        }
+                        self.game.terrain_brushed = Some((v, dirty, water));
                         self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                         self.game.scene.terrain_dirty = true;
+                    } else if let Some((prev_dirty, prev_water)) = prev_meta {
+                        self.game.terrain_brushed = Some((v, prev_dirty, prev_water));
+                        self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                     } else {
                         self.game.terrain_drawn = Some((id, r, v));
                     }
@@ -902,17 +921,17 @@ impl Editor {
                 return true;
             }
         }
-        // Released (or single-frame tap completed): the stroke becomes one undo
-        // step (the operation's OnFinish waypoint: "Draw", "Sculpt", …).
+        // Released: the stroke becomes one undo step (the operation's
+        // OnFinish waypoint: "Draw", "Sculpt", …).
         let stroke = self.terrain_ed.stroke.take().expect("stroke");
         if stroke.applied {
-            let voxels = self
+            let live_v = self
                 .game
                 .terrain_brushed
                 .as_ref()
                 .map(|(v, _, _)| v)
                 .or_else(|| self.game.terrain_drawn.as_ref().map(|(_, _, v)| v));
-            if let (Some(t), Some(v)) = (self.terrain_ref(), voxels) {
+            if let (Some(t), Some(v)) = (self.terrain_ref(), live_v) {
                 let after = Variant::BinaryString(BinaryString::from(v.encode()));
                 if let Some(i) = self.game.doc.dom.get_by_ref_mut(t) {
                     i.properties.insert(ustr("SmoothGrid"), after.clone());
@@ -1074,7 +1093,7 @@ fn settings_panel(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool, has_ter
                         tui::row(ui, "Fill Mode", tui::ROW_H, |ui| {
                             tui::segmented(ui, &mut te.fill_mode, &[(FillMode::Fill, Seg::Text("Fill")), (FillMode::Replace, Seg::Text("Replace"))])
                         });
-                        let source = if te.fill_mode == FillMode::Fill { "Source Material" } else { "Source Material" };
+                        let source = if te.fill_mode == FillMode::Fill { "Material" } else { "Source Material" };
                         tui::caption(ui, source);
                         if let Some(m) = tui::material_grid(ui, "te_fill_src", &PICKER, te.material) {
                             te.material = m;
@@ -1282,11 +1301,7 @@ fn brush_rows(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool) {
         if te.height_locked && te.height != before_h {
             te.size = te.height;
         }
-        if tui::row(ui, "Lock Size", tui::ROW_H, |ui| tui::checkbox(ui, &mut te.height_locked, None))
-            && te.height_locked
-        {
-            te.height = te.size;
-        }
+        tui::row(ui, "Lock Size", tui::ROW_H, |ui| tui::checkbox(ui, &mut te.height_locked, None));
     }
     if matches!(tool, Tool::Sculpt | Tool::Smooth | Tool::Flatten) {
         tui::row(ui, "Strength", tui::ROW_H, |ui| tui::slider(ui, "te_strength", &mut te.strength, (brush::STRENGTH_MIN, 1.0), 0.01, 2));
@@ -1333,30 +1348,162 @@ fn brush_rows(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool) {
 /// First solid point along a ray through the voxels (half-stud steps),
 /// with the occupancy gradient's normal there.
 pub fn ray_voxels(v: &Voxels, origin: Vec3, dir: Vec3, max: f32, ignore_water: bool) -> Option<(Vec3, Vec3)> {
+    ray_voxels_with_orig(v, None, origin, dir, max, ignore_water)
+}
+
+/// Chunk-cached, empty-chunk-skipping ray marcher with optional pre-stroke
+/// chunk overrides (for Draw's non-climbing raycast without cloning `Voxels`).
+fn ray_voxels_with_orig<'a>(
+    v: &'a Voxels,
+    orig: Option<&'a OrigChunks>,
+    origin: Vec3,
+    dir: Vec3,
+    max: f32,
+    ignore_water: bool,
+) -> Option<(Vec3, Vec3)> {
     let dir = dir.normalize_or_zero();
-    let occ = |p: Vec3| -> f32 {
-        let q = (p / VOXEL).floor();
-        let (m, o) = v.get(q.x as i32, q.y as i32, q.z as i32);
+    if dir == Vec3::ZERO || (orig.is_none() && v.count() == 0) {
+        return None;
+    }
+    let chunk_at = |ck: [i32; 3]| -> Option<(&'a [u8], &'a [u8])> {
+        if let Some(map) = orig {
+            if let Some(saved) = map.get(&ck) {
+                return saved.as_ref().map(|(m, o)| (&m[..], &o[..]));
+            }
+        }
+        v.chunk_bytes(ck)
+    };
+    let occ_at = |p: Vec3| -> f32 {
+        let vx = (p.x * (1.0 / VOXEL)).floor() as i32;
+        let vy = (p.y * (1.0 / VOXEL)).floor() as i32;
+        let vz = (p.z * (1.0 / VOXEL)).floor() as i32;
+        let Some((c_mat, c_occ)) = chunk_at([vx >> 5, vy >> 5, vz >> 5]) else {
+            return 0.0;
+        };
+        let li = (vx & 31) as usize | (((vz & 31) as usize) << 5) | (((vy & 31) as usize) << 10);
+        let m = c_mat[li];
         if m != 0 && !(ignore_water && m == WATER) {
-            o
+            terrain::occupancy_from_byte(c_occ[li])
         } else {
             0.0
         }
     };
-    let mut t = 0.0;
+    const CHUNK_STUDS: f32 = 32.0 * VOXEL;
+    const INV_VOXEL: f32 = 1.0 / VOXEL;
+    let inv_dx = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 0.0 };
+    let inv_dy = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 0.0 };
+    let inv_dz = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 0.0 };
+    // Intersect ray with conservative world AABB of stored + orig chunks to skip
+    // empty sky / far empty space in O(1).
+    let mut bounds = v.chunk_bounds();
+    if let Some(map) = orig {
+        for (k, saved) in map {
+            if saved.is_some() {
+                bounds = Some(match bounds {
+                    None => (*k, *k),
+                    Some((lo, hi)) => (
+                        [lo[0].min(k[0]), lo[1].min(k[1]), lo[2].min(k[2])],
+                        [hi[0].max(k[0]), hi[1].max(k[1]), hi[2].max(k[2])],
+                    ),
+                });
+            }
+        }
+    }
+    let Some((min_ck, max_ck)) = bounds else {
+        return None;
+    };
+    let aabb_lo = [
+        min_ck[0] as f32 * CHUNK_STUDS,
+        min_ck[1] as f32 * CHUNK_STUDS,
+        min_ck[2] as f32 * CHUNK_STUDS,
+    ];
+    let aabb_hi = [
+        (max_ck[0] + 1) as f32 * CHUNK_STUDS,
+        (max_ck[1] + 1) as f32 * CHUNK_STUDS,
+        (max_ck[2] + 1) as f32 * CHUNK_STUDS,
+    ];
+    let mut t_enter = 0.0f32;
+    let mut t_limit = max;
+    let o_arr = origin.to_array();
+    let d_arr = dir.to_array();
+    let inv_arr = [inv_dx, inv_dy, inv_dz];
+    for a in 0..3 {
+        if d_arr[a].abs() <= 1e-7 {
+            if o_arr[a] < aabb_lo[a] || o_arr[a] >= aabb_hi[a] {
+                return None;
+            }
+        } else {
+            let mut t0 = (aabb_lo[a] - o_arr[a]) * inv_arr[a];
+            let mut t1 = (aabb_hi[a] - o_arr[a]) * inv_arr[a];
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            if t0 > t_enter {
+                t_enter = t0;
+            }
+            if t1 < t_limit {
+                t_limit = t1;
+            }
+            if t_enter > t_limit {
+                return None;
+            }
+        }
+    }
+    let mut cached_key: Option<[i32; 3]> = None;
+    let mut cached_chunk: Option<(&[u8], &[u8])> = None;
+    let mut t = (t_enter * 2.0).floor() * 0.5;
+    let max = t_limit.min(max);
     while t < max {
         let p = origin + dir * t;
-        if occ(p) > 0.0 {
-            let e = VOXEL;
-            let g = Vec3::new(
-                occ(p - Vec3::X * e) - occ(p + Vec3::X * e),
-                occ(p - Vec3::Y * e) - occ(p + Vec3::Y * e),
-                occ(p - Vec3::Z * e) - occ(p + Vec3::Z * e),
-            );
-            let n = if g.length_squared() > 1e-6 { g.normalize() } else { -dir };
-            return Some((p, n));
+        let vx = (p.x * INV_VOXEL).floor() as i32;
+        let vy = (p.y * INV_VOXEL).floor() as i32;
+        let vz = (p.z * INV_VOXEL).floor() as i32;
+        let ck = [vx >> 5, vy >> 5, vz >> 5];
+        if cached_key != Some(ck) {
+            cached_key = Some(ck);
+            cached_chunk = chunk_at(ck);
         }
-        t += 0.5;
+        if let Some((c_mat, _c_occ)) = cached_chunk {
+            let li = (vx & 31) as usize | (((vz & 31) as usize) << 5) | (((vy & 31) as usize) << 10);
+            let m = c_mat[li];
+            if m != 0 && !(ignore_water && m == WATER) {
+                let e = VOXEL;
+                let g = Vec3::new(
+                    occ_at(p - Vec3::X * e) - occ_at(p + Vec3::X * e),
+                    occ_at(p - Vec3::Y * e) - occ_at(p + Vec3::Y * e),
+                    occ_at(p - Vec3::Z * e) - occ_at(p + Vec3::Z * e),
+                );
+                let n = if g.length_squared() > 1e-6 { g.normalize() } else { -dir };
+                return Some((p, n));
+            }
+            t += 0.5;
+        } else {
+            // Empty 32^3 chunk (128x128x128 studs): jump straight to its exit boundary.
+            let tx = if dir.x > 1e-7 {
+                ((ck[0] + 1) as f32 * CHUNK_STUDS - origin.x) * inv_dx
+            } else if dir.x < -1e-7 {
+                (ck[0] as f32 * CHUNK_STUDS - origin.x) * inv_dx
+            } else {
+                f32::INFINITY
+            };
+            let ty = if dir.y > 1e-7 {
+                ((ck[1] + 1) as f32 * CHUNK_STUDS - origin.y) * inv_dy
+            } else if dir.y < -1e-7 {
+                (ck[1] as f32 * CHUNK_STUDS - origin.y) * inv_dy
+            } else {
+                f32::INFINITY
+            };
+            let tz = if dir.z > 1e-7 {
+                ((ck[2] + 1) as f32 * CHUNK_STUDS - origin.z) * inv_dz
+            } else if dir.z < -1e-7 {
+                (ck[2] as f32 * CHUNK_STUDS - origin.z) * inv_dz
+            } else {
+                f32::INFINITY
+            };
+            let t_exit = tx.min(ty).min(tz);
+            let next_t = (t_exit * 2.0).ceil() * 0.5;
+            t = if next_t > t + 0.5 { next_t } else { t + 0.5 };
+        }
     }
     None
 }
@@ -1407,18 +1554,14 @@ pub fn place(v: &mut Voxels, content: &Region, from: Option<RegionBox>, rot: &Ro
 }
 
 /// The handle under a screen point.
-fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2, hit_px: f32) -> Option<RegionHandle> {
+fn region_handle_at(handles: &[(RegionHandle, Vec<Pos2>)], p: Pos2) -> Option<RegionHandle> {
     let mut best: Option<(f32, RegionHandle)> = None;
     for (h, pts) in handles {
-        let d = match h {
-            RegionHandle::Face(..) => (pts[0] - p).length() - 8.0,
-            RegionHandle::Arrow(..) => {
-                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 20.0;
-                dist_to_segment(p, pts[0], head_tip)
-            }
-            RegionHandle::Ring(_) => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::MAX, f32::min),
+        let d = match pts.len() {
+            1 => (pts[0] - p).length() - 3.0,
+            _ => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::MAX, f32::min),
         };
-        if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
+        if d < rustudio_core::mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, *h));
         }
     }
@@ -1473,15 +1616,21 @@ impl Editor {
             return true;
         };
         match a {
-            "copy" | "cut" => {
+            "copy" => {
+                let copied = match self.synced_terrain_drawn() {
+                    Some(v) => Region::copy(v, b.lo, b.size),
+                    None => Region::copy(&self.terrain_voxels(), b.lo, b.size),
+                };
+                self.info(format!("Copied a terrain region: {} voxels", copied.count()));
+                self.terrain_ed.clipboard = Some((copied, b));
+            }
+            "cut" => {
                 let mut v = self.terrain_voxels();
                 let copied = Region::copy(&v, b.lo, b.size);
                 self.info(format!("Copied a terrain region: {} voxels", copied.count()));
                 self.terrain_ed.clipboard = Some((copied, b));
-                if a == "cut" {
-                    region::set_box(&mut v, b.lo, b.size, 0);
-                    self.commit_terrain("Terrain Cut", &v);
-                }
+                region::set_box(&mut v, b.lo, b.size, 0);
+                self.commit_terrain("Terrain Cut", &v);
             }
             "delete" => {
                 let mut v = self.terrain_voxels();
@@ -1499,7 +1648,10 @@ impl Editor {
             "duplicate" => {
                 // A copy lifted in place: moving it leaves the original.
                 let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
-                let content = Region::copy(&grid_of(base.as_ref()), b.lo, b.size);
+                let content = match self.synced_terrain_drawn() {
+                    Some(v) => Region::copy(v, b.lo, b.size),
+                    None => Region::copy(&grid_of(base.as_ref()), b.lo, b.size),
+                };
                 self.terrain_ed.lift = Some(Lift { base, content, from: None, rot: region::IDENTITY, revision: self.game.doc.revision, base_grid: None, preview: None });
                 self.terrain_ed.tool = Some(Tool::Transform);
             }
@@ -1534,7 +1686,10 @@ impl Editor {
             return;
         }
         let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
-        let content = Region::copy(&grid_of(base.as_ref()), at.lo, at.size);
+        let content = match self.synced_terrain_drawn() {
+            Some(v) => Region::copy(v, at.lo, at.size),
+            None => Region::copy(&grid_of(base.as_ref()), at.lo, at.size),
+        };
         self.terrain_ed.lift = Some(Lift { base, content, from: Some(at), rot: region::IDENTITY, revision: self.game.doc.revision, base_grid: None, preview: None });
     }
 
@@ -1542,11 +1697,15 @@ impl Editor {
     /// (TransformOperation.onStep: source cleared, content turned and
     /// stretched, pasted with its empty voxels only under Merge Empty).
     fn place_lift(&mut self, label: &str) {
-        let (Some(b), Some(lift)) = (self.terrain_ed.selection, self.terrain_ed.lift.as_ref()) else {
+        let Some(b) = self.terrain_ed.selection else {
             return;
         };
-        let mut v = grid_of(lift.base.as_ref());
-        place(&mut v, &lift.content, lift.from, &lift.rot, b, self.terrain_ed.merge_empty);
+        let merge_empty = self.terrain_ed.merge_empty;
+        let Some(lift) = self.terrain_ed.lift.as_mut() else {
+            return;
+        };
+        let mut v = lift.base_grid.take().unwrap_or_else(|| grid_of(lift.base.as_ref()));
+        place(&mut v, &lift.content, lift.from, &lift.rot, b, merge_empty);
         self.commit_terrain(label, &v);
         let revision = self.game.doc.revision;
         if let Some(l) = self.terrain_ed.lift.as_mut() {
@@ -1640,11 +1799,11 @@ impl Editor {
         for axis in 0..3 {
             let dir = Vec3::AXES[axis];
             if tool == Tool::Transform {
-                let radius = (half.length() + 12.0 * wpp).max(rustudio_core::mech::GIZMO_RING_PX * wpp);
+                let radius = (half.length() + 6.0 * wpp).max(rustudio_core::mech::GIZMO_RING_PX * wpp);
                 let (u, v) = (Vec3::AXES[(axis + 1) % 3], Vec3::AXES[(axis + 2) % 3]);
-                let pts: Vec<Pos2> = (0..=96)
+                let pts: Vec<Pos2> = (0..=64)
                     .filter_map(|i| {
-                        let a = i as f32 / 96.0 * std::f32::consts::TAU;
+                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
                         self.game.cam.project(rect, c + (u * a.cos() + v * a.sin()) * radius)
                     })
                     .collect();
@@ -1655,7 +1814,7 @@ impl Editor {
             for sign in [1, -1] {
                 let face = c + dir * sign as f32 * half[axis];
                 if tool == Tool::Transform {
-                    let base = face + dir * sign as f32 * 12.0 * wpp;
+                    let base = face + dir * sign as f32 * 6.0 * wpp;
                     let tip = base + dir * sign as f32 * rustudio_core::mech::GIZMO_ARROW_PX * 0.55 * wpp;
                     if let (Some(a), Some(t)) = (self.game.cam.project(rect, base), self.game.cam.project(rect, tip)) {
                         out.push((RegionHandle::Arrow(axis, sign), vec![a, t]));
@@ -1684,42 +1843,26 @@ impl Editor {
             return false;
         };
         let sea = tool == Tool::SeaLevel;
-        let touch_ui = cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device()
-            || ctx.input(|i| i.has_touch_screen());
-        let hit_px = if touch_ui { 28.0 } else { rustudio_core::mech::GIZMO_HIT_PX };
-        let multi_touch = ctx.input(|i| i.multi_touch().is_some());
-        let on_pad = self.mobile_ui.joystick_active
-            || self.mobile_ui.joystick_touch.is_some()
-            || self.mobile_ui.altitude_touch.is_some()
-            || pointer.is_some_and(|p| {
-                self.mobile_ui.joystick_zone_rect.contains(p)
-                    || self.mobile_ui.altitude_zone_rect.contains(p)
-            });
         let handles = self.region_handles(rect, tool);
-        let hovered = if multi_touch || on_pad {
-            None
-        } else {
-            pointer.and_then(|p| region_handle_at(&handles, p, hit_px))
-        };
+        let hovered = pointer.and_then(|p| region_handle_at(&handles, p));
+        let pal = crate::studio_ui::theme::current();
         if let Some(b) = self.tool_box(tool) {
-            // Studio's region: a translucent blue box with white edges.
+            // Studio's region: a translucent accent/sky box over the 3D viewport.
             let fill = if tool == Tool::Transform {
-                Color32::from_rgba_unmultiplied(40, 90, 255, 40)
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 44)
             } else {
-                Color32::from_rgba_unmultiplied(180, 225, 255, 28)
+                Color32::from_rgba_unmultiplied(pal.info.r(), pal.info.g(), pal.info.b(), 32)
             };
-            if let Some(c) = self.game.cam.project(rect, b.center()) {
-                let pts: Vec<Pos2> = box_edges(&self.game.cam, rect, &b).into_iter().flatten().collect();
+            let edges = box_edges(&self.game.cam, rect, &b);
+            if self.game.cam.project(rect, b.center()).is_some() {
+                let pts: Vec<Pos2> = edges.iter().flat_map(|e| e.iter().copied()).collect();
                 if pts.len() > 2 {
-                    let _ = c;
                     let hull = convex_hull(pts);
                     painter.add(egui::Shape::convex_polygon(hull, fill, Stroke::NONE));
                 }
             }
-            let edge = if tool == Tool::Transform { Color32::from_rgb(40, 90, 255) } else { Color32::WHITE };
-            for [a, c] in box_edges(&self.game.cam, rect, &b) {
+            let edge = if tool == Tool::Transform { pal.accent } else { Color32::WHITE };
+            for [a, c] in edges {
                 painter.line_segment([a, c], Stroke::new(1.0, edge));
             }
         }
@@ -1729,35 +1872,31 @@ impl Editor {
                 RegionHandle::Face(a, _) | RegionHandle::Arrow(a, _) | RegionHandle::Ring(a) => *a,
             };
             let col = if hovered == Some(*h) || active == Some(*h) {
-                Color32::from_rgb(255, 214, 92)
+                pal.warning
             } else {
                 crate::viewport::AXIS_COLORS[axis]
             };
             match h {
                 RegionHandle::Ring(_) => {
-                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, col)));
+                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, col)));
                 }
                 RegionHandle::Face(..) => {
-                    painter.circle_filled(pts[0], 14.0, col);
+                    painter.circle_filled(pts[0], 7.0, col);
                 }
                 RegionHandle::Arrow(..) => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0, col));
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, col));
                     let d = (pts[1] - pts[0]).normalized();
                     let n = egui::vec2(-d.y, d.x);
-                    let tip = pts[1] + d * 20.0;
-                    painter.add(egui::Shape::convex_polygon(vec![tip, pts[1] + n * 12.0, pts[1] - n * 12.0], col, Stroke::NONE));
+                    let tip = pts[1] + d * 10.0;
+                    painter.add(egui::Shape::convex_polygon(vec![tip, pts[1] + n * 6.0, pts[1] - n * 6.0], col, Stroke::NONE));
                 }
             }
         }
         // Press: a handle, else a new box from the ground.
-        // Yield to 2-finger pan/zoom and the Fly Pad when no handle drag is active.
-        if (multi_touch || on_pad) && self.terrain_ed.region_drag.is_none() {
-            return false;
-        }
         if resp.drag_started_by(egui::PointerButton::Primary) && self.terrain_ed.region_drag.is_none() {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let (Some(p), true) = (start, rect.contains(start.unwrap_or_default())) {
-                let h = region_handle_at(&handles, p, hit_px);
+                let h = region_handle_at(&handles, p);
                 let ground = self.region_ground(rect, p);
                 let drag = match (h, self.tool_box(tool)) {
                     (Some(h), Some(b)) => {
@@ -1807,7 +1946,7 @@ impl Editor {
             }
         }
         let Some(mut drag) = self.terrain_ed.region_drag.take() else {
-            return pointer.is_some_and(|p| rect.contains(p)) && hovered.is_some();
+            return resp.hovered() && hovered.is_some();
         };
         // Held: the box follows the mouse in whole voxels.
         let mut turn_k = 0;

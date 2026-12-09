@@ -240,7 +240,7 @@ pub(super) fn background(
     let mut jobs=lua.app_data_mut::<Jobs>().ok_or_else(||rt_err("Web requests unavailable"))?;
     jobs.next+=1;let id=jobs.next;jobs.pending.insert(id,rx);
     let scope=jobs.scope.clone();drop(jobs);
-    crate::runtime::domains::spawn_io(move || {
+    std::thread::spawn(move || {
         let result=login_session().and_then(|session|work(session,scope)).map(|value|value.to_string());
         let _=tx.send(result);
     });
@@ -252,7 +252,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     lua.globals().set(
         "__ws_owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
             state(lua)?.raw_get::<Option<bool>>(format!("owned:{kind}:{user}:{id}"))
         })?,
     )?;
@@ -261,56 +261,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__ws_begin",
         lua.create_function(|lua, (name, a): (String, mlua::Table)| {
             let request = read(lua, &name, &a)?;
-            if let Read::Users(ref ids) = request {
-                let ids = ids.clone();
-                let (tx, rx) = mpsc::channel();
-                let mut jobs = lua.app_data_mut::<Jobs>().ok_or_else(|| rt_err("Web requests unavailable"))?;
-                jobs.next += 1;
-                let id = jobs.next;
-                jobs.pending.insert(id, rx);
-                let scope = jobs.scope.clone();
-                drop(jobs);
-                crate::runtime::domains::spawn_io(move || {
-                    let result = match login_session() {
-                        Ok(session) => request.fetch_in(&session, &scope).map_err(|e| e.to_string()),
-                        Err(_) => {
-                            // `POST users.roblox.com/v1/users` is public; allow it when signed out
-                            // (used by Character Loader plugins and InspectAndBuy).
-                            let body = serde_json::json!({ "userIds": ids, "excludeBannedUsers": true });
-                            rustudio_account::api::agent()
-                                .post("https://users.roblox.com/v1/users")
-                                .send_json(&body)
-                                .map_err(|e| e.to_string())
-                                .and_then(|mut r| {
-                                    let status = r.status().as_u16();
-                                    let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-                                    if status >= 400 {
-                                        return Err(format!("HTTP {status}"));
-                                    }
-                                    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                                    let rows: Vec<serde_json::Value> = v
-                                        .get("data")
-                                        .and_then(|d| d.as_array())
-                                        .into_iter()
-                                        .flatten()
-                                        .map(|u| {
-                                            serde_json::json!({
-                                                "Id": u.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
-                                                "Username": u.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-                                                "DisplayName": u.get("displayName").and_then(|x| x.as_str()).unwrap_or(""),
-                                                "HasVerifiedBadge": u.get("hasVerifiedBadge").and_then(|x| x.as_bool()).unwrap_or(false),
-                                            })
-                                        })
-                                        .collect();
-                                    Ok(serde_json::Value::Array(rows))
-                                })
-                        }
-                    }
-                    .map(|value| value.to_string());
-                    let _ = tx.send(result);
-                });
-                return Ok(id);
-            }
             background(lua,move |session,scope|request.fetch_in(&session,&scope).map_err(|e|e.to_string()))
         })?,
     )?;
@@ -539,7 +489,12 @@ for _,name in {'PlayerOwnsAsset','PlayerOwnsAssetAsync','PlayerOwnsBundle','Play
     M[name]=function(self,player,id)
         if typeof(player)~='Instance' or not player:IsA('Player') then error('Argument 1 missing or nil',2) end
         local kind=name:find('Bundle') and 'Bundle' or 'Asset'
-        local owned=__ws_owned(kind,player.UserId,id);if owned~=nil then return owned end
+        local numeric_id=tonumber(id)
+        if numeric_id and numeric_id<=0 then return false end
+        if numeric_id then
+            local owned=__ws_owned(kind,player.UserId,numeric_id);if owned~=nil then return owned end
+        end
+        if player.UserId<=0 then return false end
         return fetch(name,player.UserId,id)
     end
 end
@@ -627,8 +582,11 @@ for _,name in {'GetAlliesAsync','GetEnemiesAsync'} do
 end
 M.UserOwnsGamePassAsync=function(self,user,id)
     local numeric_user,numeric_id=tonumber(user),tonumber(id)
-    if numeric_user and numeric_id and (numeric_user<=0 or numeric_id<=0) then return false end
-    local owned=__ws_owned('GamePass',user,id);if owned~=nil then return owned end
+    if numeric_id and numeric_id<=0 then return false end
+    if numeric_user and numeric_id then
+        local owned=__ws_owned('GamePass',numeric_user,numeric_id);if owned~=nil then return owned end
+    end
+    if numeric_user and numeric_user<=0 then return false end
     local v=fetch('UserOwnsGamePassAsync',user,id)
     if v.ownerships then
         for _,entry in v.ownerships do

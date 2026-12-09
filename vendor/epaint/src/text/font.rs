@@ -10,7 +10,7 @@ use vello_cpu::{color, kurbo};
 use crate::{
     TextOptions, TextureAtlas,
     text::{
-        FontTweak, GlyphOutline, OutlineJoin, VariationCoords,
+        FontTweak, VariationCoords,
         fonts::{Blob, CachedFamily, FontFaceKey},
     },
 };
@@ -172,12 +172,7 @@ impl nohash_hasher::IsEnabled for GlyphCacheKey {}
 
 impl GlyphCacheKey {
     #[inline]
-    fn new(
-        glyph_id: GlyphId,
-        metrics: &StyledMetrics,
-        bin: SubpixelBin,
-        outline: Option<GlyphOutline>,
-    ) -> Self {
+    fn new(glyph_id: GlyphId, metrics: &StyledMetrics, bin: SubpixelBin) -> Self {
         let StyledMetrics {
             pixels_per_point,
             px_scale_factor,
@@ -198,7 +193,6 @@ impl GlyphCacheKey {
             px_scale_factor.to_bits(),
             bin,
             location_hash,
-            outline,
         )))
     }
 }
@@ -236,7 +230,6 @@ impl FontCell {
         bin: SubpixelBin,
         location: skrifa::instance::LocationRef<'_>,
         hinting_target: skrifa::outline::Target,
-        outline: Option<GlyphOutline>,
     ) -> Option<GlyphAllocation> {
         debug_assert!(
             glyph_id != skrifa::GlyphId::NOTDEF,
@@ -246,9 +239,8 @@ impl FontCell {
         // rustudio: render COLR/CPAL color glyphs (e.g. TwemojiMozilla, RobloxEmoji)
         // in full RGBA color directly into the atlas without applying the monochrome
         // color_transfer_function.
-        if outline.is_none()
-            && let Some(alloc) =
-                self.allocate_color_glyph_uncached(atlas, metrics, glyph_id, bin, location)
+        if let Some(alloc) =
+            self.allocate_color_glyph_uncached(atlas, metrics, glyph_id, bin, location)
         {
             return Some(alloc);
         }
@@ -285,25 +277,6 @@ impl FontCell {
             Some(())
         })?;
 
-        // rustudio: a text UIStroke. Roblox strokes the glyph's outline
-        // with FreeType's stroker, `radius` to each side (FT_Stroker_Set
-        // radius = Thickness, miter limit 2.0, FT_Glyph_Stroke: both
-        // borders), and draws the filled glyph over it [verified: Studio
-        // 0.747 GlyphRenderer::getGlyphUVs]. kurbo bevels a miter past its
-        // limit where FreeType's variable miter cuts it flat (estimate).
-        if let Some(o) = outline {
-            let join = match o.join {
-                OutlineJoin::Round => kurbo::Join::Round,
-                OutlineJoin::Bevel => kurbo::Join::Bevel,
-                OutlineJoin::Miter => kurbo::Join::Miter,
-            };
-            let width = 2.0 * f64::from(o.radius * metrics.pixels_per_point);
-            if width <= 0.0 {
-                return None;
-            }
-            let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(2.0);
-            path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
-        }
         let bounds = path.control_box().expand();
         let width = bounds.width() as u16;
         let height = bounds.height() as u16;
@@ -936,7 +909,6 @@ impl FontFace {
             glyph_id,
             h_pos,
             is_cjk,
-            outline,
         } = *shaped;
 
         if glyph_id == GlyphId::NOTDEF {
@@ -952,7 +924,7 @@ impl FontFace {
             (h_pos.round() as i32, SubpixelBin::Zero)
         };
 
-        let cache_key = GlyphCacheKey::new(glyph_id, metrics, bin, outline);
+        let cache_key = GlyphCacheKey::new(glyph_id, metrics, bin);
 
         // rustudio: measuring only. Positions and advances don't depend on
         // the allocation; the glyph just gets no texture.
@@ -971,7 +943,6 @@ impl FontFace {
                     bin,
                     (&metrics.location).into(),
                     hinting_target,
-                    outline,
                 )
                 .unwrap_or_default()
         });
@@ -990,9 +961,6 @@ pub(crate) struct ShapedGlyph {
 
     /// CJK glyphs skip subpixel positioning to save atlas space.
     pub is_cjk: bool,
-
-    /// rustudio: draw the glyph's stroked outline instead (`TextFormat::outline`).
-    pub outline: Option<GlyphOutline>,
 }
 
 // TODO(emilk): rename?

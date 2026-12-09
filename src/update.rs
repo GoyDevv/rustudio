@@ -1,59 +1,52 @@
-//! Update notice: on every start, rustudio asks GitHub for the latest
-//! release. When it is newer than this build, a small notice at the top
-//! right offers it. Update downloads this platform's file, checks it against
-//! the release's SHA256SUMS, puts it in place of the running copy and asks
-//! for a restart. A build from source (running out of a cargo `target`
-//! folder) gets `git pull` instructions instead. Dismissing the notice hides
-//! it for 12 hours. `RUSTUDIO_NO_UPDATE_CHECK=1` turns the check off;
-//! `RUSTUDIO_UPDATE_URL` points it at another release feed (for testing).
+//! Update screen: on every start, rustudio asks GitHub for the latest
+//! release. When it is newer than this build, a sleek full-panel Update
+//! Available screen offers it. Update downloads this platform's file, checks
+//! it against the release's SHA256SUMS, puts it in place of the running copy
+//! and asks for a restart (or invokes the Android APK installer). A build from
+//! source (running out of a cargo `target` folder) gets `git pull`
+//! instructions instead. Dismissing the notice hides it for 12 hours.
+//! `RUSTUDIO_NO_UPDATE_CHECK=1` turns the check off; `RUSTUDIO_UPDATE_URL`
+//! points it at another release feed (for testing).
 
-use rustudio_engine::theme;
-use egui::{Align2, RichText};
+use crate::studio_ui::theme;
+use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// GitHub's latest release: never a draft or a pre-release, so a stable
 /// build is only ever offered stable releases.
-const FEED: &str = "https://api.github.com/repos/rustudio-org/rustudio/releases/latest";
-/// Android early-release beta manifest hosted on web.rustudio.org.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const ANDROID_FEED: &str = "https://web.rustudio.org/android/latest.json";
+const FEED: &str = "https://api.github.com/repos/GoyDevv/Rustudio-Android/releases/latest";
 const SNOOZE: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
     pub page: String,
-    /// Optional monotonic Android `versionCode` for beta builds of the same version.
-    version_code: u64,
-    /// Optional short release notes shown in the notice.
-    notes: Option<String>,
     /// This platform's download: (file name, URL).
     asset: Option<(String, String)>,
-    /// Direct hex SHA-256 (used by Android manifest) or URL to a `SHA256SUMS` file.
-    sha256: Option<String>,
+    /// Asset file size in bytes (from GitHub release metadata), if known.
+    asset_size: Option<u64>,
+    /// Release notes markdown/plain text (from GitHub `body`), if present.
+    notes: Option<String>,
     sums: Option<String>,
 }
 
 #[derive(Clone)]
 enum Stage {
-    Checking { manual: bool },
+    Checking,
     Current,
-    UpToDate(Instant),
     Available(Release),
     Downloading(Release),
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    NeedPermission(Release, PathBuf),
-    Installed(Release, Option<PathBuf>),
+    Installed(Release),
     Failed(Release, String),
-    CheckFailed(String),
 }
 
 pub struct Updater {
     stage: Arc<Mutex<Stage>>,
     hidden: bool,
+    show_notes: bool,
     progress: Arc<Progress>,
 }
 
@@ -81,6 +74,21 @@ fn progress_text(p: &Progress) -> String {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        let mb = bytes as f64 / 1_048_576.0;
+        if mb >= 10.0 {
+            format!("{:.0} MB", mb)
+        } else {
+            format!("{:.1} MB", mb)
+        }
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Where the newly installed executable is, once an update has been put in
 /// place: a restart must start that one, not the renamed old file.
 static INSTALLED_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -89,263 +97,496 @@ pub fn installed_exe() -> Option<PathBuf> {
     INSTALLED_EXE.lock().ok()?.clone()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStageKind {
+    Checking,
+    Current,
+    Available,
+    Downloading,
+    Installed,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateSnapshot {
+    pub stage: UpdateStageKind,
+    pub version: Option<String>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub error: Option<String>,
+}
+
 pub enum Action {
     None,
     Restart,
 }
 
+/// Full-width primary accent button with a centered Tabler icon and bold label.
+fn hero_primary_button(ui: &mut egui::Ui, width: f32, icon: &str, label: &str) -> egui::Response {
+    let pal = theme::current();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.is_pointer_button_down_on() {
+        pal.accent.gamma_multiply(0.85)
+    } else if resp.hovered() {
+        pal.accent_hover
+    } else {
+        pal.accent
+    };
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+
+    let font = egui::FontId::proportional(14.0);
+    let galley = p.layout_no_wrap(label.to_string(), font, pal.text_on_accent);
+    let icon_sz = 16.0;
+    let gap = 8.0;
+    let total_w = icon_sz + gap + galley.size().x;
+    let start_x = rect.center().x - total_w * 0.5;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(start_x + icon_sz * 0.5, rect.center().y),
+        Vec2::splat(icon_sz),
+    );
+    rustudio_engine::ti::paint(p, icon_rect, icon, pal.text_on_accent);
+    p.galley(
+        egui::pos2(start_x + icon_sz + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        pal.text_on_accent,
+    );
+    resp
+}
+
+/// Full-width secondary button matching the Update Available hero card.
+fn hero_secondary_button(ui: &mut egui::Ui, width: f32, label: &str) -> egui::Response {
+    let pal = theme::current();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.is_pointer_button_down_on() {
+        pal.tab_active
+    } else if resp.hovered() {
+        pal.pill_hover
+    } else {
+        pal.pill_bg
+    };
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    let font = egui::FontId::proportional(13.5);
+    let galley = p.layout_no_wrap(label.to_string(), font, pal.text);
+    p.galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        pal.text,
+    );
+    resp
+}
+
 impl Updater {
     pub fn start() -> Self {
-        let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
-        // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
-        let off = cfg!(target_os = "ios") || !rustudio_core::rustudio_settings::update_check();
+        let stage = Arc::new(Mutex::new(Stage::Checking));
+        let off = !rustudio_core::rustudio_settings::update_check();
         if off {
             *stage.lock().unwrap() = Stage::Current;
         } else {
-            spawn_check(stage.clone(), false);
+            let s = stage.clone();
+            std::thread::Builder::new()
+                .name("update check".into())
+                .spawn(move || {
+                    remove_leftovers();
+                    let next = match check() {
+                        Ok(Some(r)) => Stage::Available(r),
+                        Ok(None) => Stage::Current,
+                        Err(e) => {
+                            eprintln!("update check: {e}");
+                            Stage::Current
+                        }
+                    };
+                    *s.lock().unwrap() = next;
+                })
+                .ok();
         }
-        Updater { stage, hidden: snoozed(), progress: Arc::default() }
+        Updater {
+            stage,
+            hidden: snoozed(),
+            show_notes: false,
+            progress: Arc::default(),
+        }
     }
 
-    /// Manually checks for an update right now, clearing any active snooze and
-    /// displaying checking / up-to-date / error feedback.
-    pub fn check_now(&mut self) {
-        if cfg!(target_os = "ios") {
-            return;
+    /// True while the full-panel Update Available modal is currently visible.
+    pub fn is_visible(&self) -> bool {
+        let stage = self.stage.lock().unwrap();
+        match &*stage {
+            Stage::Checking | Stage::Current => false,
+            Stage::Available(_) => !self.hidden,
+            Stage::Downloading(_) | Stage::Installed(_) | Stage::Failed(..) => true,
         }
-        self.hidden = false;
-        let _ = std::fs::remove_file(snooze_file());
-        let cur = self.stage.lock().unwrap().clone();
-        if matches!(cur, Stage::Downloading(_) | Stage::Checking { manual: true }) {
-            return;
-        }
-        *self.stage.lock().unwrap() = Stage::Checking { manual: true };
-        spawn_check(self.stage.clone(), true);
     }
 
-    /// The notice, if there is something to show. Call once per frame.
+    /// The Update Available screen, if there is something to show. Call once per frame.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         let stage = self.stage.lock().unwrap().clone();
         match &stage {
-            Stage::Checking { manual: false } | Stage::Current => return Action::None,
-            Stage::Checking { manual: true } => ctx.request_repaint_after(Duration::from_millis(120)),
-            Stage::UpToDate(at) => {
-                if at.elapsed() >= Duration::from_secs(4) {
-                    *self.stage.lock().unwrap() = Stage::Current;
-                    return Action::None;
-                }
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
+            Stage::Checking | Stage::Current => return Action::None,
             Stage::Available(_) if self.hidden => return Action::None,
             Stage::Downloading(_) => ctx.request_repaint_after(Duration::from_millis(100)),
             _ => {}
         }
+        let pal = theme::current();
         let mut action = Action::None;
         let mut close = false;
         let ours = env!("CARGO_PKG_VERSION");
         let screen = ctx.content_rect();
-        let touch = rustudio_core::rustudio_settings::touch_device() || cfg!(target_os = "android");
-        let portrait = screen.height() > screen.width();
-        let width = if touch {
-            (screen.width() - 24.0).clamp(260.0, 340.0)
-        } else {
-            320.0
-        };
-        let top_y = if touch {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
-            insets[1] + 54.0
-        } else {
-            66.0
-        };
-        let (anchor, offset) = if touch && portrait {
-            (Align2::CENTER_TOP, [0.0, top_y])
-        } else {
-            (Align2::RIGHT_TOP, [-12.0, top_y])
-        };
+
         egui::Area::new(egui::Id::new("update notice"))
-            .anchor(anchor, offset)
+            .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let stripe = match &stage {
-                    Stage::Failed(..) | Stage::CheckFailed(_) => theme::error(),
-                    Stage::UpToDate(_) => theme::success(),
-                    _ => theme::accent(),
-                };
-                let frame = egui::Frame::new()
-                    .fill(theme::panel_dark())
-                    .stroke(egui::Stroke::new(1.0, theme::divider()))
-                    .corner_radius(6)
-                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: egui::Color32::from_black_alpha(110) })
-                    .inner_margin(egui::Margin { left: 16, right: 12, top: 12, bottom: 12 })
-                    .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                        // Header: logo, title and subtitle, close.
-                        let (title, subtitle) = match &stage {
-                            Stage::Checking { .. } => ("Checking for updates…".to_string(), format!("Current version {ours}")),
-                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Rustudio {ours} is the latest build.")),
-                            Stage::Available(r) => {
-                                let sub = if r.version_code > 0 && r.version == ours {
-                                    format!("{ours} (build {})", r.version_code)
-                                } else {
-                                    format!("{ours}  →  {}", r.version)
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+
+                // Full-panel themed canvas backdrop (consumes pointer events beneath).
+                let bg_resp = ui.allocate_rect(screen, Sense::click_and_drag());
+                ui.painter().rect_filled(bg_resp.rect, 0.0, pal.canvas);
+
+                // Top-left Rustudio brand lockup (own bundled app icon + bold "rustudio").
+                let brand_pos = screen.min + Vec2::new(18.0, 14.0);
+                let brand_rect = egui::Rect::from_min_size(brand_pos, Vec2::new(180.0, 28.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(brand_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        crate::icons::logo(ui, 22.0);
+                        ui.label(
+                            RichText::new("rustudio")
+                                .size(15.5)
+                                .strong()
+                                .color(pal.text),
+                        );
+                    });
+                });
+
+                // Centered hero column with vertical scroll fallback for compact screens.
+                let card_w = (screen.width() - 40.0).clamp(290.0, 440.0);
+                let content_top = screen.min.y + 46.0;
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(screen.min.x, content_top),
+                    screen.max,
+                );
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_screen_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let est_h = if self.show_notes { 440.0 } else { 320.0 };
+                            let top_pad = ((content_rect.height() - est_h) * 0.44).max(16.0);
+                            ui.add_space(top_pad);
+
+                            ui.vertical_centered(|ui| {
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                                // Centered Rustudio app icon.
+                                crate::icons::logo(ui, 52.0);
+                                ui.add_space(14.0);
+
+                                // Hero heading & subtitle.
+                                let (heading, subtitle, heading_col) = match &stage {
+                                    Stage::Available(_) => (
+                                        "Update Available",
+                                        "A new version of Rustudio is ready to install.",
+                                        pal.text,
+                                    ),
+                                    Stage::Downloading(_) => (
+                                        "Downloading Update",
+                                        "Downloading the latest version of Rustudio…",
+                                        pal.text,
+                                    ),
+                                    Stage::Installed(_) => (
+                                        "Update Ready",
+                                        if cfg!(target_os = "android") {
+                                            "Download complete — follow the Android installer prompt."
+                                        } else {
+                                            "Restart Rustudio to finish installing the update."
+                                        },
+                                        pal.text,
+                                    ),
+                                    Stage::Failed(..) => (
+                                        "Update Failed",
+                                        "Something went wrong. Nothing was changed.",
+                                        pal.danger,
+                                    ),
+                                    _ => unreachable!(),
                                 };
-                                ("Update available".to_string(), sub)
-                            }
-                            Stage::Downloading(r) => (format!("Downloading {}", r.version), progress_text(&self.progress)),
-                            Stage::NeedPermission(r, _) => (
-                                format!("Permission needed ({})", r.version),
-                                "Allow 'Install unknown apps' in Android Settings.".to_string(),
-                            ),
-                            Stage::Installed(r, _) => (
-                                "Update ready".to_string(),
-                                if cfg!(target_os = "android") {
-                                    format!("Confirm Android's prompt to install {}.", r.version)
-                                } else {
-                                    format!("{} starts when rustudio restarts.", r.version)
-                                },
-                            ),
-                            Stage::Failed(..) => ("Update failed".to_string(), "Nothing was changed.".to_string()),
-                            Stage::CheckFailed(_) => ("Update check failed".to_string(), "Could not reach update server.".to_string()),
-                            Stage::Current => unreachable!(),
-                        };
-                        ui.horizontal(|ui| {
-                            crate::icons::logo(ui, 30.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                let color = if matches!(stage, Stage::Failed(..) | Stage::CheckFailed(_)) {
-                                    theme::error()
-                                } else {
-                                    theme::text()
-                                };
-                                ui.label(RichText::new(title).size(14.0).strong().color(color));
-                                ui.label(RichText::new(subtitle).size(12.0).color(theme::text_dim()));
-                            });
-                            if !matches!(stage, Stage::Downloading(_) | Stage::Checking { .. }) {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                    let x = ui.add(egui::Button::new(rustudio_engine::ti::text("x", 12.0).color(theme::text_dim())).frame(false));
-                                    let tip = if matches!(stage, Stage::Available(_)) { "Hide for 12 hours" } else { "Close" };
-                                    if x.on_hover_text(tip).clicked() {
-                                        close = true;
-                                    }
-                                });
-                            }
-                        });
-                        // Body.
-                        match &stage {
-                            Stage::Checking { .. } => {
-                                ui.add_space(6.0);
-                                ui.add(egui::ProgressBar::new(0.0).desired_height(4.0).fill(theme::accent()).corner_radius(2).animate(true));
-                            }
-                            Stage::Downloading(_) => {
-                                ui.add_space(6.0);
-                                let f = self.progress.fraction();
-                                let bar = egui::ProgressBar::new(f.unwrap_or(0.0)).desired_height(4.0).fill(theme::accent()).corner_radius(2);
-                                ui.add(if f.is_none() { bar.animate(true) } else { bar });
-                            }
-                            Stage::NeedPermission(_, _) => {
-                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Once 'Allow from this source' is enabled, return here and tap Install.")
-                                        .size(12.0)
-                                        .color(theme::text_dim()),
+                                    RichText::new(heading)
+                                        .size(28.0)
+                                        .strong()
+                                        .color(heading_col),
                                 );
-                            }
-                            Stage::Failed(_, e) | Stage::CheckFailed(e) => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(e).size(12.0).color(theme::text()));
-                            }
-                            Stage::Available(_) if source_build() => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("This copy was built from source. Update it with:").size(12.0).color(theme::text_dim()));
-                                egui::Frame::new().fill(theme::bg()).corner_radius(3).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new("git pull && cargo build --release").monospace().size(12.0).color(theme::text()));
-                                });
-                            }
-                            Stage::Available(r) if r.asset.is_none() => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("There's no download for this platform yet.").size(12.0).color(theme::text_dim()));
-                            }
-                            Stage::Available(r) => {
-                                if let Some(notes) = r.notes.as_deref().filter(|s| !s.trim().is_empty()) {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(notes).size(12.0).color(theme::text_dim()));
-                                }
-                            }
-                            _ => {}
-                        }
-                        // Buttons, right-aligned.
-                        if !matches!(stage, Stage::Downloading(_) | Stage::Checking { .. } | Stage::UpToDate(_)) {
-                            ui.add_space(8.0);
-                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let primary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text_on(theme::accent()))).fill(theme::accent()).min_size(egui::vec2(84.0, 26.0));
-                                let secondary = |text: &str| egui::Button::new(RichText::new(text).color(theme::text())).fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(subtitle)
+                                        .size(13.5)
+                                        .color(pal.text_muted),
+                                );
+                                ui.add_space(22.0);
+
+                                // Rounded version info card.
+                                let rel = match &stage {
+                                    Stage::Available(r)
+                                    | Stage::Downloading(r)
+                                    | Stage::Installed(r)
+                                    | Stage::Failed(r, _) => r,
+                                    _ => unreachable!(),
+                                };
+
+                                egui::Frame::new()
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(18, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 36.0);
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 3.0;
+                                                ui.label(
+                                                    RichText::new(format!("Rustudio {}", rel.version))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(pal.text),
+                                                );
+                                                let meta = match rel.asset_size.filter(|&b| b > 0) {
+                                                    Some(sz) => format!(
+                                                        "{}  •  Current: {ours}",
+                                                        format_bytes(sz)
+                                                    ),
+                                                    None => format!("Current: {ours}"),
+                                                };
+                                                ui.label(
+                                                    RichText::new(meta)
+                                                        .size(12.5)
+                                                        .color(pal.text_muted),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let notes_btn = egui::Button::new(
+                                                        RichText::new("Release Notes")
+                                                            .size(12.5)
+                                                            .color(pal.text),
+                                                    )
+                                                    .fill(if self.show_notes {
+                                                        pal.tab_active
+                                                    } else {
+                                                        pal.pill_bg
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        pal.border,
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(Vec2::new(0.0, 30.0));
+                                                    if ui.add(notes_btn).clicked() {
+                                                        if rel.notes.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                                                            self.show_notes = !self.show_notes;
+                                                        } else {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        // Collapsible Release Notes drawer inside the card.
+                                        if self.show_notes {
+                                            if let Some(notes) = rel.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                                                ui.add_space(10.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("update_release_notes_scroll")
+                                                    .max_height(130.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        ui.with_layout(
+                                                            egui::Layout::top_down(egui::Align::LEFT),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(notes.trim())
+                                                                        .size(12.0)
+                                                                        .color(pal.text),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                ui.add_space(6.0);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Open on GitHub")
+                                                                        .size(11.5)
+                                                                        .color(pal.accent),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        }
+
+                                        // Stage-specific body inside the card.
+                                        match &stage {
+                                            Stage::Downloading(_) => {
+                                                ui.add_space(12.0);
+                                                let f = self.progress.fraction();
+                                                let bar = egui::ProgressBar::new(f.unwrap_or(0.0))
+                                                    .desired_height(6.0)
+                                                    .fill(pal.accent)
+                                                    .corner_radius(3);
+                                                ui.add(if f.is_none() { bar.animate(true) } else { bar });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(progress_text(&self.progress))
+                                                        .size(12.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                            }
+                                            Stage::Failed(_, e) => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(e)
+                                                        .size(12.0)
+                                                        .color(pal.danger),
+                                                );
+                                            }
+                                            Stage::Available(_) if source_build() => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("This copy was built from source. Update it with:")
+                                                        .size(12.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                                ui.add_space(6.0);
+                                                egui::Frame::new()
+                                                    .fill(pal.panel_alt)
+                                                    .stroke(Stroke::new(1.0, pal.border))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.label(
+                                                            RichText::new("git pull && cargo build --release")
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(pal.text),
+                                                        );
+                                                    });
+                                            }
+                                            Stage::Available(r) if r.asset.is_none() => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("There's no download for this platform yet.")
+                                                        .size(12.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    });
+
+                                ui.add_space(14.0);
+
+                                // Full-width action buttons below the card.
                                 match &stage {
                                     Stage::Available(r) => {
-                                        if !source_build() && r.asset.is_some() && ui.add(primary("Update")).clicked() {
-                                            self.install(r.clone());
+                                        if !source_build() && r.asset.is_some() {
+                                            if hero_primary_button(ui, card_w, "download", "Update Now").clicked() {
+                                                self.install(r.clone());
+                                            }
+                                            ui.add_space(10.0);
+                                        } else {
+                                            if hero_primary_button(ui, card_w, "external-link", "Open Release Page").clicked() {
+                                                ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                                            }
+                                            ui.add_space(10.0);
                                         }
-                                        if !r.page.is_empty() && !cfg!(target_os = "android") && ui.add(secondary("What's new")).clicked() {
-                                            ctx.open_url(egui::OpenUrl::new_tab(&r.page));
-                                        }
-                                        if cfg!(target_os = "android") && ui.add(secondary("Later")).clicked() {
+                                        if hero_secondary_button(ui, card_w, "Not Now")
+                                            .on_hover_text("Hide for 12 hours")
+                                            .clicked()
+                                        {
                                             close = true;
                                         }
                                     }
-                                    Stage::NeedPermission(r, apk_path) => {
-                                        if ui.add(primary("Install")).clicked() {
-                                            self.retry_android_install(r.clone(), apk_path.clone());
-                                        }
-                                        if ui.add(secondary("Cancel")).clicked() {
-                                            close = true;
-                                        }
+                                    Stage::Downloading(_) => {
+                                        // Keep download uninterrupted; show subtle status pill.
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Please keep Rustudio open while downloading…")
+                                                .size(12.0)
+                                                .color(pal.text_muted),
+                                        );
                                     }
-                                    Stage::Installed(r, apk_path) => {
+                                    Stage::Installed(_) => {
                                         if cfg!(target_os = "android") {
-                                            if let Some(p) = apk_path {
-                                                if ui.add(primary("Install again")).clicked() {
-                                                    self.retry_android_install(r.clone(), p.clone());
+                                            if hero_primary_button(ui, card_w, "download", "Install Again").clicked() {
+                                                #[cfg(target_os = "android")]
+                                                if let Some(apk) = INSTALLED_EXE.lock().unwrap().clone() {
+                                                    let _ = crate::android::jni::install_apk(&apk);
                                                 }
                                             }
-                                            if ui.add(secondary("Close")).clicked() {
+                                            ui.add_space(10.0);
+                                            if hero_secondary_button(ui, card_w, "Not Now").clicked() {
                                                 close = true;
                                             }
                                         } else {
-                                            if ui.add(primary("Restart now")).clicked() {
+                                            if hero_primary_button(ui, card_w, "refresh", "Restart Now").clicked() {
                                                 action = Action::Restart;
                                             }
-                                            if ui.add(secondary("Later")).clicked() {
+                                            ui.add_space(10.0);
+                                            if hero_secondary_button(ui, card_w, "Later").clicked() {
                                                 close = true;
                                             }
                                         }
                                     }
                                     Stage::Failed(r, _) => {
-                                        if cfg!(target_os = "android") {
-                                            if ui.add(primary("Retry")).clicked() {
+                                        if !source_build() && r.asset.is_some() {
+                                            if hero_primary_button(ui, card_w, "refresh", "Retry Update").clicked() {
                                                 self.install(r.clone());
                                             }
-                                        } else if ui.add(primary("Download page")).clicked() {
+                                        } else if hero_primary_button(ui, card_w, "download", "Download Page").clicked() {
                                             ctx.open_url(egui::OpenUrl::new_tab(&r.page));
                                         }
-                                    }
-                                    Stage::CheckFailed(_) => {
-                                        if ui.add(primary("Retry")).clicked() {
-                                            self.check_now();
+                                        ui.add_space(10.0);
+                                        if hero_secondary_button(ui, card_w, "Not Now").clicked() {
+                                            close = true;
                                         }
                                     }
                                     _ => {}
                                 }
+
+                                ui.add_space(24.0);
                             });
-                        }
-                    });
-                // Accent stripe down the left edge.
-                let r = frame.response.rect;
-                let stripe_rect = egui::Rect::from_min_max(r.min + egui::vec2(1.0, 1.0), egui::pos2(r.min.x + 4.0, r.max.y - 1.0));
-                ui.painter().rect_filled(stripe_rect, egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, stripe);
+                        });
+                });
             });
+
         if close {
+            self.show_notes = false;
             match stage {
                 Stage::Available(_) => {
                     self.hidden = true;
@@ -357,6 +598,47 @@ impl Updater {
         action
     }
 
+    pub fn is_snoozed(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stage = self.stage.lock().unwrap().clone();
+        let bytes_done = self.progress.done.load(Relaxed);
+        let bytes_total = self.progress.total.load(Relaxed);
+        match stage {
+            Stage::Checking => UpdateSnapshot { stage: UpdateStageKind::Checking, version: None, bytes_done, bytes_total, error: None },
+            Stage::Current => UpdateSnapshot { stage: UpdateStageKind::Current, version: None, bytes_done, bytes_total, error: None },
+            Stage::Available(r) => UpdateSnapshot { stage: UpdateStageKind::Available, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Downloading(r) => UpdateSnapshot { stage: UpdateStageKind::Downloading, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Installed(r) => UpdateSnapshot { stage: UpdateStageKind::Installed, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Failed(r, err) => UpdateSnapshot { stage: UpdateStageKind::Failed, version: Some(r.version), bytes_done, bytes_total, error: Some(err) },
+        }
+    }
+
+    pub fn start_install(&mut self) {
+        let rel = match self.stage.lock().unwrap().clone() {
+            Stage::Available(r) | Stage::Failed(r, _) => Some(r),
+            _ => None,
+        };
+        if let Some(r) = rel {
+            self.install(r);
+        }
+    }
+
+    pub fn skip_update(&mut self) {
+        self.hidden = true;
+        snooze();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn retry_install_prompt(&mut self) {
+        if let Some(apk) = installed_exe() {
+            let _ = crate::android::jni::install_apk(&apk);
+        }
+    }
+
     fn install(&self, r: Release) {
         *self.stage.lock().unwrap() = Stage::Downloading(r.clone());
         let s = self.stage.clone();
@@ -364,118 +646,155 @@ impl Updater {
         std::thread::Builder::new()
             .name("update install".into())
             .spawn(move || {
-                #[cfg(target_os = "android")]
-                {
-                    let next = match download_android_apk(&r, &progress) {
-                        Ok(apk_path) => match rustudio_core::android_ffi::install_apk(&apk_path) {
-                            Ok(()) => Stage::Installed(r, Some(apk_path)),
-                            Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
-                            Err(e) => Stage::Failed(r, e),
-                        },
-                        Err(e) => Stage::Failed(r, e),
-                    };
-                    *s.lock().unwrap() = next;
-                }
-                #[cfg(not(target_os = "android"))]
-                {
-                    let next = match install(&r, &progress) {
-                        Ok(exe) => {
-                            *INSTALLED_EXE.lock().unwrap() = Some(exe);
-                            Stage::Installed(r, None)
-                        }
-                        Err(e) => Stage::Failed(r, e),
-                    };
-                    *s.lock().unwrap() = next;
-                }
+                let next = match install(&r, &progress) {
+                    Ok(exe) => {
+                        *INSTALLED_EXE.lock().unwrap() = Some(exe);
+                        Stage::Installed(r)
+                    }
+                    Err(e) => Stage::Failed(r, e),
+                };
+                *s.lock().unwrap() = next;
             })
             .ok();
     }
-
-    fn retry_android_install(&self, r: Release, apk_path: PathBuf) {
-        #[cfg(target_os = "android")]
-        {
-            let s = self.stage.clone();
-            std::thread::Builder::new()
-                .name("update apk install".into())
-                .spawn(move || {
-                    let next = match rustudio_core::android_ffi::install_apk(&apk_path) {
-                        Ok(()) => Stage::Installed(r, Some(apk_path)),
-                        Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
-                        Err(e) => Stage::Failed(r, e),
-                    };
-                    *s.lock().unwrap() = next;
-                })
-                .ok();
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = (r, apk_path);
-        }
-    }
-}
-
-fn spawn_check(stage: Arc<Mutex<Stage>>, manual: bool) {
-    std::thread::Builder::new()
-        .name("update check".into())
-        .spawn(move || {
-            remove_leftovers();
-            let next = match check() {
-                Ok(Some(r)) => Stage::Available(r),
-                Ok(None) => {
-                    if manual {
-                        Stage::UpToDate(Instant::now())
-                    } else {
-                        Stage::Current
-                    }
-                }
-                Err(e) => {
-                    log::warn!("update check: {e}");
-                    if manual {
-                        Stage::CheckFailed(e)
-                    } else {
-                        Stage::Current
-                    }
-                }
-            };
-            *stage.lock().unwrap() = next;
-        })
-        .ok();
 }
 
 fn agent() -> ureq::Agent {
-    rustudio_account::http::agent_with_config(
+    rustudio_account::http::agent(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .timeout_global(None)
+            .timeout_connect(Some(rustudio_account::http::CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(Duration::from_secs(45)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .max_idle_connections_per_host(rustudio_account::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+            .max_idle_connections(rustudio_account::http::MAX_IDLE_CONNECTIONS)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build(),
     )
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    resp.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("{url}: {e}"))
+    let (status, bytes) = rustudio_account::http::retry_idempotent(
+        None,
+        |_| {
+            let mut resp = agent().get(url).call()?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Ok((status, Vec::new()));
+            }
+            let bytes = resp.body_mut().with_config().limit(1 << 30).read_to_vec()?;
+            Ok((status, bytes))
+        },
+        |(status, _)| Some(*status),
+    )
+    .map_err(|e| format!("{url}: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("{url}: HTTP {status}"));
+    }
+    Ok(bytes)
 }
 
-/// `get`, counting bytes into `progress` as they arrive.
+/// Resumable download with up to 5 attempts, exponential backoff, and HTTP
+/// `Range: bytes=N-` resume so mid-stream mobile disconnects recover cleanly.
 fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::sync::atomic::Ordering::Relaxed;
-    let mut resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
-    progress.total.store(total, Relaxed);
+
+    const MAX_ATTEMPTS: usize = 5;
+    let mut out: Vec<u8> = Vec::new();
+    let mut expected_total: u64 = 0;
+    progress.total.store(0, Relaxed);
     progress.done.store(0, Relaxed);
-    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
-    let mut out = Vec::with_capacity(total as usize);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
-        if n == 0 {
-            break;
+
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let resume_from = out.len() as u64;
+        let mut req = agent().get(url);
+        if resume_from > 0 {
+            req = req.header("Range", &format!("bytes={resume_from}-"));
         }
-        out.extend_from_slice(&buf[..n]);
-        progress.done.store(out.len() as u64, Relaxed);
+        let mut resp = match req.call() {
+            Ok(r) => r,
+            Err(e) => {
+                let retryable = rustudio_account::http::is_transient_ureq_error(&e);
+                last_err = format!("{url}: {e}");
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    return Err(last_err);
+                }
+                std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 416 && resume_from > 0 {
+            out.clear();
+            expected_total = 0;
+            progress.done.store(0, Relaxed);
+            continue;
+        }
+        if rustudio_account::http::is_transient_status(status) && attempt < MAX_ATTEMPTS {
+            last_err = format!("{url}: HTTP {status}");
+            std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
+            continue;
+        }
+        if status != 200 && status != 206 {
+            return Err(format!("{url}: HTTP {status}"));
+        }
+
+        let content_len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        if status == 200 {
+            out.clear();
+            expected_total = content_len;
+            if expected_total > 0 {
+                out.reserve(expected_total.min(64 * 1024 * 1024) as usize);
+            }
+            progress.total.store(expected_total, Relaxed);
+            progress.done.store(0, Relaxed);
+        } else if expected_total == 0 && content_len > 0 {
+            expected_total = resume_from + content_len;
+            progress.total.store(expected_total, Relaxed);
+        }
+
+        let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut dropped = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    progress.done.store(out.len() as u64, Relaxed);
+                }
+                Err(e) => {
+                    last_err = format!("{url}: {e}");
+                    if !rustudio_account::http::is_transient_io_error(&e) || attempt == MAX_ATTEMPTS {
+                        return Err(last_err);
+                    }
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+
+        if !dropped && (expected_total == 0 || out.len() as u64 >= expected_total) {
+            return Ok(out);
+        }
+        if attempt == MAX_ATTEMPTS {
+            return Err(if last_err.is_empty() {
+                format!("{url}: incomplete download ({}/{expected_total} bytes)", out.len())
+            } else {
+                last_err
+            });
+        }
+        std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
     }
-    Ok(out)
+    Err(last_err)
 }
 
 /// A release version that orders like semver for the tags rustudio uses:
@@ -495,7 +814,19 @@ fn version_of(tag: &str) -> Option<Version> {
     let tag = tag.split('+').next()?;
     let (core, pre) = match tag.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
-        None => (tag, None),
+        None => {
+            // Also support compact revision tags like `v1.0.4r1` without a hyphen.
+            if let Some(pos) = tag.rfind(|c: char| c == 'r' || c == 'R') {
+                let (head, tail) = tag.split_at(pos);
+                if tail.len() > 1 && tail[1..].chars().all(|c| c.is_ascii_digit()) {
+                    (head, Some(tail))
+                } else {
+                    (tag, None)
+                }
+            } else {
+                (tag, None)
+            }
+        }
     };
     let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
     let core = [it.next()??, it.next()??, it.next()??];
@@ -511,6 +842,7 @@ fn version_of(tag: &str) -> Option<Version> {
             let stage = match name {
                 "beta" => 1,
                 "rc" => 2,
+                "r" | "rev" => 4,
                 _ => 0,
             };
             (stage, number)
@@ -526,118 +858,91 @@ fn asset_suffix() -> Option<&'static str> {
         Some("windows-x64.zip")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("linux-x86_64.tar.gz")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("linux-aarch64.tar.gz")
     } else {
         None
     }
 }
 
 fn check() -> Result<Option<Release>, String> {
-    #[cfg(target_os = "android")]
-    {
-        return check_android();
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
-        let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
-        let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
-        let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
-            return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
-        };
-        // A feed that does list a pre-release (RUSTUDIO_UPDATE_URL) offers it
-        // only to someone already on a pre-release.
-        let stable = ours.pre == (3, 0);
-        if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
-            return Ok(None);
-        }
-        let assets: Vec<(String, String)> = feed["assets"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let asset = asset_suffix().and_then(|suf| assets.iter().find(|(n, _)| n.ends_with(suf)).cloned());
-        let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
-        Ok(Some(Release {
-            version: tag.trim_start_matches('v').to_string(),
-            page: feed["html_url"].as_str().unwrap_or("https://github.com/rustudio-org/rustudio/releases").to_string(),
-            version_code: 0,
-            notes: None,
-            asset,
-            sha256: None,
-            sums,
-        }))
-    }
-}
-
-#[cfg(target_os = "android")]
-fn check_android() -> Result<Option<Release>, String> {
-    let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| ANDROID_FEED.into());
+    let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
     let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
-    let remote_ver_str = feed["version"].as_str().ok_or("manifest missing version")?;
-    let remote_code = feed["version_code"].as_u64().unwrap_or(0);
-    let local_ver_str = env!("CARGO_PKG_VERSION");
-    let local_code = rustudio_core::android_ffi::app_version_code();
-    let (Some(latest), Some(ours)) = (version_of(remote_ver_str), version_of(local_ver_str)) else {
-        return Err(format!("can't compare versions {remote_ver_str} and {local_ver_str}"));
+    let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
+    let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
+        return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
     };
-    let newer = if latest != ours {
-        latest > ours
-    } else {
-        remote_code > local_code
-    };
-    if !newer {
+    // A feed that does list a pre-release (RUSTUDIO_UPDATE_URL) offers it
+    // only to someone already on a pre-release.
+    let stable = ours.pre.0 >= 3;
+    if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
         return Ok(None);
     }
-    let abi = rustudio_core::android_ffi::primary_abi();
-    let apks = &feed["apks"];
-    let entry = apks
-        .get(&abi)
-        .or_else(|| apks.get("universal"))
-        .or_else(|| (abi == "arm64-v8a").then(|| apks.get("arm64-v8a")).flatten());
-    let (asset, sha256) = match entry {
-        Some(e) => {
-            let name = e["name"].as_str().unwrap_or("rustudio-update.apk").to_string();
-            let dl_url = e["url"].as_str().map(str::to_string);
-            let sum = e["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
-            (dl_url.map(|u| (name, u)), sum)
-        }
+    let assets: Vec<(String, String, Option<u64>)> = feed["assets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some((
+                        x["name"].as_str()?.to_string(),
+                        x["browser_download_url"].as_str()?.to_string(),
+                        x["size"].as_u64(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let matched = if cfg!(target_os = "android") {
+        let abi_tag = match std::env::consts::ARCH {
+            "aarch64" => "arm64-v8a",
+            "arm" => "armeabi-v7a",
+            "x86_64" => "x86_64",
+            "x86" => "x86",
+            _ => "universal",
+        };
+        assets
+            .iter()
+            .find(|(n, _, _)| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".apk") && low.contains(abi_tag)
+            })
+            .or_else(|| {
+                assets.iter().find(|(n, _, _)| {
+                    let low = n.to_ascii_lowercase();
+                    low.ends_with(".apk") && low.contains("universal")
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|(n, _, _)| n.to_ascii_lowercase().ends_with(".apk"))
+            })
+            .cloned()
+    } else {
+        asset_suffix().and_then(|suf| assets.iter().find(|(n, _, _)| n.ends_with(suf)).cloned())
+    };
+    let (asset, asset_size) = match matched {
+        Some((n, u, sz)) => (Some((n, u)), sz),
         None => (None, None),
     };
+    let notes = feed["body"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sums = if cfg!(target_os = "android") {
+        assets
+            .iter()
+            .find(|(n, _, _)| n == "SHA256SUMS-android.txt" || n == "SHA256SUMS")
+            .map(|(_, u, _)| u.clone())
+    } else {
+        assets.iter().find(|(n, _, _)| n == "SHA256SUMS").map(|(_, u, _)| u.clone())
+    };
     Ok(Some(Release {
-        version: remote_ver_str.trim_start_matches('v').to_string(),
-        page: feed["page"].as_str().unwrap_or("").to_string(),
-        version_code: remote_code,
-        notes: feed["notes"].as_str().map(str::to_string),
+        version: tag.trim_start_matches('v').to_string(),
+        page: feed["html_url"].as_str().unwrap_or("https://github.com/GoyDevv/Rustudio-Android/releases").to_string(),
         asset,
-        sha256,
-        sums: None,
+        asset_size,
+        notes,
+        sums,
     }))
-}
-
-#[cfg(target_os = "android")]
-fn download_android_apk(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
-    let (name, url) = r.asset.clone().ok_or("no APK for this device architecture")?;
-    let want = r
-        .sha256
-        .clone()
-        .filter(|s| s.len() == 64)
-        .ok_or("update manifest is missing a valid SHA-256 checksum")?;
-    let data = download(&url, progress)?;
-    let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
-    if got != want {
-        return Err(format!("{name}: checksum mismatch, nothing was installed"));
-    }
-    let dir = rustudio_core::paths::cache().join("updates");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create update cache dir: {e}"))?;
-    let safe_name = name.replace(['/', '\\'], "_");
-    let path = dir.join(safe_name);
-    std::fs::write(&path, &data).map_err(|e| format!("can't write APK to cache: {e}"))?;
-    Ok(path)
 }
 
 /// Running out of a cargo `target/{debug,release}` folder: built from source.
@@ -689,30 +994,58 @@ fn install_root() -> Result<PathBuf, String> {
 
 /// Old copies an earlier update renamed out of the way.
 fn remove_leftovers() {
-    #[cfg(target_os = "android")]
-    {
-        let dir = rustudio_core::paths::cache().join("updates");
-        let _ = std::fs::remove_dir_all(dir);
-        return;
+    let Ok(root) = install_root() else { return };
+    if cfg!(target_os = "macos") {
+        let _ = std::fs::remove_dir_all(root.with_extension("app.old"));
+    } else if let Ok(dir) = std::fs::read_dir(&root) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().ends_with(".update-old") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let Ok(root) = install_root() else { return };
-        if cfg!(target_os = "macos") {
-            let _ = std::fs::remove_dir_all(root.with_extension("app.old"));
-        } else if let Ok(dir) = std::fs::read_dir(&root) {
-            for e in dir.flatten() {
-                if e.file_name().to_string_lossy().ends_with(".update-old") {
-                    let path = e.path();
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(path);
-                    } else {
-                        let _ = std::fs::remove_file(path);
-                    }
+}
+
+#[cfg(target_os = "android")]
+fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
+    let (name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
+    let bytes = download(url, progress)?;
+    let cache = crate::android::cache_dir();
+    let _ = std::fs::create_dir_all(&cache);
+    if bytes.len() < 4 || &bytes[..4] != b"PK\x03\x04" {
+        return Err("Downloaded APK is incomplete or corrupted (invalid ZIP header). Please try again.".into());
+    }
+    if let Some(expected_sz) = r.asset_size {
+        if (bytes.len() as u64) != expected_sz {
+            return Err(format!(
+                "Downloaded APK was truncated ({} of {} bytes). Please try again.",
+                bytes.len(),
+                expected_sz
+            ));
+        }
+    }
+    if let Some(sums_url) = r.sums.as_deref() {
+        if let Ok(sums_bytes) = get(sums_url) {
+            let sums = String::from_utf8_lossy(&sums_bytes);
+            if let Some(want) = sums.lines().find_map(|l| {
+                let (h, f) = l.split_once(char::is_whitespace)?;
+                (f.trim().trim_start_matches('*') == name.as_str()).then(|| h.to_ascii_lowercase())
+            }) {
+                let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+                if got != want {
+                    return Err(format!("{name}: SHA-256 mismatch (corrupted download). Please try again."));
                 }
             }
         }
     }
+    let apk_path = cache.join("rustudio-update.apk");
+    std::fs::write(&apk_path, &bytes).map_err(|e| format!("Failed to write update APK: {e}"))?;
+    let status = crate::android::jni::install_apk(&apk_path)
+        .map_err(|e| format!("Failed to launch Android installer: {e}"))?;
+    if let Some(err) = status.strip_prefix("error:") {
+        return Err(format!("Installer failed: {err}"));
+    }
+    Ok(apk_path)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -798,43 +1131,7 @@ fn unpack_and_swap(data: &[u8], name: &str, stage: &Path, root: &Path) -> Result
         }
         std::fs::rename(&tmp, &dst).map_err(|e| format!("can't put {} in place: {e}", dst.display()))?;
     }
-    let src_plugins = folder.join("plugins");
-    if src_plugins.is_dir() {
-        let dst = root.join("plugins");
-        let tmp = root.join("plugins.update-new");
-        let old = root.join("plugins.update-old");
-        let _ = std::fs::remove_dir_all(&tmp);
-        copy_dir_all(&src_plugins, &tmp)
-            .map_err(|e| format!("can't copy plugins to {}: {e}", tmp.display()))?;
-        let had_old = dst.exists();
-        if had_old {
-            let _ = std::fs::remove_dir_all(&old);
-            std::fs::rename(&dst, &old)
-                .map_err(|e| format!("can't move {}: {e}", dst.display()))?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &dst) {
-            if had_old {
-                let _ = std::fs::rename(&old, &dst);
-            }
-            return Err(format!("can't put {} in place: {e}", dst.display()));
-        }
-    }
     Ok(root.join(exe_name))
-}
-
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir_all(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -870,10 +1167,95 @@ mod tests {
         // Someone on the alpha is offered the stable release (the feed's
         // releases/latest never lists pre-releases); a stable user is not
         // offered an older alpha.
-        assert!(v("v0.3.3") > v("0.3.3-alpha.1"));
-        assert!(v("v0.4.0") > v("0.3.3-alpha.1"));
-        assert!(v("v0.3.2") <= v("0.3.2"));
+        assert!(v("v0.3.3") > v("v0.3.3-alpha.1"));
+        assert!(v("v0.4.0") > v("v0.3.3-alpha.1"));
+        assert!(v("v0.3.2") <= v("v0.3.2"));
         // This build's own version parses, whatever its suffix.
         assert!(version_of(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn download_resumes_mid_stream_disconnect_with_range_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let split = payload.len() / 2;
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/app.apk", listener.local_addr().unwrap());
+
+        let server = std::thread::spawn(move || {
+            // Attempt 1: advertise full Content-Length, send first half, then drop socket.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv[..split]);
+                drop(stream);
+            }
+            // Attempt 2: expect Range: bytes=<split>- and return 206 Partial Content.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+                let expected_range = format!("range: bytes={split}-");
+                assert!(
+                    req_text.contains(&expected_range),
+                    "expected `{expected_range}` in request: {req_text}"
+                );
+                let rem = &payload_srv[split..];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    rem.len(),
+                    split,
+                    payload_srv.len() - 1,
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(rem);
+            }
+        });
+
+        let progress = Progress::default();
+        let got = download(&url, &progress).unwrap();
+        server.join().unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(
+            progress.done.load(std::sync::atomic::Ordering::Relaxed),
+            payload.len() as u64
+        );
+    }
+
+    #[test]
+    fn download_fails_immediately_on_404_without_retry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/missing.apk", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let progress = Progress::default();
+        let err = download(&url, &progress).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("404"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

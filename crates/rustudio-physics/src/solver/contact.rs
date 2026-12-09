@@ -170,17 +170,12 @@ pub struct Conn {
     /// conn μ, conn e (CONTACT §3), refreshed at creation / reuse.
     pub mu: f32,
     pub e: f32,
-    /// Last matched world contact point & normal, used to prevent reusing
-    /// persistent warm-start slots across facet jumps when Parry reports
-    /// `PackedFeatureId::UNKNOWN` (`fid1 == 0 && fid2 == 0`).
-    pub p: Vec3,
-    pub n: Vec3,
     pub kept: [Kept; 3],
 }
 
 impl Default for Conn {
     fn default() -> Self {
-        Conn { kind: 0, fid1: 0, fid2: 0, a1: true, id: 0, active: false, mu: 0.0, e: 0.0, p: Vec3::ZERO, n: Vec3::ZERO, kept: [Kept::default(); 3] }
+        Conn { kind: 0, fid1: 0, fid2: 0, a1: true, id: 0, active: false, mu: 0.0, e: 0.0, kept: [Kept::default(); 3] }
     }
 }
 
@@ -812,17 +807,9 @@ impl ContactStore {
             st.touching = false;
             return;
         }
-        let unknown_fid_ok = |c: &Conn, tp: &TempPt| -> bool {
-            if c.kind == KIND_PARRY && c.fid1 == 0 && c.fid2 == 0 {
-                (c.p - tp.p).length_squared() < 0.05 * 0.05 && c.n.dot(tp.n) > 0.985
-            } else {
-                true
-            }
-        };
         if nt == cn && st.conns[..cn].iter().zip(&self.temp).all(|(c, p)| {
             c.id != 0 && c.active && c.kind == p.kind && c.a1 == p.a1
                 && c.fid1 == p.id_a && c.fid2 == p.id_b
-                && unknown_fid_ok(c, p)
         }) {
             // Slot order already agrees with the incoming geometry.
             let order = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -839,13 +826,7 @@ impl ContactStore {
         for t in 0..nt {
             let tp = self.temp[t];
             let n = st.n as usize;
-            let hit = st.conns[..n].iter().position(|c| {
-                !c.active
-                    && c.kind == tp.kind
-                    && ((c.a1 == tp.a1 && c.fid1 == tp.id_a && c.fid2 == tp.id_b)
-                        || (tp.kind == 1 && c.a1 != tp.a1 && c.fid1 == tp.id_b && c.fid2 == tp.id_a))
-                    && unknown_fid_ok(c, &tp)
-            });
+            let hit = st.conns[..n].iter().position(|c| !c.active && c.kind == tp.kind && ((c.a1 == tp.a1 && c.fid1 == tp.id_a && c.fid2 == tp.id_b) || (tp.kind == 1 && c.a1 != tp.a1 && c.fid1 == tp.id_b && c.fid2 == tp.id_a)));
             if let Some(c) = hit {
                 let cc = &mut st.conns[c];
                 if cc.a1 != tp.a1 {
@@ -1036,9 +1017,7 @@ impl ContactStore {
             if k == u8::MAX {
                 continue;
             }
-            let c = &mut st.conns[k as usize];
-            c.p = tp.p;
-            c.n = tp.n;
+            let c = &st.conns[k as usize];
             self.list.p.push(tp.p);
             self.list.n.push(tp.n);
             self.list.sep.push(tp.sep);
@@ -1313,125 +1292,5 @@ pub fn write_back_contact(c: &mut Conn, lam: &[[f64; 2]; 3], s_in: &[[f32; 2]; 3
         let dd = d - b.d_p;
         b.d_p = d;
         b.dd_p = dd;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rapier3d::parry::math::{Pose, Vector};
-    use rapier3d::parry::query::ContactManifold;
-    use rapier3d::parry::shape::{PackedFeatureId, PolygonalFeature};
-
-    /// Regression test for Castle Gatehouse pulley ropes: a 4-vertex face window
-    /// from a VHACD convex hull whose first 3 vertices lie along a subdivided flat
-    /// edge (`v0, v1, v2` nearly collinear, `v3` across the face) must still yield
-    /// the true face normal instead of collapsing `(v2 - v1) × (v0 - v1)` into
-    /// noise and blowing up contact depth to tens of studs.
-    #[test]
-    fn polygonal_feature_collinear_triple_does_not_explode_depth() {
-        // Pulley side-plate face lying on x ≈ -0.1625 (normal = -X), with v0..v2
-        // nearly collinear along z = -0.26209387 and v3 at z = +1.3104688.
-        let face1 = PolygonalFeature {
-            vertices: [
-                Vector::new(-0.16252, -0.650, -0.26209387),
-                Vector::new(-0.16250, -1.166, -0.26209387),
-                Vector::new(-0.16247, -1.205, -0.26209387),
-                Vector::new(-0.16250, -0.717, 1.3104688),
-            ],
-            vids: [0, 1, 2, 3].map(PackedFeatureId::vertex),
-            eids: [0, 1, 2, 3].map(PackedFeatureId::edge),
-            fid: PackedFeatureId::face(0),
-            num_vertices: 4,
-        };
-        // Rope cylinder side segment touching the pulley face slightly inside (-X).
-        let face2 = PolygonalFeature {
-            vertices: [
-                Vector::new(-0.18, -0.80, 0.20),
-                Vector::new(-0.17, -1.05, 0.20),
-                Vector::ZERO,
-                Vector::ZERO,
-            ],
-            vids: [0, 1, 1, 1].map(PackedFeatureId::vertex),
-            eids: [0, 0, 0, 0].map(PackedFeatureId::edge),
-            fid: PackedFeatureId::face(1),
-            num_vertices: 2,
-        };
-        let sep_axis1 = Vector::new(-0.9999, 0.005, -0.014).normalize();
-        let mut manifold: ContactManifold<(), ()> = ContactManifold::new();
-        PolygonalFeature::contacts(
-            &Pose::IDENTITY,
-            &Pose::IDENTITY,
-            sep_axis1,
-            -sep_axis1,
-            &face1,
-            &face2,
-            &mut manifold,
-            false,
-        );
-        assert!(!manifold.points.is_empty(), "expected face-edge contacts");
-        for pt in &manifold.points {
-            assert!(
-                pt.dist > -0.1 && pt.dist < 0.1,
-                "bogus contact depth from collinear triple: dist={} p1={:?} p2={:?}",
-                pt.dist,
-                pt.local_p1,
-                pt.local_p2
-            );
-            assert!(
-                (pt.local_p1.x - (-0.1625)).abs() < 0.05,
-                "contact projected off face plane: local_p1={:?}",
-                pt.local_p1
-            );
-        }
-    }
-
-    /// A fully degenerate quad (all 4 vertices nearly collinear) must not
-    /// normalize floating-point cross-product noise into a bogus face normal.
-    #[test]
-    fn polygonal_feature_all_collinear_quad_does_not_explode_depth() {
-        let face1 = PolygonalFeature {
-            vertices: [
-                Vector::new(-0.16250, -0.50, 0.0),
-                Vector::new(-0.16251, -0.80, 0.0),
-                Vector::new(-0.16249, -1.10, 0.0),
-                Vector::new(-0.16250, -1.40, 1.0e-6),
-            ],
-            vids: [0, 1, 2, 3].map(PackedFeatureId::vertex),
-            eids: [0, 1, 2, 3].map(PackedFeatureId::edge),
-            fid: PackedFeatureId::face(0),
-            num_vertices: 4,
-        };
-        let face2 = PolygonalFeature {
-            vertices: [
-                Vector::new(-0.17, -0.70, 0.0),
-                Vector::new(-0.17, -1.20, 0.0),
-                Vector::ZERO,
-                Vector::ZERO,
-            ],
-            vids: [0, 1, 1, 1].map(PackedFeatureId::vertex),
-            eids: [0, 0, 0, 0].map(PackedFeatureId::edge),
-            fid: PackedFeatureId::face(1),
-            num_vertices: 2,
-        };
-        let sep_axis1 = Vector::new(-0.9999, 0.0, 0.01).normalize();
-        let mut manifold: ContactManifold<(), ()> = ContactManifold::new();
-        PolygonalFeature::contacts(
-            &Pose::IDENTITY,
-            &Pose::IDENTITY,
-            sep_axis1,
-            -sep_axis1,
-            &face1,
-            &face2,
-            &mut manifold,
-            false,
-        );
-        for pt in &manifold.points {
-            assert!(
-                pt.dist.abs() < 0.1,
-                "degenerate quad produced bogus contact depth: dist={} p1={:?}",
-                pt.dist,
-                pt.local_p1
-            );
-        }
     }
 }

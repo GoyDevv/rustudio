@@ -126,47 +126,30 @@ local function items(self)
 	return stores[self]
 end
 
-local function is_app_storage(self)
-	return self and self.ClassName == "AppStorageService"
-end
-
 M["LocalStorageService.GetItem"] = function(self, key)
-	local k = str_arg(key, 1)
-	if is_app_storage(self) and rs.app_storage_get then
-		local cached = items(self)[k]
-		if cached ~= nil then return cached end
-		local v = rs.app_storage_get(k)
-		if v ~= nil and v ~= "" then
-			items(self)[k] = v
-			return v
-		end
-	end
-	return items(self)[k] or ""
+	return items(self)[str_arg(key, 1)] or ""
 end
 M["LocalStorageService.SetItem"] = function(self, key, value)
-	local k = str_arg(key, 1)
+	str_arg(key, 1)
 	value = tostring(value)
-	items(self)[k] = value
-	if is_app_storage(self) and rs.app_storage_set then
-		rs.app_storage_set(k, value)
-	end
-	rs.fire(self, "ItemWasSet", k, value)
+	items(self)[key] = value
+	rs.fire(self, "ItemWasSet", key, value)
 end
-M["LocalStorageService.Flush"] = function(self)
-	if is_app_storage(self) and rs.app_storage_flush then
-		rs.app_storage_flush()
-	end
-end
+M["LocalStorageService.Flush"] = function(self) end
 M["LocalStorageService.WhenLoaded"] = function(self, fn)
 	if type(fn) ~= "function" then fail("Argument 1 missing or nil") end
 	task.spawn(fn)
 end
 
 ------------------------------------------------------------ StarterGui SetCore/GetCore registry
+-- name -> handler, and the identity of the CoreScript that registered it:
+-- a handler function runs on a thread at that identity (Roblox runs it in
+-- the CoreScript's context), whoever calls SetCore/GetCore. (A BindableEvent
+-- or BindableFunction handler's connection already runs as its connector.)
 local set_core_handlers = {}
-local set_core_idents = {}
 local get_core_handlers = {}
-local get_core_idents = {}
+local set_core_ident = {}
+local get_core_ident = {}
 
 M["StarterGui.RegisterSetCore"] = function(self, name, fn)
 	local k = str_arg(name, 1)
@@ -174,7 +157,7 @@ M["StarterGui.RegisterSetCore"] = function(self, name, fn)
 		fail("RegisterSetCore: Argument 2 must be a function or BindableEvent")
 	end
 	set_core_handlers[k] = fn
-	set_core_idents[k] = rs.identity()
+	set_core_ident[k] = rs.identity()
 end
 M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 	local k = str_arg(name, 1)
@@ -182,63 +165,29 @@ M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 		fail("RegisterGetCore: Argument 2 must be a function or BindableFunction")
 	end
 	get_core_handlers[k] = fn
-	get_core_idents[k] = rs.identity()
+	get_core_ident[k] = rs.identity()
 end
 
--- StarterGui:SetCore for a registered name. A function handler runs at once
--- on a new thread at its registrant's identity, as GetCore's does: a game
--- script's SetCore("CoreGuiChatConnections") reaches the chat CoreScript's
--- handler, which calls RobloxScript / LocalUser members (GetEngineFeature)
--- and connects the game's BindableEvents at the CoreScript's identity; run
--- on the caller's thread it failed "The current thread cannot call
--- 'GetEngineFeature'". SetCore doesn't yield (no Yields tag in the API
--- dump), so the caller doesn't wait for a handler that does. A handler's
--- error reaches the caller as Roblox words it [verified: RobloxPlayer 0.747
--- string "SetCore: Unexpected error while invoking callback: %s"].
 function __rs_core_set_core(name, val)
 	local h = set_core_handlers[name]
 	if h == nil then return false end
 	if type(h) == "function" then
-		local ok, err = true, nil
-		rs.spawn_as(set_core_idents[name], function()
-			ok, err = pcall(h, val)
-		end)
-		if not ok then
-			error("SetCore: Unexpected error while invoking callback: " .. tostring(err), 0)
-		end
+		rs.call_as(set_core_ident[name] or rs.identity(), h, val)
 	elseif typeof(h) == "Instance" and h:IsA("BindableEvent") then
 		h:Fire(val)
 	end
 	return true
 end
 
--- StarterGui:GetCore for a registered name (services.luau LM.GetCore, which a
--- script calls on its own thread). The handler runs on a new thread at its
--- registrant's identity (a game script's GetCore reaches a CoreScript handler
--- with the CoreScript's capabilities) and may yield: GetBlockedUserIds asks the
--- web, and the caller waits for it, as Roblox's GetCore yields. Called from
--- Rust, a yielding handler couldn't yield ("attempt to yield across
--- metamethod/C-call boundary") [measured: a large game's PlayerSocial
--- retried GetCore("GetBlockedUserIds") and its thread was resumed ~1700 times
--- a frame].
 function __rs_core_get_core(name)
 	local h = get_core_handlers[name]
 	if h == nil then return false, nil end
-	if typeof(h) == "Instance" then
-		if h:IsA("BindableFunction") then return true, h:Invoke() end
-		return true, nil
+	if type(h) == "function" then
+		return true, rs.call_as(get_core_ident[name] or rs.identity(), h)
+	elseif typeof(h) == "Instance" and h:IsA("BindableFunction") then
+		return true, h:Invoke()
 	end
-	local caller, results, waiting = coroutine.running(), nil, false
-	rs.spawn_as(get_core_idents[name], function()
-		results = table.pack(pcall(h))
-		if waiting then task.spawn(caller) end
-	end)
-	if results == nil then
-		waiting = true
-		coroutine.yield()
-	end
-	if not results[1] then error(results[2], 0) end
-	return true, table.unpack(results, 2, results.n)
+	return true, nil
 end
 
 ------------------------------------------------------------ RunService CoreScript members
@@ -297,9 +246,8 @@ for _, n in { "LogUserLayerExposure", "LogBrowserTrackerLayerExposure", "LogCrea
 end
 
 ------------------------------------------------------------ MemStorageService
--- The offline fallback for the GUAC app policy (fromMemStorageService reads
--- "GUAC:<UserId>:app-policy"; rs.guac_policy fetches the real bundle): it
--- lets CapturesPolicy enable the Gallery tab in SettingsHub.
+-- Default GUAC app policy JSON so CapturesPolicy enables the Gallery tab in
+-- SettingsHub (fromMemStorageService reads "GUAC:<UserId>:app-policy").
 local DEFAULT_APP_POLICY = '{"EligibleForCapturesFeature":true,"EnableCapturesBulkManagement":true,"EnableShareCaptureCTA":true}'
 local mem_items = {
 	["app-policy"] = DEFAULT_APP_POLICY,
@@ -307,9 +255,8 @@ local mem_items = {
 local function mem_get(key)
 	local v = mem_items[key]
 	if v ~= nil then return v end
-	local bundle = key:match("^GUAC:[^:]*:(.+)$")
-	if bundle then
-		return rs.guac_policy(bundle) or (bundle == "app-policy" and DEFAULT_APP_POLICY or nil)
+	if key:match("^GUAC:.*:app%-policy$") then
+		return DEFAULT_APP_POLICY
 	end
 	return nil
 end
@@ -455,17 +402,6 @@ M["ExperienceService.StopCrossExperience"] = function() end
 M["ExperienceService.RegisterForExperienceJoin"] = function() return dummy_conn() end
 M["ExperienceService.RegisterForExperienceLeave"] = function() return dummy_conn() end
 
------------------------------------------------------------- AppUpdateService
--- CoreScripts ask before launching a game and launch when the handler
--- hears there's no update (a handler never called left Play doing
--- nothing). This build is the one in use: NotAvailable.
-M["AppUpdateService.CheckForUpdate"] = function(_, handler)
-	if type(handler) == "function" then
-		task.spawn(handler, Enum.AppUpdateStatus.NotAvailable)
-	end
-end
-M["AppUpdateService.CanPerformBinaryUpdate"] = function() return false end
-
 ------------------------------------------------------------ PolicyService / SafetyService / PermissionsService / UserGameSettings
 M["PolicyService.GetPolicyInfoForServerRobloxOnlyAsync"] = function()
 	return { ArePaidRandomItemsRestricted = false, IsSubjectToChinaPolicies = false }
@@ -481,15 +417,15 @@ for _, n in {
 } do
 	M["SafetyService." .. n] = function() end
 end
-M["PermissionsService.GetIsThirdPartyAssetAllowed"] = function() return rs.third_party_asset_allowed() end
-M["PermissionsService.GetIsThirdPartyPurchaseAllowed"] = function() return rs.third_party_purchase_allowed() end
-M["PermissionsService.GetIsThirdPartyTeleportAllowed"] = function() return rs.third_party_teleport_allowed() end
+M["PermissionsService.GetIsThirdPartyAssetAllowed"] = function() return true end
+M["PermissionsService.GetIsThirdPartyPurchaseAllowed"] = function() return true end
+M["PermissionsService.GetIsThirdPartyTeleportAllowed"] = function() return true end
 M["PermissionsService.GetPermissions"] = function() return {} end
 M["PermissionsService.SetPermissions"] = function() end
 
 local tutorials = {}
 M["UserGameSettings.GetDefaultFramerateCap"] = function() return 60 end
-M["UserGameSettings.GetTutorialState"] = function(_, id) return tutorials[tostring(id)] ~= false end
+M["UserGameSettings.GetTutorialState"] = function(_, id) return tutorials[tostring(id)] == true end
 M["UserGameSettings.SetTutorialState"] = function(_, id, v) tutorials[tostring(id)] = v == true end
 M["UserGameSettings.ResetOnboardingCompleted"] = function() end
 
@@ -623,7 +559,6 @@ M["HttpRequest.Start"] = function(self, cb)
 		end)
 		return
 	end
-	local started = os.clock()
 	task.spawn(function()
 		while true do
 			task.wait()
@@ -653,10 +588,6 @@ M["HttpRequest.Start"] = function(self, cb)
 							DurationSSLHandshake = 0,
 							DurationMakeRequest = 0,
 							DurationReceiveResponse = 0,
-							-- (seconds from Start to the response; CoreScripts'
-							-- request layer reports RoundTripTime * 1000 as its
-							-- responseTimeMs)
-							RoundTripTime = os.clock() - started,
 						},
 					})
 				else
@@ -862,140 +793,5 @@ M["Animator.LoadAnimationCoreScript"] = function(self, anim)
 end
 M["Animator.StepAnimationsInternal"] = function() end
 M["Animator.SynchronizeWith"] = function() end
-
------------------------------------------------------------- ScriptProfilerService
--- The Developer Console's Script Profiler tab (CoreScripts
--- DevConsole/Components/ScriptProfiler/MainViewScriptProfiler.lua): Start /
--- Stop a session for the client (ClientStart(player, frequency?)) or the
--- server (ServerStart(frequency?)), then RequestData, answered by OnNewData
--- (player, or nil for the server's data, and the session's JSON) [verified:
--- Studio's API dump: ClientStart, ClientStop, ClientRequestData,
--- ServerStart, ServerStop, ServerRequestData, DeserializeJSON and OnNewData,
--- all PluginSecurity]. rustudio samples no Luau call stacks, so a session's
--- data is the console's format (ProfilerDataFormatV2.lua: Version 2, the
--- session's start and end in Unix ms) with no categories, nodes or
--- functions (an estimate of what an idle session reports).
-local profiling = {} -- "client" / "server" -> { start = ms, stop = ms? }
-local function now_ms() return DateTime.now().UnixTimestampMillis end
-local function profile_start(side)
-	profiling[side] = { start = now_ms() }
-end
-local function profile_stop(side)
-	local s = profiling[side]
-	if s and not s.stop then s.stop = now_ms() end
-end
-local function profile_json(side)
-	local s = profiling[side]
-	if not s then return nil end
-	return game:GetService("HttpService"):JSONEncode({
-		Version = 2,
-		SessionStartTime = s.start,
-		SessionEndTime = s.stop or now_ms(),
-		Categories = {},
-		Nodes = {},
-		Functions = {},
-	})
-end
-M["ScriptProfilerService.ClientStart"] = function(_, player) profile_start("client") end
-M["ScriptProfilerService.ClientStop"] = function(_, player) profile_stop("client") end
-M["ScriptProfilerService.ServerStart"] = function() profile_start("server") end
-M["ScriptProfilerService.ServerStop"] = function() profile_stop("server") end
--- The answer arrives later, as the server's does over the network
--- (estimate: deferred one resumption).
-M["ScriptProfilerService.ClientRequestData"] = function(self, player)
-	local json = profile_json("client")
-	if json then task.defer(rs.fire, self, "OnNewData", player, json) end
-end
-M["ScriptProfilerService.ServerRequestData"] = function(self)
-	local json = profile_json("server")
-	if json then task.defer(rs.fire, self, "OnNewData", nil, json) end
-end
--- The wire form lists each node's children as parallel FunctionIds /
--- NodeIds arrays (CoreScripts' ScriptProfiler/TestData.lua); the console
--- reads `Children` ({[FunctionId] = NodeId}) and `Duration` (self time)
--- from the decoded table (ProfilerUtil.lua getDurations /
--- standardizeChildren). Self time is the node's TotalDuration less its
--- children's (estimate: the binary's decoder was not read).
-M["ScriptProfilerService.DeserializeJSON"] = function(_, json)
-	if json == nil then return nil end
-	local data = game:GetService("HttpService"):JSONDecode(str_arg(json, 1))
-	for _, node in data.Nodes or {} do
-		local children
-		local fids, nids = node.FunctionIds, node.NodeIds
-		if fids and nids then
-			children = {}
-			for i, fid in fids do children[fid] = nids[i] end
-		end
-		node.FunctionIds, node.NodeIds = nil, nil
-		node.Children = children
-	end
-	for _, node in data.Nodes or {} do
-		local self_time = node.TotalDuration or 0
-		for _, nid in node.Children or {} do
-			local child = data.Nodes[nid]
-			if child then self_time -= child.TotalDuration or 0 end
-		end
-		node.Duration = self_time
-	end
-	return data
-end
-
------------------------------------------------------------- LinkingService
-local linking_urls = {} -- url -> true
-local linking_last_url = nil
-local linking_pending_url = nil
-local linking_delivering = false
-
-M["LinkingService.RegisterLuaUrl"] = function(_, url)
-	linking_urls[str_arg(url, 1)] = true
-end
-M["LinkingService.IsUrlRegistered"] = function(_, url)
-	return linking_urls[str_arg(url, 1)] == true
-end
-M["LinkingService.DetectUrl"] = function(self, url)
-	local u = str_arg(url, 1)
-	linking_last_url = u
-	if linking_delivering then
-		rs.fire(self, "OnLuaUrl", u)
-	else
-		linking_pending_url = u
-	end
-end
-M["LinkingService.GetLastLuaUrl"] = function()
-	return linking_last_url
-end
-M["LinkingService.GetAndClearLastPendingUrl"] = function()
-	local u = linking_pending_url
-	linking_pending_url = nil
-	if u ~= nil then
-		return { url = u }
-	end
-	return {}
-end
-M["LinkingService.StartLuaUrlDelivery"] = function(self)
-	linking_delivering = true
-	if linking_pending_url ~= nil then
-		local u = linking_pending_url
-		linking_pending_url = nil
-		rs.fire(self, "OnLuaUrl", u)
-	end
-end
-M["LinkingService.StopLuaUrlDelivery"] = function()
-	linking_delivering = false
-end
-M["LinkingService.OpenUrl"] = function(_, url)
-	str_arg(url, 1)
-	return false
-end
-M["LinkingService.SupportsSwitchToSettingsApp"] = function()
-	return false
-end
-M["LinkingService.SwitchToSettingsApp"] = function() end
-M["LinkingService.CreateInternalDlic"] = function()
-	return nil
-end
-M["LinkingService.DetectDlic"] = function()
-	return nil
-end
 
 return M

@@ -25,7 +25,6 @@ pub mod capture;
 pub mod cli;
 pub mod control;
 pub mod export;
-pub mod pixel_inspect;
 pub mod report;
 mod record;
 
@@ -180,7 +179,6 @@ impl Cat {
             ("collision", Cat::Physics),
             ("gameplay_publish_wait", Cat::Wait),
             ("physics_pose_wait", Cat::Wait),
-            ("render_thread_wait", Cat::Wait),
             // scripts
             ("rt_", Cat::Script),
             ("dis_", Cat::Script),

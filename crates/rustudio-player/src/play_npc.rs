@@ -29,7 +29,7 @@ pub(crate) struct Npc {
     rig: rig::Rig,
     r6: bool,
     shape: rustudio_physics::physics::HumShape,
-    pub(crate) hum: Humanoid,
+    hum: Humanoid,
     had_floor: bool,
     floor_part: Option<Ref>,
     transforms: rustc_hash::FxHashMap<Ref, Xform>,
@@ -49,13 +49,6 @@ pub(crate) struct Npc {
     /// The body `transforms` were last put on (`npc_pose`): the same
     /// Transforms on the same body put every collider where it already is.
     posed_on: Option<rapier3d::prelude::RigidBodyHandle>,
-    /// Cached static-floor sample `(root_pos, floor, frames_since_raycast)` so
-    /// stationary NPCs skip redundant 5-ray Rapier BVH queries every frame.
-    cached_floor: Option<(Vec3, (rustudio_physics::humanoid::Floor, Option<Ref>), u8)>,
-    /// Whether `transforms` changed since the last `npc_post` write.
-    transforms_dirty: bool,
-    /// Root transform that `npc_post` last wrote to both documents.
-    last_posed_root: Option<Xform>,
 }
 
 /// One character's parts and the values read from them, cached between
@@ -93,10 +86,7 @@ pub(super) enum NpcEvent {
 #[derive(Default)]
 pub(crate) struct Npcs {
     // (FxHash: NPCs step in this map's order; see physics.rs)
-    pub(super) by_model: rustc_hash::FxHashMap<Ref, Npc>,
-    /// NPC Humanoids whose Health reached 0 (so `GetState()` reports `Dead`
-    /// and death processing runs once per death).
-    pub(super) dead: rustc_hash::FxHashSet<Ref>,
+    by_model: rustc_hash::FxHashMap<Ref, Npc>,
     scan_in: u32,
     pub(super) events: Vec<NpcEvent>,
     /// Descendant of a driven model → (the model, whether it is a BasePart).
@@ -108,9 +98,6 @@ pub(crate) struct Npcs {
     /// Play step). None: walk it again.
     cands: Option<rustc_hash::FxHashSet<Ref>>,
     cands_pos: u64,
-    /// Reused per-frame scratch buffers for `server_pose_rigs` and `npc_pose`.
-    skip_scratch: rustc_hash::FxHashSet<Ref>,
-    pose_local_scratch: rustc_hash::FxHashMap<Ref, Xform>,
 }
 
 impl Npcs {
@@ -126,17 +113,9 @@ impl Npcs {
         }
     }
 
-    /// Current state of a driven NPC model, if any.
-    pub(super) fn state_of(&self, model: Ref) -> Option<State> {
-        self.by_model.get(&model).map(|n| n.hum.state)
-    }
-
-    /// Each driven (or dead) NPC Humanoid's state name (GetState).
+    /// Each driven Humanoid's state name (GetState).
     pub fn states(&self) -> impl Iterator<Item = (Ref, &'static str)> + '_ {
-        self.by_model
-            .values()
-            .map(|n| (n.humanoid, n.hum.state.enum_name()))
-            .chain(self.dead.iter().map(|&h| (h, State::Dead.enum_name())))
+        self.by_model.values().map(|n| (n.humanoid, n.hum.state.enum_name()))
     }
 }
 
@@ -149,24 +128,8 @@ impl Game {
     /// and an unanchored HumanoidRootPart, alive, not the player's character.
     fn npc_scan(&mut self) {
         let Some(ws) = self.doc.workspace() else { return };
-        let mine: HashSet<Ref> = self
-            .play
-            .as_ref()
-            .map(|s| s.all_player_character_models().into_iter().collect())
-            .unwrap_or_default();
+        let mine = self.play.as_ref().map(|s| s.all_character_models()).unwrap_or_default();
         let doc = &self.doc;
-        // The known Humanoids, brought up to date with the tree changes the
-        // journal (npc_journal) hasn't handed over yet, still under Workspace.
-        let known = self.play.as_mut().and_then(|s| s.npcs.cands.take()).and_then(|mut cands| {
-            for m in doc.marks_since(self.play.as_ref()?.npcs.cands_pos)? {
-                if let doc::Mark::Tree(t) = *m {
-                    cands.extend(doc.subtree(t).into_iter().filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
-                }
-            }
-            cands.retain(|&h| doc.class_of(h).is_some_and(|c| c == "Humanoid") && doc.is_ancestor(ws, h));
-            Some(cands)
-        });
-        let by_model = self.play.as_ref().map(|s| &s.npcs.by_model);
         let drivable = |h: Ref| -> Option<(Ref, Ref, Ref)> {
             let model = doc.dom.get_by_ref(h)?.parent();
             if mine.contains(&model) || !doc.class_of(model).is_some_and(|c| c == "Model") {
@@ -185,19 +148,20 @@ impl Game {
             if health <= 0.0 || anchored {
                 return None;
             }
-            // A rig with any anchored part isn't added to `by_model` below;
-            // exclude it here so it doesn't stay counted as `new` and force a
-            // full Workspace walk on every scan.
-            if !by_model.is_some_and(|m| m.contains_key(&model))
-                && doc.dom.descendants_of(model).any(|i| {
-                    doc::is_a(&i.class, "BasePart")
-                        && matches!(doc.prop(i.referent(), "Anchored"), Some(Variant::Bool(true)))
-                })
-            {
-                return None;
-            }
             Some((model, h, root))
         };
+        // The known Humanoids, brought up to date with the tree changes the
+        // journal (npc_journal) hasn't handed over yet, still under Workspace.
+        let known = self.play.as_mut().and_then(|s| s.npcs.cands.take()).and_then(|mut cands| {
+            for m in doc.marks_since(self.play.as_ref()?.npcs.cands_pos)? {
+                if let doc::Mark::Tree(t) = *m {
+                    cands.extend(doc.subtree(t).into_iter().filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
+                }
+            }
+            cands.retain(|&h| doc.class_of(h).is_some_and(|c| c == "Humanoid") && doc.is_ancestor(ws, h));
+            Some(cands)
+        });
+        let by_model = self.play.as_ref().map(|s| &s.npcs.by_model);
         let quick = known.as_ref().and_then(|cands| {
             let found: Vec<(Ref, Ref, Ref)> = cands.iter().filter_map(|&h| drivable(h)).collect();
             // A new character's place in the scan order decides when it is
@@ -236,10 +200,8 @@ impl Game {
                 (found, cands)
             }
         };
-        let journal_end = self.doc.journal_end();
         if let Some(s) = self.play.as_mut() {
             s.npcs.cands = Some(cands);
-            s.npcs.cands_pos = journal_end;
         }
         let keep: HashSet<Ref> = found.iter().map(|f| f.0).collect();
         let gone: Vec<Ref> = self
@@ -287,19 +249,10 @@ impl Game {
                 view: None,
                 rest: None,
                 posed_on: None,
-                cached_floor: None,
-                transforms_dirty: true,
-                last_posed_root: None,
             };
             if rustudio_physics::physics::hum_debug() {
                 let name = |r: Ref| self.doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
-                eprintln!(
-                    "HUMDBG npc added: {} {:?} at {:?} (player characters: {:?})",
-                    name(model),
-                    model,
-                    rustudio_render::scene::xform_of(&self.doc, root).map(|x| x.pos),
-                    mine.iter().copied().map(name).collect::<Vec<_>>(),
-                );
+                eprintln!("HUMDBG npc added: {} {:?} at {:?} (player characters: {:?})", name(model), model, rustudio_render::scene::xform_of(&self.doc, root).map(|x| x.pos), mine.iter().copied().map(name).collect::<Vec<_>>());
             }
             if let Some(s) = self.play.as_mut() {
                 // Out of the general assemblies: the character is one body
@@ -337,15 +290,6 @@ impl Game {
     pub(super) fn npc_pre(&mut self, dt: f32) {
         {
             let Some(s) = self.play.as_mut() else { return };
-            // Drop dead NPC tracking once the Humanoid is destroyed or revived.
-            s.npcs.dead.retain(|&h| {
-                self.doc.exists(h)
-                    && match self.doc.prop_key(h, rustudio_core::ukey!("Health")) {
-                        Some(Variant::Float32(v)) => v <= 0.0,
-                        Some(Variant::Float64(v)) => v <= 0.0,
-                        _ => false,
-                    }
-            });
             s.physics.prune_humanoids(&self.doc);
             if s.npcs.scan_in == 0 {
                 s.npcs.scan_in = SCAN_EVERY;
@@ -362,9 +306,14 @@ impl Game {
         {
             let kept = rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id);
             let s = self.play.as_mut().expect("playing");
-            let server: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| kept.contains(&n.root)).map(|(m, _)| *m).collect();
-            let clients = s.all_alive_player_character_models();
-            s.physics.set_ownership_split_multi(&clients, &server);
+            let mut server: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| kept.contains(&n.root)).map(|(m, _)| *m).collect();
+            if s.server_authority {
+                server.extend(s.live_character_models());
+                s.physics.set_ownership_split(None, &server);
+            } else {
+                let client = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
+                s.physics.set_ownership_split(client, &server);
+            }
         }
         let workspace = self.doc.workspace();
         // Build bodies and apply script teleports before taking the frame's
@@ -382,11 +331,7 @@ impl Game {
                 Some(Variant::Float64(v)) => v as f32,
                 _ => 100.0,
             };
-            if health <= 0.0 {
-                self.kill_npc(humanoid);
-                continue;
-            }
-            if matches!(self.doc.prop_key(root, rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
+            if health <= 0.0 || matches!(self.doc.prop_key(root, rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
                 self.npc_remove(model);
                 continue;
             }
@@ -448,7 +393,6 @@ impl Game {
         }
         let sensed = {
             let _scope = rustudio_core::bench::scope("npc_floor");
-            let cam_pos = self.cam.pos;
             let s = self.play.as_ref().expect("playing");
             let physics = &*s.physics;
             let npcs = &s.npcs.by_model;
@@ -457,50 +401,15 @@ impl Game {
                 let npc = npcs.get(&model)?;
                 let view = npc.view.as_ref()?;
                 let (root, v, w) = physics.humanoid_root(model)?;
-                let (floor, reused) = if senses_floor(npc.hum.state) {
-                    let cached_hit = npc.cached_floor.and_then(|(last_pos, f, age)| {
-                        let max_age: u8 = if cfg!(target_arch = "wasm32")
-                            && root.pos.distance_squared(cam_pos) > 120.0 * 120.0
-                        {
-                            20
-                        } else {
-                            12
-                        };
-                        let move_tol_sq = if cfg!(target_arch = "wasm32")
-                            && root.pos.distance_squared(cam_pos) > 120.0 * 120.0
-                        {
-                            0.16
-                        } else {
-                            0.0025
-                        };
-                        let still_valid = age < max_age
-                            && npc.had_floor
-                            && f.0.v == Vec3::ZERO
-                            && f.0.w == Vec3::ZERO
-                            && physics.floor_static(f.1)
-                            && f.1.is_none_or(|p| doc.dom.get_by_ref(p).is_some())
-                            && (root.pos - last_pos).length_squared() <= move_tol_sq
-                            && (v.length_squared() < 0.01
-                                || (cfg!(target_arch = "wasm32")
-                                    && root.pos.distance_squared(cam_pos) > 120.0 * 120.0
-                                    && v.y.abs() < 0.25));
-                        still_valid.then_some(f)
-                    });
-                    if let Some(f) = cached_hit {
-                        (Some(f), true)
-                    } else {
-                        (
-                            physics.humanoid_floor(
-                                doc, model, root.pos, glam::Quat::from_mat3(&root.rot),
-                                &npc.shape, npc.had_floor, &view.own,
-                            ),
-                            false,
-                        )
-                    }
+                let floor = if senses_floor(npc.hum.state) {
+                    physics.humanoid_floor(
+                        doc, model, root.pos, glam::Quat::from_mat3(&root.rot),
+                        &npc.shape, npc.had_floor, &view.own,
+                    )
                 } else {
-                    (None, false)
+                    None
                 };
-                Some((model, npc.humanoid, npc.root, root, v, w, floor, reused))
+                Some((model, npc.humanoid, npc.root, root, v, w, floor))
             };
             match rig::character_pool(npcs.len()) {
                 Some(pool) => pool.install(|| models.into_par_iter().map(sense).collect::<Vec<_>>()),
@@ -509,28 +418,15 @@ impl Game {
         };
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
-        for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
-            let h_inst = self.doc.dom.get_by_ref(humanoid);
-            let f = |name: rbx_dom_weak::Ustr, d: f32| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
-                    .or_else(|| self.doc.prop_key(humanoid, name));
-                match v {
-                    Some(Variant::Float32(v)) => v,
-                    Some(Variant::Float64(v)) => v as f32,
-                    _ => d,
-                }
+        for (model, humanoid, root, root_xf, root_v, root_w, floor) in sensed.into_iter().flatten() {
+            let f = |name: rbx_dom_weak::Ustr, d: f32| match self.doc.prop_key(humanoid, name) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => d,
             };
-            let b = |name: rbx_dom_weak::Ustr, d: bool| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
-                    .or_else(|| self.doc.prop_key(humanoid, name));
-                match v {
-                    Some(Variant::Bool(v)) => v,
-                    _ => d,
-                }
+            let b = |name: rbx_dom_weak::Ustr, d: bool| match self.doc.prop_key(humanoid, name) {
+                Some(Variant::Bool(v)) => v,
+                _ => d,
             };
             // The Humanoid's values (the server's).
             let speed = f(rustudio_core::ukey!("WalkSpeed"), mech::WALK_SPEED);
@@ -545,28 +441,13 @@ impl Game {
             let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
-            if !b(rustudio_core::ukey!("EvaluateStateMachine"), true) {
-                if let Some(s) = self.play.as_mut() {
-                    s.physics.set_humanoid_ctl(model, None);
-                }
-                continue;
-            }
-            let move_dir = match h_inst
-                .and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")))
-                .cloned()
-                .or_else(|| self.doc.prop_key(humanoid, rustudio_core::ukey!("MoveDirection")))
-            {
+            let move_dir = match self.doc.prop_key(humanoid, rustudio_core::ukey!("MoveDirection")) {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
             };
             let move_dir = if move_dir.is_finite() { move_dir.clamp_length_max(1.0) } else { Vec3::ZERO };
             let s = self.play.as_mut().expect("playing");
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
-            n.cached_floor = match floor {
-                Some(_) if floor_reused => n.cached_floor.map(|(p, f, age)| (p, f, age.saturating_add(1))),
-                Some(fl) => Some((root_xf.pos, fl, 0)),
-                None => None,
-            };
             let Some(view) = n.view.as_ref() else { continue };
             // Humanoid:MoveTo's walk (play_game.rs keeps the target).
             let mut dir = move_dir;
@@ -585,7 +466,6 @@ impl Game {
             n.floor_part = floor.and_then(|f| f.1);
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
             let jump = std::mem::take(&mut n.jump) || jump_prop;
-            let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
             let inp = FrameIn {
                 dt,
                 move_dir: dir,
@@ -604,9 +484,7 @@ impl Game {
                 full_hip,
                 cos_max_slope: max_slope.to_radians().cos(),
                 ladder: false,
-                in_water,
-                submerged,
-                scale: 1.0,
+                in_water: false,
                 root_rot: root_xf.rot,
                 root_pos: root_xf.pos,
                 root_v,
@@ -653,7 +531,7 @@ impl Game {
                 }
             }
             let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false };
-            let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level };
+            let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level, swim: None };
             let freefall = n.hum.state == State::Freefall;
             s.npcs.events.extend(ev);
             s.physics.set_humanoid_ctl(model, Some(ctl));
@@ -668,12 +546,24 @@ impl Game {
                 }
             }
         }
-        for humanoid in jump_spent {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+        if !jump_spent.is_empty() {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    for &humanoid in &jump_spent {
+                        rt.apply_prop(humanoid, "Jump", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            for humanoid in jump_spent {
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(humanoid, ustr("Jump"));
+                }
+                self.record(RepOp::Prop(humanoid, "Jump".into()));
             }
-            self.doc.mark_prop(humanoid, ustr("Jump"));
-            self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
     }
 
@@ -685,126 +575,113 @@ impl Game {
     fn npc_journal(&mut self) {
         let marks = self.doc.marks_for(doc::Reader::Npcs);
         let Some(s) = self.play.as_mut() else { return };
-        let mines = s.all_player_character_models();
-        let mut dirty_players: HashSet<Ref> = if matches!(marks, doc::Marks::All) {
-            mines.iter().copied().collect()
-        } else {
-            HashSet::default()
-        };
-        {
-            let npcs = &mut s.npcs;
-            // The scan's Humanoids: new ones arrive by tree changes.
-            npcs.cands_pos = self.doc.journal_end();
-            match (&marks, npcs.cands.as_mut()) {
-                (doc::Marks::All, _) => npcs.cands = None,
-                (doc::Marks::Some(list), Some(cands)) => {
-                    for m in list {
-                        if let doc::Mark::Tree(t) = *m {
-                            cands.extend(self.doc.subtree(t).into_iter().filter(|r| self.doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
-                        }
+        let mine = s.all_character_models();
+        let npcs = &mut s.npcs;
+        // The scan's Humanoids: new ones arrive by tree changes.
+        npcs.cands_pos = self.doc.journal_end();
+        match (&marks, npcs.cands.as_mut()) {
+            (doc::Marks::All, _) => npcs.cands = None,
+            (doc::Marks::Some(list), Some(cands)) => {
+                for m in list {
+                    if let doc::Mark::Tree(t) = *m {
+                        cands.extend(self.doc.subtree(t).into_iter().filter(|r| self.doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
                     }
                 }
-                _ => {}
             }
-            let mut dirty: Vec<Ref> = Vec::new();
-            match marks {
-                doc::Marks::All => dirty.extend(npcs.by_model.keys().copied()),
-                doc::Marks::Some(list) => {
-                    thread_local! {
-                        static MOTION: Vec<rbx_dom_weak::Ustr> = [
-                            "CFrame", "Velocity", "RotVelocity", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
-                            "Position", "Orientation", "Rotation", "Transform", "LocalTransparencyModifier",
-                            "Transparency", "Color", "BrickColor", "Color3uint8", "Reflectance", "CastShadow", "Locked",
-                        ]
-                        .iter()
-                        .map(|n| ustr(n))
-                        .collect();
-                    }
-                    let name_key = ustr("Name");
-                    MOTION.with(|motion| {
-                        for m in list {
-                            match m {
-                                doc::Mark::Prop(r, name) => {
-                                    if let Some(&(model, part)) = npcs.member_of.get(&r) {
-                                        let relevant = if part { !motion.contains(&name) } else { name == name_key };
-                                        if relevant {
-                                            dirty.push(model);
-                                        }
-                                    }
-                                    if matches!(
-                                        name.as_str(),
-                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
-                                    ) {
-                                        let mut cur = r;
-                                        while let Some(i) = self.doc.dom.get_by_ref(cur) {
-                                            if mines.contains(&cur) {
-                                                dirty_players.insert(cur);
-                                                break;
-                                            }
-                                            cur = i.parent();
-                                        }
-                                    }
+            _ => {}
+        }
+        let mut dirty: Vec<Ref> = Vec::new();
+        // The player's character: something put in it (a part welded on, an
+        // accessory) gets carried by its rig too (Rig::refresh_attached).
+        let mut mine_dirty = matches!(marks, doc::Marks::All);
+        match marks {
+            doc::Marks::All => dirty.extend(npcs.by_model.keys().copied()),
+            doc::Marks::Some(list) => {
+                thread_local! {
+                    static MOTION: Vec<rbx_dom_weak::Ustr> = [
+                        "CFrame", "Velocity", "RotVelocity", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
+                        "Position", "Orientation", "Rotation", "Transform", "LocalTransparencyModifier",
+                        "Transparency", "Color", "BrickColor", "Color3uint8", "Reflectance", "CastShadow", "Locked",
+                    ]
+                    .iter()
+                    .map(|n| ustr(n))
+                    .collect();
+                }
+                let name_key = ustr("Name");
+                MOTION.with(|motion| {
+                    for m in list {
+                        match m {
+                            doc::Mark::Prop(r, name) => {
+                                let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
+                                let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                if relevant {
+                                    dirty.push(model);
                                 }
-                                doc::Mark::Tree(r) => {
-                                    if let Some(&(model, _)) = npcs.member_of.get(&r) {
-                                        dirty.push(model);
+                            }
+                            doc::Mark::Tree(r) => {
+                                if let Some(&(model, _)) = npcs.member_of.get(&r) {
+                                    dirty.push(model);
+                                }
+                                // Something new under a model (or moved into one).
+                                let mut cur = r;
+                                while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                    if npcs.by_model.contains_key(&cur) {
+                                        dirty.push(cur);
                                     }
-                                    // Something new under a model (or moved into one).
-                                    let mut cur = r;
-                                    while let Some(i) = self.doc.dom.get_by_ref(cur) {
-                                        if npcs.by_model.contains_key(&cur) {
-                                            dirty.push(cur);
-                                        }
-                                        if mines.contains(&cur) {
-                                            dirty_players.insert(cur);
-                                        }
-                                        cur = i.parent();
+                                    if mine.contains(&cur) {
+                                        mine_dirty = true;
                                     }
+                                    cur = i.parent();
                                 }
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
-            for m in dirty {
-                // (npc_view reads it again; the members map follows there.)
-                if let Some(v) = npcs.by_model.get_mut(&m).and_then(|n| n.view.as_mut()) {
-                    v.stale = true;
+        }
+        if mine_dirty {
+            let mut refresh_char = |ch: &mut Character, physics: &mut PlayPhysics| {
+                if !self.doc.exists(ch.model) {
+                    return;
+                }
+                ch.rig.refresh_attached(&self.doc, ch.model);
+                if !ch.dead {
+                    let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                    let mut changed: Vec<Ref> = Vec::new();
+                    for r in &now {
+                        if !physics.skip.contains(r) {
+                            physics.skip.insert(*r);
+                            ch.carried.insert(*r);
+                            changed.push(*r);
+                        }
+                    }
+                    let gone: Vec<Ref> = ch.carried.iter().copied().filter(|r| !now.contains(r) && !self.doc.is_ancestor(ch.model, *r)).collect();
+                    for r in gone {
+                        ch.carried.remove(&r);
+                        physics.skip.remove(&r);
+                        if self.doc.exists(r) {
+                            changed.push(r);
+                        }
+                    }
+                    if !changed.is_empty() {
+                        physics.refresh(changed);
+                    }
+                }
+            };
+            if let Some(ch) = s.character.as_mut() {
+                refresh_char(ch, &mut s.physics);
+            }
+            for client in s.clients.iter_mut().flatten() {
+                if let Some(ch) = client.character.as_mut() {
+                    refresh_char(ch, &mut s.physics);
                 }
             }
         }
-        if !dirty_players.is_empty() {
-            let count = s.client_count;
-            let prev = s.active_client;
-            for idx in 0..count {
-                s.swap_client(idx);
-                if let Some(ch) = s.character.as_mut().filter(|c| dirty_players.contains(&c.model) && self.doc.exists(c.model)) {
-                    ch.rig.refresh_attached(&self.doc, ch.model);
-                    if !ch.dead {
-                        let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
-                        let mut changed: Vec<Ref> = Vec::new();
-                        for r in &now {
-                            if !s.physics.skip.contains(r) {
-                                s.physics.skip.insert(*r);
-                                ch.carried.insert(*r);
-                                changed.push(*r);
-                            }
-                        }
-                        let gone: Vec<Ref> = ch.carried.iter().copied().filter(|r| !now.contains(r) && !self.doc.is_ancestor(ch.model, *r)).collect();
-                        for r in gone {
-                            ch.carried.remove(&r);
-                            s.physics.skip.remove(&r);
-                            if self.doc.exists(r) {
-                                changed.push(r);
-                            }
-                        }
-                        if !changed.is_empty() {
-                            s.physics.refresh(changed);
-                        }
-                    }
-                }
+        for m in dirty {
+            // (npc_view reads it again; the members map follows there.)
+            if let Some(v) = npcs.by_model.get_mut(&m).and_then(|n| n.view.as_mut()) {
+                v.stale = true;
             }
-            s.swap_client(prev);
         }
     }
 
@@ -812,19 +689,10 @@ impl Game {
     /// anchored Humanoid rigs (everything not driven by dynamic NPC / player
     /// Humanoid physics) so server scripts read animated Part.CFrames as in Studio.
     pub(super) fn server_pose_rigs(&mut self) {
-        // (The server's rigs get no LOD: Roblox's server throttles no
-        // Animator. The view is still wasm32's, `ClientJoints::set_lod`.)
-        let view = self.lod_view();
         let Some(s) = self.play.as_mut() else { return };
-        s.server_joints.set_view(view);
-        s.server_joints.set_lod(rustudio_physics::client_joints::Lod::Off);
-        let mut skip = std::mem::take(&mut s.npcs.skip_scratch);
-        skip.clear();
-        skip.extend(s.npcs.by_model.keys().copied());
-        skip.extend(s.all_player_character_models());
+        let mut skip: rustc_hash::FxHashSet<Ref> = s.npcs.by_model.keys().copied().collect();
+        skip.extend(s.all_character_models());
         s.server_joints.solve_server_rigs(&mut self.doc, &skip);
-        skip.clear();
-        s.npcs.skip_scratch = skip;
     }
 
     /// After the Animator: the colliders follow each character's animated
@@ -832,65 +700,47 @@ impl Game {
     pub(super) fn npc_pose(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let key = rustudio_core::ukey!("Transform");
-        let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
+        let key = ustr("Transform");
         for (model, n) in s.npcs.by_model.iter_mut() {
-            let body = s.physics.humanoid_body_handle(*model);
-            let mut count = 0usize;
-            let mut changed = body.is_none() || n.posed_on != body;
-            if !changed {
-                for j in &n.rig.joints {
-                    if let Some(Variant::CFrame(cf)) = self.doc.dom.get_by_ref(j.motor).and_then(|i| i.properties.get(&key)) {
-                        count += 1;
-                        let xf = Xform::from_cframe(cf);
-                        if n.transforms.get(&j.motor) != Some(&xf) {
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                if !changed && count != n.transforms.len() {
-                    changed = true;
-                }
-            }
-            if !changed {
-                continue;
-            }
-            n.transforms.clear();
+            let mut transforms = rustc_hash::FxHashMap::with_capacity_and_hasher(n.rig.joints.len(), Default::default());
             for j in &n.rig.joints {
                 if let Some(Variant::CFrame(cf)) = self.doc.dom.get_by_ref(j.motor).and_then(|i| i.properties.get(&key)) {
-                    n.transforms.insert(j.motor, Xform::from_cframe(cf));
+                    transforms.insert(j.motor, Xform::from_cframe(cf));
                 }
             }
-            n.rig.solve_into_map(ident, &n.transforms, &mut local);
+            let body = s.physics.humanoid_body_handle(*model);
+            // (Unchanged: set_humanoid_pose would find every collider and
+            // the mass already where they are.)
+            if body.is_some() && n.posed_on == body && transforms == n.transforms {
+                continue;
+            }
+            let local: rustc_hash::FxHashMap<Ref, Xform> = n.rig.solve(ident, &transforms).into_iter().collect();
             let rest = n.rest.get_or_insert_with(|| n.rig.solve(ident, &rustc_hash::FxHashMap::default()).into_iter().collect());
             // (The rest mass once per body.)
             s.physics.set_humanoid_pose_with(*model, &local, (n.posed_on != body || body.is_none()).then_some(&*rest));
             n.posed_on = body;
-            n.transforms_dirty = true;
+            n.transforms = transforms;
         }
-        local.clear();
-        s.npcs.pose_local_scratch = local;
     }
 
     /// After the world steps: each character's pose in both DataModels and
     /// its FloorMaterial.
     pub(super) fn npc_post(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            for npc in s.npcs.by_model.values_mut() {
+                npc.rig.refresh_bone_attachments(&self.doc);
+            }
+        }
         let Some(s) = self.play.as_ref() else { return };
         let fallen_height = s.physics.fallen_height;
         let poses = {
             let _scope = rustudio_core::bench::scope("npc_solve_pose");
             let inputs: Vec<_> = s.npcs.by_model.iter().filter_map(|(&model, npc)| {
-                let (root, _, _) = s.physics.humanoid_root_shown(model)?;
-                let needs_pose = npc.transforms_dirty
-                    || !npc.last_posed_root.is_some_and(|prev| {
-                        prev.pos.abs_diff_eq(root.pos, 1e-5) && prev.rot.abs_diff_eq(root.rot, 1e-6)
-                    });
-                Some((model, root, needs_pose, &npc.rig, &npc.transforms))
+                let (root, _, _) = s.physics.humanoid_root(model)?;
+                Some((model, root, &npc.rig, &npc.transforms))
             }).collect();
-            let solve = |(model, root, needs_pose, rig, transforms): (Ref, Xform, bool, &rig::Rig, &rustc_hash::FxHashMap<Ref, Xform>)| {
-                let pose = needs_pose.then(|| rig.solve(root, transforms));
-                (model, root, pose)
+            let solve = |(model, root, rig, transforms): (Ref, Xform, &rig::Rig, &rustc_hash::FxHashMap<Ref, Xform>)| {
+                (model, root, rig.solve(root, transforms))
             };
             // A rig solve is pure. Batch large crowds across a bounded pool
             // and keep document publication in the original traversal order.
@@ -899,8 +749,6 @@ impl Game {
                 None => inputs.into_iter().map(solve).collect::<Vec<_>>(),
             }
         };
-        let mat_key = rustudio_core::ukey!("Material");
-        let fm_key = rustudio_core::ukey!("FloorMaterial");
         for (model, root_xf, pose) in poses {
             let Some(s) = self.play.as_mut() else { return };
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
@@ -912,23 +760,28 @@ impl Game {
             let humanoid = n.humanoid;
             let floor = match n.floor_part.filter(|_| senses_floor(state) && n.had_floor) {
                 None => mech::MATERIAL_AIR,
-                Some(p) => rustudio_render::scene::enum_u32(self.doc.prop_key(p, mat_key)).unwrap_or(256),
+                Some(p) => rustudio_render::scene::enum_u32(self.doc.prop(p, "Material")).unwrap_or(256),
             };
             let floor_changed = (floor != n.floor_material).then(|| {
                 n.floor_material = floor;
                 floor
             });
-            if let Some(pose) = pose {
-                n.transforms_dirty = false;
-                n.last_posed_root = Some(root_xf);
-                s.write_pose_to_all_clients(&pose);
-                rig::write_pose(&mut self.doc, &pose, None);
-            }
+            s.write_pose_all_clients(&pose);
+            rig::write_pose(&mut self.doc, &pose, None);
             if let Some(m) = floor_changed {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                    inst.properties.insert(fm_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m)));
+                let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
+                let set = self
+                    .with_side(Side::Server, |rt, _, _| {
+                        rt.apply_prop(humanoid, "FloorMaterial", v.clone());
+                        rt.dispatch();
+                    })
+                    .is_some();
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("FloorMaterial"), v);
+                    }
+                    self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
                 }
-                self.doc.mark_prop(humanoid, fm_key);
                 self.record(RepOp::Prop(humanoid, "FloorMaterial".into()));
             }
             // Fell out of the world: Studio destroys what falls past
@@ -1048,65 +901,6 @@ mod tests {
         tick(&mut game, 240);
         assert_eq!(
             game.run_luau(Side::Server, "local l = _G.latch; assert(l.landed >= 1, 'never landed'); assert(l.jumps == 0, 'jumped again on landing: ' .. l.jumps); assert(l.h.Jump == false, 'Jump still set')"),
-            None
-        );
-    }
-
-    #[test]
-    fn npc_death_breaks_joints_and_reports_dead_state() {
-        let mut game = Game::new(None);
-        game.start_play(RunMode::Run, &mut (), false, None);
-        assert!(game.is_playing());
-        let setup = r#"
-            local m = Instance.new("Model")
-            m.Name = "Bandit"
-            local root = Instance.new("Part")
-            root.Name = "HumanoidRootPart"
-            root.Size = Vector3.new(2, 2, 1)
-            root.CFrame = CFrame.new(0, 10, 0)
-            root.Parent = m
-            local head = Instance.new("Part")
-            head.Name = "Head"
-            head.Size = Vector3.new(1, 1, 1)
-            head.CFrame = CFrame.new(0, 12, 0)
-            head.Parent = m
-            local neck = Instance.new("Motor6D")
-            neck.Name = "Neck"
-            neck.Part0 = root
-            neck.Part1 = head
-            neck.Parent = root
-            local h = Instance.new("Humanoid")
-            h.MaxHealth = 50
-            h.Health = 50
-            h.Parent = m
-            m.PrimaryPart = root
-            m.Parent = workspace
-            _G.bandit = { h = h, m = m, root = root, died = 0, dead_state = 0 }
-            h.Died:Connect(function() _G.bandit.died += 1 end)
-            h.StateChanged:Connect(function(_, new)
-                if new == Enum.HumanoidStateType.Dead then _G.bandit.dead_state += 1 end
-            end)
-        "#;
-        assert_eq!(game.run_luau(Side::Server, setup), None);
-        let ctx = egui::Context::default();
-        for _ in 0..3 {
-            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-        }
-        assert_eq!(game.run_luau(Side::Server, "_G.bandit.h:TakeDamage(50)"), None);
-        for _ in 0..3 {
-            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-        }
-        assert_eq!(
-            game.run_luau(
-                Side::Server,
-                r#"
-                    local b = _G.bandit
-                    assert(b.died == 1, 'Died count ' .. b.died)
-                    assert(b.dead_state == 1, 'Dead StateChanged count ' .. b.dead_state)
-                    assert(b.h:GetState() == Enum.HumanoidStateType.Dead, 'state=' .. tostring(b.h:GetState()))
-                    assert(b.root:FindFirstChild("Neck") == nil, 'Motor6D joint should be broken on death')
-                "#
-            ),
             None
         );
     }

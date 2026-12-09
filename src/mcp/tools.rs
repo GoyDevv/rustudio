@@ -48,28 +48,24 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("get_source", Read, false, false,
         "A script's Source, optionally a line range (1-based, inclusive). Lines come back numbered.",
         r#"{"path": PATH, "start_line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1}}"#, ["path"]),
-    tool!("get_bytecode", Read, false, false,
-        "Compiles a script (by `path` in the open place, using its live editor buffer if open, or inline `source`) with Roblox Studio's Luau compiler and returns disassembled Luau bytecode, compiler optimization remarks, annotated CodeGen IR or native x86_64/ARM64 assembly, or raw hex, plus instruction/size stats and O0 optimization delta. Useful for verifying inlining, FASTCALL lowering, closure captures, and `--!native` type specialization.",
-        r#"{"path": PATH,
-            "source": {"type": "string", "description": "Inline Luau source to compile instead of reading a script from the place"},
-            "mode": {"enum": ["bytecode", "remarks", "ir", "asm", "hex"], "description": "Output view (default \"bytecode\")"},
-            "opt_level": {"type": "integer", "minimum": 0, "maximum": 2, "description": "Luau optimization level: 0 none, 1 baseline (Studio edit), 2 full + inlining (default 2)"},
-            "debug_level": {"type": "integer", "minimum": 0, "maximum": 2, "description": "Debug info level: 0 none, 1 lines + names (default), 2 full locals"},
-            "type_info_level": {"type": "integer", "minimum": 0, "maximum": 1, "description": "Type info level: 0 native modules only, 1 all modules (default 1)"},
-            "target": {"enum": ["host", "x64_sysv", "x64_win", "arm64"], "description": "Native CodeGen target for ir/asm modes (default \"host\")"},
-            "include_source": {"type": "boolean", "description": "Interleave source lines (default true)"},
-            "include_remarks": {"type": "boolean", "description": "Include compiler optimization remarks (default true)"},
-            "include_constants": {"type": "boolean", "description": "Include constants table (default false)"},
-            "include_locals": {"type": "boolean", "description": "Include local variable live ranges (default false)"},
-            "include_types": {"type": "boolean", "description": "Include bytecode type annotations (default false)"},
-            "function": {"type": "string", "description": "Optional case-insensitive substring filter on function headers (e.g. \"stepVelocity\") to return only matching functions"},
-            "max_lines": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Maximum output lines returned (default 400)"}}"#, []),
     tool!("grep_scripts", Read, false, false,
         "Searches every script's Source for a substring (case-sensitive); returns path:line: text for each match.",
         r#"{"pattern": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200 matches"}}"#, ["pattern"]),
     tool!("read_output", Read, false, false,
         "The Output panel's lines since a cursor (each line has a `seq`; pass the returned `next` back as `since` to tail). Filter by level and text. The first call without `since` returns the last `limit` lines.",
         r#"{"since": {"type": "integer", "minimum": 0}, "levels": {"type": "array", "items": {"enum": ["print", "info", "warn", "error"]}}, "contains": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Default 200"}}"#, []),
+    tool!("clear_output", Edit, false, false,
+        "Clears all lines in the Output panel.",
+        "{}", []),
+    tool!("get_selection", Read, false, false,
+        "Returns the paths of all currently selected instances in the Explorer / 3D viewport.",
+        "{}", []),
+    tool!("set_selection", Edit, false, false,
+        "Replaces the current Studio selection with the given instance paths (pass an empty array to clear selection).",
+        r#"{"paths": {"type": "array", "items": PATH}}"#, ["paths"]),
+    tool!("get_camera", Read, false, false,
+        "Returns the current editor camera position [x, y, z], yaw/pitch in degrees, and vertical fov.",
+        "{}", []),
     tool!("screenshot", Read, false, false,
         "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
         r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
@@ -85,29 +81,6 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("team_create_status", Read, false, false,
         "The live Team Create session of this window, if any: joining / connected, place and universe, instance count, edits that could not be sent (unsynced) and why, the edits sent in the last 10 s (a disconnect may still drop those), script drafts (path, submitted, conflicting) and script commits waiting for the server. The server doesn't acknowledge plain edits: a rejected one ends the connection, and edits that can't be sent are warned about in the Output (team_create_wait collects them).",
         "{}", []),
-    tool!("capture_profile", Read, false, false,
-        "Records a live MicroProfiler + Luau Script Profiler capture from this window for `seconds` (default 3) and returns the structured JSON report (frame times, lanes, hottest scopes with self/incl ms & source locations, frame spikes with culprits, counters, and top Luau scripts/functions). Works in Edit or Play mode. Pass `save_path` to also write a `.rsprof` (opens in View > MicroProfiler or profile_diff) or `.json` Chrome trace.",
-        r#"{"seconds": {"type": "number", "minimum": 0.2, "maximum": 60, "description": "Duration to record in seconds (default 3)"},
-            "scripts": {"type": "boolean", "description": "Also run the Luau Script Profiler during the capture (default true)"},
-            "exact": {"type": "boolean", "description": "Exact per-function Luau timing instead of sampling (slower; implies scripts, default false)"},
-            "sample_hz": {"type": "integer", "minimum": 50, "maximum": 10000, "description": "Luau Script Profiler sampling frequency in Hz (default 1000)"},
-            "instr": {"type": "boolean", "description": "Also count retired CPU instructions (Linux) / cycles (Windows) per scope (default false)"},
-            "gpu": {"type": "boolean", "description": "Include GPU pass timing (default true)"},
-            "top": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Top scopes / scripts / functions to include (default 25)"},
-            "spikes": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Worst display frames to include with culprits (default 5)"},
-            "save_path": {"type": "string", "description": "Optional absolute path to also save the capture (.rsprof native or .json Chrome trace)"}}"#, []),
-    tool!("profile_diff", Read, false, false,
-        "Compares two saved profiler captures (.rsprof or Chrome trace) and returns frame deltas, verdicts, and the top changed scopes.",
-        r#"{"before": {"type": "string", "description": "Absolute path to the baseline capture file"},
-            "after": {"type": "string", "description": "Absolute path to the new capture file"},
-            "top": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Top changed scopes to include (default 25)"}}"#, ["before", "after"]),
-    tool!("inspect_pixel", Read, false, false,
-        "Inspects one pixel in the 3D viewport and returns every path that produced it: pass-by-pass HDR/sRGB color waterfall (scene, split water/glass, SSAO, WorldGui/FX, ForceField, DoF, Bloom, SunRays, Blur, tonemap, adornments, highlights), per-fragment WGSL shading math and overdraw count, multi-hit 3D world geometry/terrain stack, lighting/shadow/lightgrid/local-light attribution, and 2D GUI layers. Pass normalized `u`/`v` (0..1) or display pixel `x`/`y` (defaults to viewport center).",
-        r#"{"u": {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized horizontal viewport coordinate (0=left, 1=right)"},
-            "v": {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized vertical viewport coordinate (0=top, 1=bottom)"},
-            "x": {"type": "integer", "minimum": 0, "description": "Display texture X pixel coordinate (overrides u when set)"},
-            "y": {"type": "integer", "minimum": 0, "description": "Display texture Y pixel coordinate (overrides v when set)"},
-            "include_shader_probe": {"type": "boolean", "description": "Also capture WGSL @group(3) shading terms and overdraw count when supported (default true)"}}"#, []),
     // ---- edit
     tool!("run_luau", Edit, true, false,
         "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
@@ -183,26 +156,6 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("save_place", Places, true, false,
         "Writes the open place to a file (.rbxl binary or .rbxlx XML by extension). By default a copy: the window keeps its place (a live Team Create session stays live). copy=false makes the file the place's own (as File > Save As), not allowed for live places.",
         r#"{"file": {"type": "string", "description": "Absolute path"}, "copy": {"type": "boolean", "description": "Default true"}}"#, ["file"]),
-    tool!("upload_asset", Places, true, false,
-        "Uploads a local asset file to Roblox using the signed-in account (or a group) and returns its asset_id, content_id (rbxassetid://<id>), optional revision_id, and for Decal/Image uploads the resolved image_asset_id / image_content_id usable directly in ImageLabel.Image / Decal.Texture / SurfaceAppearance. Pass `asset_id` to push a new version of an existing asset (PATCH). Uses chunked multipart upload automatically above 7 MiB and retries HTTP 429/5xx automatically. Supported formats: images (.png, .jpg, .jpeg, .bmp, .tga -> Decal), audio (.mp3, .ogg, .wav, .flac -> Audio), models/animations/meshes (.rbxm, .rbxmx, .fbx, .obj, .gltf, .glb -> Model or Animation).",
-        r#"{"file": {"type": "string", "description": "Absolute path to the local asset file"},
-            "display_name": {"type": "string", "description": "Asset name on Roblox (defaults to the file stem)"},
-            "description": {"type": "string", "description": "Asset description (default empty)"},
-            "asset_type": {"enum": ["Decal", "Image", "Audio", "Model", "Animation"], "description": "Optional Roblox asset type override (inferred from file extension by default; Image maps to Decal)"},
-            "group_id": {"type": "integer", "minimum": 1, "description": "Optional Roblox group ID to upload under when creating a new asset (omit for your personal account)"},
-            "asset_id": {"type": "integer", "minimum": 1, "description": "Optional existing asset ID to update via PATCH instead of creating a new asset"},
-            "expected_price": {"type": "integer", "minimum": 0, "description": "Optional expected Robux price (creationContext.expectedPrice)"},
-            "resolve_image_id": {"type": "boolean", "description": "For Decal/Image uploads, also resolve the underlying Image asset ID (default true)"}}"#, ["file"]),
-    tool!("upload_assets", Places, true, false,
-        "Batch-uploads a folder (`dir`) and/or a list of local asset files (`files`) to Roblox in parallel using a bounded worker pool with shared CSRF and automatic HTTP 429/5xx retry. Returns a manifest mapping every file to its asset_id, content_id, optional revision_id, and resolved image_asset_id / image_content_id (for Decals), plus any per-file errors. Pass `manifest_path` to also write the JSON manifest to disk.",
-        r#"{"dir": {"type": "string", "description": "Optional absolute path to a folder of asset files to upload (unsupported files in the folder are skipped and reported)"},
-            "recursive": {"type": "boolean", "description": "When `dir` is set, also scan subdirectories (default false)"},
-            "files": {"type": "array", "description": "Optional list of absolute file paths or objects {file, display_name?, description?, asset_type?, asset_id?}", "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"file": {"type": "string"}, "display_name": {"type": "string"}, "description": {"type": "string"}, "asset_type": {"enum": ["Decal", "Image", "Audio", "Model", "Animation"]}, "asset_id": {"type": "integer", "minimum": 1}}, "required": ["file"]}]}},
-            "group_id": {"type": "integer", "minimum": 1, "description": "Optional Roblox group ID to upload new assets under (omit for your personal account)"},
-            "expected_price": {"type": "integer", "minimum": 0, "description": "Optional expected Robux price (creationContext.expectedPrice)"},
-            "resolve_image_id": {"type": "boolean", "description": "For Decal/Image uploads, also resolve the underlying Image asset ID (default true)"},
-            "concurrency": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Parallel upload workers (default 12)"},
-            "manifest_path": {"type": "string", "description": "Optional absolute path to also save the resulting JSON manifest"}}"#, []),
     // ---- live
     tool!("team_create_commit_drafts", Live, true, false,
         "Commits live script drafts to the Team Create server (all of them, or the given scripts), as the script tab's Commit button. Reports what was sent; the server confirms commits asynchronously (see team_create_status).",
@@ -215,47 +168,20 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
 ];
 
-/// Tools that require native disk/plugin access are hidden on `wasm32`.
-pub fn available_on_target(name: &str) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        !matches!(
-            name,
-            "file_sync_status"
-                | "file_sync_diff"
-                | "file_sync_attach"
-                | "file_sync_apply"
-                | "file_sync_detach"
-                | "insert_model"
-                | "apply_project"
-                | "load_plugin"
-                | "reload_plugin"
-                | "unload_plugin"
-                | "list_plugins"
-                | "profile_diff"
-                | "send_input"
-                | "open_place"
-                | "save_place"
-                | "upload_asset"
-                | "upload_assets"
-        )
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = name;
-        true
-    }
+pub fn all_tools() -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS
+        .iter()
+        .chain(super::tools_extra::EXTRA_TOOLS.iter())
+        .chain(super::eclipse::TOOLS.iter())
 }
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name && available_on_target(t.name))
+    all_tools().find(|t| t.name == name)
 }
 
 /// The `tools/list` entries.
 pub fn list() -> Vec<J> {
-    TOOLS
-        .iter()
-        .filter(|t| available_on_target(t.name))
+    all_tools()
         .map(|t| {
             let props: J = serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
@@ -283,11 +209,13 @@ mod tests {
     #[test]
     fn every_schema_parses_and_names_are_unique() {
         let list = list();
-        assert_eq!(list.len(), TOOLS.len());
-        let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+        let total = all_tools().count();
+        assert_eq!(list.len(), total);
+        assert!(total >= 500, "expected 500+ MCP tools, got {total}");
+        let mut names: Vec<&str> = all_tools().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), TOOLS.len());
+        assert_eq!(names.len(), total);
         for t in &list {
             let props = t["inputSchema"]["properties"].as_object().unwrap();
             for r in t["inputSchema"]["required"].as_array().into_iter().flatten() {
@@ -295,7 +223,7 @@ mod tests {
             }
         }
         // Read tools never write; live tools are the live group's.
-        assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
+        assert!(all_tools().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
     }
 }

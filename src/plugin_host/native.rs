@@ -80,9 +80,6 @@ pub enum NativePluginRequest {
         save: bool,
     },
     SetWidgetOpen(bool),
-    /// Switches Studio's active transform tool (e.g. Move / Rotate) to stay in
-    /// sync with a native plugin's viewport gizmo mode.
-    SetTool(crate::app::Tool),
     /// Executes Luau source at `security::COMMAND` identity (Edit VM when not
     /// playing, or the currently active Server/Client Play VM during Play).
     RunLuau { code: String },
@@ -111,7 +108,6 @@ pub struct NativeViewportCtx<'a> {
     pub scene: &'a Scene,
     pub doc: &'a mut Document,
     pub is_playing: bool,
-    pub studio_tool: crate::app::Tool,
     pub snap_move: Option<f32>,
     pub snap_rot: Option<f32>,
     pub requests: &'a mut Vec<NativePluginRequest>,
@@ -596,7 +592,5 @@ impl NativePluginHost {
 
 /// Registers Rustudio's default suite of modular native Rust plugins into `host`.
 pub fn register_default_suite(host: &mut NativePluginHost) {
-    host.register_factory(crate::anim_editor::host::plugin_entry());
-    host.register_factory(crate::command_bar::plugin_entry());
     super::builtin_suite::register(host);
 }

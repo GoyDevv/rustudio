@@ -85,10 +85,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Computes a fast deterministic signature for a `skin::Base`'s bone/weight
+/// layout so regenerating auto-skin weights (or sharing one MeshId across two
+/// parts with different SmartBone rigs) never reuses a stale GPU source buffer.
+fn base_source_hash(base: &crate::skin::Base) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, base.positions.len() as u64);
+    mix(&mut h, base.skin.bones.len() as u64);
+    for b in &base.skin.bones {
+        for &byte in b.name.as_bytes() {
+            mix(&mut h, byte as u64);
+        }
+        mix(&mut h, b.pos.x.to_bits() as u64);
+        mix(&mut h, b.pos.y.to_bits() as u64);
+        mix(&mut h, b.pos.z.to_bits() as u64);
+    }
+    let n = base.skin.corner_weights.len();
+    if n > 0 {
+        let step = (n / 16).max(1);
+        let mut i = 0;
+        while i < n {
+            let ws = base.skin.corner_weights[i];
+            let ids = base.skin.corner_bones[i];
+            for k in 0..4 {
+                mix(&mut h, ws[k].to_bits() as u64);
+                mix(&mut h, ids[k] as u64);
+            }
+            i += step;
+        }
+    }
+    h
+}
+
 /// A skinned mesh's corners for the GPU.
 struct Source {
     buf: wgpu::Buffer,
     corners: u32,
+    source_hash: u64,
 }
 
 /// One skinned part's GPU state.
@@ -100,25 +137,23 @@ struct Job {
     corners: u32,
     /// The mesh slot (Renderer::meshes index without built-ins) it writes.
     slot: u32,
-    /// The vertex buffer the bind group writes into (to notice a reslot).
-    vbuf_id: usize,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.palette.destroy();
-        self.params.destroy();
-    }
+    /// Monotonic vertex buffer ID the bind group writes into (to notice a reslot).
+    vbuf_id: u64,
+    /// Signature of the `Source` buffer bound at binding 1.
+    source_hash: u64,
+    /// Last uploaded uniform params (bit-exact) to skip redundant uniform writes.
+    last_params: Option<[[u32; 4]; 5]>,
 }
 
 pub struct SkinGpu {
     /// None without compute shaders (OpenGL < 4.3): skinned parts then draw
     /// their mesh at rest.
     pipeline: Option<wgpu::ComputePipeline>,
-    sources: HashMap<String, Arc<Source>>,
+    sources: HashMap<(String, u64), Arc<Source>>,
     jobs: HashMap<u32, Job>,
     due: Vec<u32>,
+    /// Reusable staging buffer for packed 3x4 palette rows (zero per-frame alloc).
+    scratch_rows: Vec<[f32; 4]>,
     /// Bytes written to the GPU for skinning since the last `take_bytes`.
     pub bytes: u64,
 }
@@ -135,13 +170,9 @@ pub struct Request<'a> {
 }
 
 impl SkinGpu {
-    pub fn is_available(&self) -> bool {
-        self.pipeline.is_some()
-    }
-
     pub fn new(device: &wgpu::Device, compute: bool) -> Self {
         if !compute {
-            return SkinGpu { pipeline: None, sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), bytes: 0 };
+            return SkinGpu { pipeline: None, sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), scratch_rows: Vec::new(), bytes: 0 };
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skinning"),
@@ -155,11 +186,17 @@ impl SkinGpu {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::current(),
         });
-        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), bytes: 0 }
+        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), scratch_rows: Vec::new(), bytes: 0 }
+    }
+
+    pub fn has_due(&self) -> bool {
+        !self.due.is_empty()
     }
 
     fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
-        if let Some(s) = self.sources.get(key) {
+        let source_hash = base_source_hash(base);
+        let cache_key = (key.to_string(), source_hash);
+        if let Some(s) = self.sources.get(&cache_key) {
             return s.clone();
         }
         let n = base.positions.len();
@@ -181,8 +218,11 @@ impl SkinGpu {
         });
         self.bytes += (data.len() * 16) as u64;
         rustudio_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
-        let s = Arc::new(Source { buf, corners: n as u32 });
-        self.sources.insert(key.to_string(), s.clone());
+        let s = Arc::new(Source { buf, corners: n as u32, source_hash });
+        if self.sources.len() > 512 {
+            self.sources.clear();
+        }
+        self.sources.insert(cache_key, s.clone());
         s
     }
 
@@ -194,16 +234,25 @@ impl SkinGpu {
         queue: &wgpu::Queue,
         slot: u32,
         vbuf: &wgpu::Buffer,
+        vbuf_id: u64,
         req: &Request,
     ) {
         let Some(pipeline) = self.pipeline.clone() else { return };
+        if req.base.positions.is_empty() {
+            return;
+        }
         let src = self.source(device, req.key, req.base);
         let bones = req.palette.len().max(1) as u32;
-        let vbuf_id = vbuf as *const wgpu::Buffer as usize;
         let stale = self
             .jobs
             .get(&slot)
-            .is_none_or(|j| j.bones != bones || j.corners != src.corners || j.vbuf_id != vbuf_id || j.slot != slot);
+            .is_none_or(|j| {
+                j.bones != bones
+                    || j.corners != src.corners
+                    || j.vbuf_id != vbuf_id
+                    || j.slot != slot
+                    || j.source_hash != src.source_hash
+            });
         if stale {
             let palette = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skin palette"),
@@ -227,24 +276,21 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, source_hash: src.source_hash, last_params: None });
         }
-        let job = &self.jobs[&slot];
-        let rows: Vec<[f32; 4]> = req
-            .palette
-            .iter()
-            .flat_map(|x| {
-                let r = x.rot.transpose(); // columns of the transpose = rows
-                [
-                    [r.x_axis.x, r.x_axis.y, r.x_axis.z, x.pos.x],
-                    [r.y_axis.x, r.y_axis.y, r.y_axis.z, x.pos.y],
-                    [r.z_axis.x, r.z_axis.y, r.z_axis.z, x.pos.z],
-                ]
-            })
-            .collect();
-        if !rows.is_empty() {
-            queue.write_buffer(&job.palette, 0, bytemuck::cast_slice(&rows));
-            self.bytes += (rows.len() * 16) as u64;
+        self.scratch_rows.clear();
+        self.scratch_rows.reserve(req.palette.len() * 3);
+        for x in req.palette {
+            let r = x.rot.transpose(); // columns of the transpose = rows
+            self.scratch_rows.push([r.x_axis.x, r.x_axis.y, r.x_axis.z, x.pos.x]);
+            self.scratch_rows.push([r.y_axis.x, r.y_axis.y, r.y_axis.z, x.pos.y]);
+            self.scratch_rows.push([r.z_axis.x, r.z_axis.y, r.z_axis.z, x.pos.z]);
+        }
+        let job = self.jobs.get_mut(&slot).expect("skin job");
+        let mut uploaded = 0u64;
+        if !self.scratch_rows.is_empty() {
+            queue.write_buffer(&job.palette, 0, bytemuck::cast_slice(&self.scratch_rows));
+            uploaded += (self.scratch_rows.len() * 16) as u64;
         }
         let to_part = req.base.extent * req.scale;
         let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
@@ -257,9 +303,14 @@ impl SkinGpu {
             [f32::from_bits(src.corners), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
             [o.x, o.y, o.z, 0.0],
         ];
-        queue.write_buffer(&job.params, 0, bytemuck::cast_slice(&params));
-        self.bytes += 80;
-        rustudio_core::bench::add("skin_upload_bytes", 0.0, rows.len() as u64 * 16 + 80);
+        let params_bits: [[u32; 4]; 5] = params.map(|row| row.map(f32::to_bits));
+        if job.last_params != Some(params_bits) {
+            queue.write_buffer(&job.params, 0, bytemuck::cast_slice(&params));
+            job.last_params = Some(params_bits);
+            uploaded += 80;
+        }
+        self.bytes += uploaded;
+        rustudio_core::bench::add("skin_upload_bytes", 0.0, uploaded);
         if !self.due.contains(&slot) {
             self.due.push(slot);
         }
@@ -279,8 +330,7 @@ impl SkinGpu {
         self.due.retain(|s| *s != slot);
     }
 
-    /// Drops all cached source buffers and per-slot skinning jobs (keeping the
-    /// compiled compute pipeline) when switching places.
+    /// Releases all cached GPU skinning source buffers and per-part jobs (e.g. on place switch).
     pub fn clear(&mut self) {
         self.sources.clear();
         self.jobs.clear();

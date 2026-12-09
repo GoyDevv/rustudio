@@ -5,35 +5,24 @@
 //! UI thread only asks (`get`) and uploads a few decoded images a frame.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
-#[cfg(target_arch = "wasm32")]
-use std::sync::Arc;
-use rustudio_core::time::{Duration, Instant};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(not(target_arch = "wasm32"))]
 use super::api::{self, Http};
-#[cfg(target_arch = "wasm32")]
-use super::api::{self, WebHttp};
 use super::model;
 
 pub const SIZE: u32 = 150;
 /// Textures kept in memory.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "android")]
+const MEM_CAP: usize = 120;
+#[cfg(not(target_os = "android"))]
 const MEM_CAP: usize = 600;
-#[cfg(target_arch = "wasm32")]
-const MEM_CAP: usize = 300;
 /// Decoded images turned into textures per frame (keeps frames smooth).
 const UPLOADS_PER_FRAME: usize = 10;
-#[cfg(not(target_arch = "wasm32"))]
 const DISK_TTL: Duration = Duration::from_secs(24 * 3600);
 const BATCH: usize = 30;
-#[cfg(not(target_arch = "wasm32"))]
 const WORKERS: usize = 3;
 
 #[derive(Clone)]
@@ -51,7 +40,6 @@ struct Decoded {
     pending: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Queue {
     want: VecDeque<(u64, u32)>,
@@ -61,21 +49,13 @@ struct Queue {
 pub struct Thumbs {
     mem: HashMap<(u64, u32), (Thumb, u64)>,
     tick: u64,
-    #[cfg(not(target_arch = "wasm32"))]
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    #[cfg(target_arch = "wasm32")]
-    want: VecDeque<(u64, u32)>,
     rx: Receiver<Decoded>,
     tx: Sender<Decoded>,
-    #[cfg(not(target_arch = "wasm32"))]
     http: Arc<Mutex<Arc<dyn Http>>>,
-    #[cfg(target_arch = "wasm32")]
-    http: Arc<WebHttp>,
-    #[cfg(not(target_arch = "wasm32"))]
     started: bool,
     retry: Vec<(Instant, u64, u32)>,
     inflight: HashSet<(u64, u32)>,
-    #[cfg(not(target_arch = "wasm32"))]
     dir: PathBuf,
     /// Decoded but not yet uploaded (spread over frames).
     ready: VecDeque<Decoded>,
@@ -90,21 +70,13 @@ impl Default for Thumbs {
         Thumbs {
             mem: HashMap::new(),
             tick: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-            #[cfg(target_arch = "wasm32")]
-            want: VecDeque::new(),
             rx,
             tx,
-            #[cfg(not(target_arch = "wasm32"))]
             http: Arc::new(Mutex::new(Arc::new(api::AnonHttp))),
-            #[cfg(target_arch = "wasm32")]
-            http: Arc::new(WebHttp::anon()),
-            #[cfg(not(target_arch = "wasm32"))]
             started: false,
             retry: Vec::new(),
             inflight: HashSet::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             dir: rustudio_core::paths::cache().join("rustudio").join("toolbox-thumbs"),
             ready: VecDeque::new(),
             uploaded_last_frame: 0,
@@ -113,7 +85,15 @@ impl Default for Thumbs {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+impl Thumbs {
+    /// Drops cached GPU thumbnail textures from RAM (disk cache stays intact).
+    pub fn clear_mem(&mut self) {
+        self.mem.clear();
+        self.mem.shrink_to_fit();
+        self.ready.clear();
+    }
+}
+
 impl Drop for Thumbs {
     fn drop(&mut self) {
         if let Ok(mut q) = self.queue.0.lock() {
@@ -124,19 +104,12 @@ impl Drop for Thumbs {
 }
 
 impl Thumbs {
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_http(&mut self, h: Arc<dyn Http>) {
         if let Ok(mut g) = self.http.lock() {
             *g = h;
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn set_http(&mut self, h: Arc<WebHttp>) {
-        self.http = h;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self) {
         if self.started {
             return;
@@ -160,23 +133,14 @@ impl Thumbs {
             *used = tick;
             return t.clone();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.start();
-            self.mem.insert((id, size), (Thumb::Loading, tick));
-            self.inflight.insert((id, size));
-            let (lock, cv) = &*self.queue;
-            if let Ok(mut q) = lock.lock() {
-                q.want.push_back((id, size));
-            }
-            cv.notify_one();
+        self.start();
+        self.mem.insert((id, size), (Thumb::Loading, tick));
+        self.inflight.insert((id, size));
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.want.push_back((id, size));
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.mem.insert((id, size), (Thumb::Loading, tick));
-            self.inflight.insert((id, size));
-            self.want.push_back((id, size));
-        }
+        cv.notify_one();
         Thumb::Loading
     }
 
@@ -220,27 +184,15 @@ impl Thumbs {
         let due: Vec<(u64, u32)> = self.retry.iter().filter(|r| r.0 <= now).map(|r| (r.1, r.2)).collect();
         if !due.is_empty() {
             self.retry.retain(|r| r.0 > now);
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let (lock, cv) = &*self.queue;
-                if let Ok(mut q) = lock.lock() {
-                    for d in due {
-                        self.inflight.insert(d);
-                        q.want.push_back(d);
-                    }
-                }
-                cv.notify_all();
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
+            let (lock, cv) = &*self.queue;
+            if let Ok(mut q) = lock.lock() {
                 for d in due {
                     self.inflight.insert(d);
-                    self.want.push_back(d);
+                    q.want.push_back(d);
                 }
             }
+            cv.notify_all();
         }
-        #[cfg(target_arch = "wasm32")]
-        self.flush_web_batches(ctx);
         if self.mem.len() > MEM_CAP {
             let mut by_age: Vec<((u64, u32), u64)> = self.mem.iter().map(|(k, v)| (*k, v.1)).collect();
             by_age.sort_by_key(|e| e.1);
@@ -252,69 +204,8 @@ impl Thumbs {
         }
         !self.ready.is_empty() || !self.inflight.is_empty() || !self.retry.is_empty()
     }
-
-    #[cfg(target_arch = "wasm32")]
-    fn flush_web_batches(&mut self, ctx: &egui::Context) {
-        while !self.want.is_empty() {
-            let size = self.want.front().map(|w| w.1).unwrap_or(SIZE);
-            let mut ids = Vec::new();
-            let mut rest = VecDeque::new();
-            while let Some(w) = self.want.pop_front() {
-                if w.1 == size && ids.len() < BATCH {
-                    ids.push(w.0);
-                } else {
-                    rest.push_back(w);
-                }
-            }
-            self.want = rest;
-            if ids.is_empty() {
-                break;
-            }
-            let h = self.http.clone();
-            let tx = self.tx.clone();
-            let ctx = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let never = std::sync::atomic::AtomicBool::new(false);
-                let listed = api::get_bytes_async(&h, &api::thumbnails_url(&ids, size), false, &never)
-                    .await
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .map(|v| model::parse_thumbnails(&v))
-                    .unwrap_or_default();
-                for id in ids {
-                    let row = listed.iter().find(|r| r.0 == id);
-                    match row {
-                        Some((_, state, Some(url))) if state == "Completed" => {
-                            let h = h.clone();
-                            let tx = tx.clone();
-                            let ctx = ctx.clone();
-                            let url = url.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let never = std::sync::atomic::AtomicBool::new(false);
-                                let image = api::get_bytes_async(&h, &url, false, &never)
-                                    .await
-                                    .ok()
-                                    .and_then(|b| decode(&b));
-                                let _ = tx.send(Decoded { id, size, image, pending: false });
-                                ctx.request_repaint();
-                            });
-                        }
-                        Some((_, state, _)) if state == "Pending" => {
-                            let _ = tx.send(Decoded { id, size, image: None, pending: true });
-                            ctx.request_repaint();
-                        }
-                        _ => {
-                            let _ = tx.send(Decoded { id, size, image: None, pending: false });
-                            ctx.request_repaint();
-                        }
-                    }
-                }
-            });
-        }
-    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn disk_path(dir: &std::path::Path, id: u64, size: u32) -> PathBuf {
     dir.join(format!("{id}_{size}.png"))
 }
@@ -328,7 +219,6 @@ fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw()))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn worker(q: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<Decoded>, http: Arc<Mutex<Arc<dyn Http>>>, dir: PathBuf) {
     loop {
         // A batch of the same size.

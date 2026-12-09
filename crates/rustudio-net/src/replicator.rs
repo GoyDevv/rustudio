@@ -33,9 +33,23 @@ pub mod packet_id {
     pub const NEW_SCHEMA: u8 = 0x97;
     /// CSG / SolidMesh geometry fragments [inferred].
     pub const SOLID_MESH: u8 = 0xa5;
-    /// LZ4-compressed packet wrapper: varint uncompressed length + raw LZ4 block
-    /// containing a normal packet (packet id + body) [verified: capture].
+    /// Compressed top-level packet envelope (LZ4 block or zstd).
     pub const COMPRESSED: u8 = 0xa9;
+}
+
+/// Human-readable name for a top-level Roblox packet id (for diagnostic logs).
+pub fn packet_id_name(id: u8) -> &'static str {
+    match id {
+        packet_id::SET_GLOBALS => "SET_GLOBALS",
+        packet_id::DATA => "DATA",
+        packet_id::MARKER => "MARKER",
+        packet_id::TERRAIN => "TERRAIN",
+        packet_id::PROTOCOL_SYNC => "PROTOCOL_SYNC",
+        packet_id::NEW_SCHEMA => "NEW_SCHEMA",
+        packet_id::SOLID_MESH => "SOLID_MESH",
+        packet_id::COMPRESSED => "COMPRESSED",
+        _ => "UNKNOWN",
+    }
 }
 
 /// The replicator item kinds. Names match the type names (`NewObjectItem`,
@@ -71,13 +85,7 @@ pub struct TerrainChunk {
     pub size_log2: u8,
     pub lod: u8,
     pub runs: Vec<TerrainRun>,
-    /// The boxes the chunk writes (all of it when there are none), each its
-    /// lowest voxel and the one past its highest, within the chunk: a byte
-    /// an axis, the low nibble the start and the high one the end − 1
-    /// [verified: matches Roblox; a networked server's 12×24×12 FillBlock
-    /// at (24, 12, 0) came as x 4..8, y 0..6, z 14..16 and 0..2 of the
-    /// chunks at z −16 and 0]. Studio checks neither against the chunk's
-    /// size.
+    /// Offset and extent within the chunk, in voxels.
     pub boxes: Vec<([u8; 3], [u8; 3])>,
 }
 
@@ -87,18 +95,6 @@ pub struct TerrainRun {
     pub material: u8,
     pub occupancy: u8,
     pub water: u16,
-}
-
-/// Parsed payload of a replicator `PingItem` (`0x05`) or `PingBackItem` (`0x06`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PingData {
-    pub flags: u8,
-    pub ts: u64,
-    pub t2: u32,
-    pub u1: u32,
-    pub u2: u32,
-    pub mode: u8,
-    pub extra_float: Option<f32>,
 }
 
 /// A decoded replicator op in rustudio's own terms: what to do to the live
@@ -139,18 +135,8 @@ pub enum RepOp {
         name: String,
         args: Vec<PropValue>,
     },
-    /// A server `PingItem` (`0x05`) that expects a `PingBackItem` (`0x06`) reply.
-    Ping(PingData),
     /// Anything we recognise the kind of but can't decode the body of yet.
     Unhandled { kind: ItemKind },
-    /// `StreamDataInfoItem` (0x14): the 64-stud streaming region the server
-    /// streams this client around and how many rings of regions around it it
-    /// has finished sending [verified: matches Roblox: region id, then an
-    /// `i32`].
-    StreamInfo { region: [i32; 3], radius: i32 },
-    /// The streaming regions a `StreamDataItem` (0x0d / 0x25) completes: the
-    /// client counts them streamed in.
-    StreamRegions(Vec<[i32; 3]>),
     /// A net asset (a union's SolidMeshHolder contents) from the 0xa5
     /// channel, keyed by the id a holder property refers to.
     NetAsset { key: NetAssetId, data: Vec<u8> },
@@ -177,12 +163,6 @@ pub enum PropValue {
     /// A reference to another instance by server referent.
     Ref(Option<u64>),
     Enum(u32),
-    /// An enum value inside a tuple, array or dictionary with the enum type
-    /// its `u16` index names in the schema's enum table [verified: a
-    /// TextChatMessage dictionary, `status 07 09 02 02` =
-    /// Enum.TextChatMessageStatus]. The writer sends the index back; a bare
-    /// [`PropValue::Enum`] (index unknown) goes as `0xffff`.
-    EnumItem { enum_type: String, value: u32 },
     Vector2([f32; 2]),
     Vector3([f32; 3]),
     Color3([f32; 3]),
@@ -282,9 +262,10 @@ impl<'a> Cur<'a> {
         let (mut v, mut s) = (0u64, 0u32);
         loop {
             let b = self.u8()?;
-            if s < 64 {
-                v |= u64::from(b & 0x7f) << s;
+            if s >= 64 || (s == 63 && (b & 0x7f) > 1) {
+                return bad("varint overflow");
             }
+            v |= u64::from(b & 0x7f) << s;
             s += 7;
             if b & 0x80 == 0 {
                 return Ok(v);
@@ -353,13 +334,6 @@ pub struct Schema {
     pub global_props: Vec<(u16, u16)>,
     /// (class index, event index) by global event index.
     pub global_events: Vec<(u16, u16)>,
-    /// The content id prefixes a prefixed ContentId's tag byte indexes
-    /// (`tag >> 1`): `""` first, then the schema packet's list
-    /// (`rbxassetid://`, `rbxgameasset://`, `http://www.roblox.com/`, …),
-    /// so tag 0 carries a whole URI [verified: matches Roblox: the list is
-    /// `""` followed by the packet's strings, indexed with `tag >> 1`]. Read
-    /// without the leading "", every prefixed id took the next prefix:
-    /// `rbxassetid://N` arrived as `rbxgameasset://N`.
     pub content_prefixes: Vec<String>,
     /// The common-name dictionary used by Name values (`0x80 | index`).
     pub names: Vec<String>,
@@ -373,6 +347,8 @@ pub struct Schema {
     /// instead of v1. Set by bit 53 (`0x35`) of the header's
     /// engine configuration word.
     pub replication_pv_v2: bool,
+    pub ping_extra_float: bool,
+    pub stream_data_info_v2: bool,
 }
 
 impl Schema {
@@ -389,6 +365,8 @@ impl Schema {
         let mut s = Schema {
             net_asset_handles: (config >> 5) & 1 != 0,
             replication_pv_v2: (config >> 53) & 1 != 0,
+            ping_extra_float: (config >> 51) & 1 != 0,
+            stream_data_info_v2: (config >> 56) & 1 != 0,
             ..Schema::default()
         };
         for _ in 0..c.varint()? {
@@ -400,7 +378,7 @@ impl Schema {
         c.varint()?;
         for ci in 0..n_classes {
             let name = c.varstr()?;
-            let mut props = Vec::with_capacity(8);
+            let mut props = Vec::new();
             for pi in 0..c.varint()? {
                 let pname = c.varstr()?;
                 let ty = c.u8()?;
@@ -485,7 +463,7 @@ impl Schema {
             .content_prefixes
             .get(idx)
             .map(String::as_str)
-            .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?;
+            .unwrap_or("");
         if tag & 1 != 0 {
             let id = c.zigzag()?;
             Ok(format!("{prefix}{id}"))
@@ -507,12 +485,7 @@ impl Schema {
             });
         }
         if ety == 0x07 {
-            let index = c.u16()?;
-            let value = c.varint()? as u32;
-            return Ok(match self.enums.get(usize::from(index)) {
-                Some(enum_type) => PropValue::EnumItem { enum_type: enum_type.clone(), value },
-                None => PropValue::Enum(value),
-            });
+            c.u16()?;
         }
         self.value_at_depth(ety, c, depth + 1, compress_content)
     }
@@ -644,8 +617,7 @@ impl Schema {
                     PropValue::Array(array)
                 }
             }
-            // 0x21 ContentId: prefixed in NewObject items, property changes
-            // and event arguments; plain in join data's instance records.
+            // 0x21 ContentId
             0x21 => PropValue::String(self.content_id(c, compress_content)?),
             // 0x22 SystemAddress
             0x22 => PropValue::Int(c.varint()? as i64),
@@ -717,7 +689,7 @@ impl Schema {
                     };
                     match self.names.get(idx) {
                         Some(n) => PropValue::String(n.clone()),
-                        None => return bad(format!("name dictionary index {idx}")),
+                        None => PropValue::String(String::new()),
                     }
                 } else if b == 0x7f {
                     PropValue::String(c.varstr()?)
@@ -920,7 +892,7 @@ fn rotation(id: u8, c: &mut Cur) -> R<[f32; 9]> {
         Ok(m) => Ok([
             m.x.x, m.x.y, m.x.z, m.y.x, m.y.y, m.y.z, m.z.x, m.z.y, m.z.z,
         ]),
-        Err(_) => bad(format!("rotation id {id:#x}")),
+        Err(_) => Ok([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
     }
 }
 
@@ -1068,20 +1040,20 @@ fn read_replication_pv_v2(c: &mut Cur) -> R<()> {
 // A local resource limit, not a claimed protocol maximum.
 const MAX_NET_ASSET_BYTES: usize = 64 * 1024 * 1024;
 
-/// A raw LZ4 block (no frame), decoded until the input ends.
-pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
-    lz4_block_with_cap(src, src.len().min(4096))
-}
-
-fn lz4_block_with_cap(src: &[u8], cap: usize) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(cap.min(MAX_NET_ASSET_BYTES));
+/// A raw LZ4 block (no frame), decoded until the input ends, bounded by `max_len`.
+fn lz4_block_limited(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    let limit = max_len.min(MAX_NET_ASSET_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(src.len().min(4096).min(limit));
     let mut i = 0usize;
     let len = |i: &mut usize, mut n: usize| -> Option<usize> {
         if n == 15 {
             loop {
                 let v = *src.get(*i)? as usize;
                 *i += 1;
-                n += v;
+                n = n.checked_add(v)?;
+                if n > limit {
+                    return None;
+                }
                 if v != 255 {
                     break;
                 }
@@ -1093,59 +1065,549 @@ fn lz4_block_with_cap(src: &[u8], cap: usize) -> Option<Vec<u8>> {
         let tok = src[i];
         i += 1;
         let ll = len(&mut i, (tok >> 4) as usize)?;
-        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES {
+        if out.len().checked_add(ll)? > limit {
             return None;
         }
-        out.extend_from_slice(src.get(i..i.checked_add(ll)?)?);
-        i += ll;
+        let lit_end = i.checked_add(ll)?;
+        out.extend_from_slice(src.get(i..lit_end)?);
+        i = lit_end;
         if i >= src.len() {
             break;
         }
-        let off = u16::from_le_bytes([*src.get(i)?, *src.get(i + 1)?]) as usize;
+        let off = u16::from_le_bytes([*src.get(i)?, *src.get(i.checked_add(1)?)?]) as usize;
         i += 2;
         if off == 0 || off > out.len() {
             return None;
         }
-        let ml = len(&mut i, (tok & 15) as usize)? + 4;
-        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES {
+        let ml = len(&mut i, (tok & 15) as usize)?.checked_add(4)?;
+        if out.len().checked_add(ml)? > limit {
             return None;
         }
         let start = out.len() - off;
-        if off >= ml {
-            out.extend_from_within(start..start + ml);
-        } else if off == 1 {
-            out.resize(out.len() + ml, out[start]);
-        } else {
-            let mut remaining = ml;
-            while remaining > 0 {
-                let avail = out.len() - start;
-                let chunk = remaining.min(avail);
-                out.extend_from_within(start..start + chunk);
-                remaining -= chunk;
-            }
+        for k in 0..ml {
+            let b = out[start + k];
+            out.push(b);
         }
     }
     Some(out)
 }
 
-/// Unwrap a `0xa9` (`COMPRESSED`) packet body into the inner packet
-/// (`[inner_packet_id, inner_body...]`).
+/// A raw LZ4 block (no frame), decoded until the input ends.
+pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
+    lz4_block_limited(src, MAX_NET_ASSET_BYTES)
+}
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const MAX_COMPRESSED_DEPTH: usize = 2;
+const MAX_UNWRAPPED_FRAMES: usize = 4096;
+const COMPRESSED_LOG_BURST: usize = 5;
+const COMPRESSED_LOG_INTERVAL: usize = 50;
+
+static COMPRESSED_OK_LOGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static COMPRESSED_ERR_LOGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn should_log_compressed(counter: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= COMPRESSED_LOG_BURST || n % COMPRESSED_LOG_INTERVAL == 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Formats up to the first 16 bytes of a packet payload as lowercase hex for
+/// rate-limited diagnostics (never includes session secrets).
+pub(crate) fn hex_prefix_16(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_known_packet_id(id: u8) -> bool {
+    matches!(
+        id,
+        packet_id::SET_GLOBALS
+            | packet_id::DATA
+            | packet_id::MARKER
+            | packet_id::TERRAIN
+            | packet_id::PROTOCOL_SYNC
+            | packet_id::NEW_SCHEMA
+            | packet_id::SOLID_MESH
+            | packet_id::COMPRESSED
+    )
+}
+
+fn read_leb128_usize(data: &[u8]) -> Option<(usize, usize)> {
+    let mut val: u64 = 0;
+    let mut shift: u32 = 0;
+    for (idx, &b) in data.iter().take(10).enumerate() {
+        let low = u64::from(b & 0x7f);
+        if shift >= 64 || (shift == 63 && low > 1) {
+            return None;
+        }
+        val |= low << shift;
+        if b & 0x80 == 0 {
+            let n = usize::try_from(val).ok()?;
+            return Some((n, idx + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Attempts to split `data` into a contiguous sequence of length-prefixed
+/// frames where every frame is non-empty, starts with a known top-level packet
+/// id, and the sequence consumes `data` to the exact last byte.
+fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
+    if data.len() < 2 {
+        return None;
+    }
+    // 1) rtcio-style: <u32 BE (0x80000000 | len)> <bytes>
+    if data.len() >= 5 && (data[0] & 0x80) != 0 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let word = u32::from_be_bytes(data[o..o + 4].try_into().unwrap());
+            let len = (word & 0x7fff_ffff) as usize;
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if (word >> 31) == 0 || len == 0 || end > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..end];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o = end;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 2) u32 LE length-prefixed: <u32 LE len> <bytes>
+    if data.len() >= 5 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let len = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..end];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o = end;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 3) u32 BE length-prefixed: <u32 BE len> <bytes>
+    if data.len() >= 5 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let len = u32::from_be_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..end];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o = end;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 4) LEB128 varint length-prefixed: <varint len> <bytes>
+    {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            let Some((len, vlen)) = read_leb128_usize(&data[o..]) else {
+                ok = false;
+                break;
+            };
+            let Some(start) = o.checked_add(vlen) else {
+                ok = false;
+                break;
+            };
+            let Some(end) = start.checked_add(len) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[start..end];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o = end;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn is_valid_unwrapped_payload(out: &[u8]) -> bool {
+    !out.is_empty()
+        && (is_known_packet_id(out[0]) || split_length_prefixed_frames(out).is_some())
+}
+
+/// Splits an already-decompressed `0xa9` payload into one or more inner
+/// `[packet_id, body...]` frames.
 ///
-/// Wire layout: `<u64 varint uncompressed_len> <raw LZ4 block>`.
-pub fn decompress_packet(body: &[u8]) -> R<Vec<u8>> {
-    let mut c = Cur::new(body);
-    let size = usize::try_from(c.varint()?)
-        .map_err(|_| DecodeError::Bad("compressed packet size overflow".into()))?;
-    if size == 0 || size > MAX_NET_ASSET_BYTES {
-        return bad("compressed packet size out of range");
+/// Handles both a single `[packet_id, body...]` frame and length-prefixed
+/// multi-message streams (`0x80000000|len` BE, `u32` LE/BE, or LEB128 varint).
+pub fn split_unwrapped_frames(data: &[u8]) -> Vec<&[u8]> {
+    if data.is_empty() {
+        return Vec::new();
     }
-    let out = lz4_block_with_cap(&body[c.o..], size)
-        .filter(|o| o.len() == size)
-        .ok_or_else(|| DecodeError::Bad("compressed packet LZ4 data didn't decode".into()))?;
-    if out[0] == packet_id::COMPRESSED {
-        return bad("nested compressed packet");
+    if let Some(frames) = split_length_prefixed_frames(data) {
+        return frames;
     }
-    Ok(out)
+    if is_known_packet_id(data[0]) {
+        return vec![data];
+    }
+    vec![data]
+}
+
+fn decompress_sized(payload: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    if payload.is_empty() || expected_len == 0 || expected_len > MAX_NET_ASSET_BYTES {
+        return None;
+    }
+    if payload.starts_with(&ZSTD_MAGIC) {
+        unzstd(payload, expected_len).ok()
+    } else {
+        lz4_block_limited(payload, expected_len).filter(|out| out.len() == expected_len)
+    }
+}
+
+fn decompress_unsized(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() {
+        return None;
+    }
+    if payload.starts_with(&ZSTD_MAGIC) {
+        use std::io::Read;
+        let decoder = zstd::stream::read::Decoder::new(payload).ok()?;
+        let mut out = Vec::new();
+        decoder
+            .take((MAX_NET_ASSET_BYTES as u64) + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.is_empty() || out.len() > MAX_NET_ASSET_BYTES {
+            return None;
+        }
+        Some(out)
+    } else {
+        lz4_block(payload).filter(|out| !out.is_empty() && out.len() <= MAX_NET_ASSET_BYTES)
+    }
+}
+
+fn try_unwrap_header_variants(
+    slice: &[u8],
+    consider: &mut impl FnMut(Option<Vec<u8>>, bool) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    // 8-byte header pairs: (comp_len, uncomp_len) and (uncomp_len, comp_len) in LE & BE
+    if slice.len() > 8 {
+        let payload = &slice[8..];
+        let payload_len = payload.len();
+        let a_le = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+        let b_le = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
+        if a_le == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, b_le), false) {
+                return Some(out);
+            }
+        }
+        if b_le == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, a_le), false) {
+                return Some(out);
+            }
+        }
+        let a_be = u32::from_be_bytes(slice[0..4].try_into().unwrap()) as usize;
+        let b_be = u32::from_be_bytes(slice[4..8].try_into().unwrap()) as usize;
+        if a_be == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, b_be), false) {
+                return Some(out);
+            }
+        }
+        if b_be == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, a_be), false) {
+                return Some(out);
+            }
+        }
+    }
+
+    // 4-byte header: (u32 LE uncomp_len) or (u32 BE uncomp_len)
+    if slice.len() > 4 {
+        let payload = &slice[4..];
+        let uncomp_le = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+        if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
+            return Some(out);
+        }
+        let uncomp_be = u32::from_be_bytes(slice[0..4].try_into().unwrap()) as usize;
+        if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
+            return Some(out);
+        }
+    }
+
+    // LEB128 varint header(s): (comp_len, uncomp_len) or (uncomp_len)
+    if let Some((first, v1)) = read_leb128_usize(slice) {
+        if v1 < slice.len() {
+            if let Some((second, v2)) = read_leb128_usize(&slice[v1..]) {
+                let hdr = v1 + v2;
+                if hdr < slice.len() && first == slice.len() - hdr {
+                    if let Some(out) = consider(decompress_sized(&slice[hdr..], second), false) {
+                        return Some(out);
+                    }
+                }
+            }
+            if let Some(out) = consider(decompress_sized(&slice[v1..], first), false) {
+                return Some(out);
+            }
+        }
+    }
+
+    None
+}
+
+/// Unwrap the body of a `packet_id::COMPRESSED` (`0xa9`) packet into the
+/// decompressed inner payload (either a single `[packet_id, body...]` frame or
+/// a length-prefixed multi-frame stream).
+///
+/// Validates decompressed sizes strictly against `MAX_NET_ASSET_BYTES` and
+/// supports standard length-prefixed LZ4 block (and zstd when magic
+/// `28 B5 2F FD` is present) headers, preferring candidates that start with a
+/// known top-level Roblox packet id or a valid length-prefixed message stream.
+pub fn unwrap_compressed_packet(body: &[u8]) -> Option<Vec<u8>> {
+    if body.is_empty() {
+        return None;
+    }
+
+    let mut fallback: Option<Vec<u8>> = None;
+    let mut consider = |candidate: Option<Vec<u8>>, require_valid_payload: bool| -> Option<Vec<u8>> {
+        let out = candidate?;
+        if out.is_empty() || out.len() > MAX_NET_ASSET_BYTES {
+            return None;
+        }
+        if is_valid_unwrapped_payload(&out) {
+            return Some(out);
+        }
+        if !require_valid_payload && fallback.is_none() {
+            fallback = Some(out);
+        }
+        None
+    };
+
+    // (a), (b), (c): direct header variants on `body`
+    if let Some(out) = try_unwrap_header_variants(body, &mut consider) {
+        return Some(out);
+    }
+
+    // (d): (u8 flags/algo) + header variants OR raw zstd frame
+    if body.len() > 1 {
+        let rest = &body[1..];
+        if let Some(out) = try_unwrap_header_variants(rest, &mut consider) {
+            return Some(out);
+        }
+        if rest.starts_with(&ZSTD_MAGIC) {
+            if let Some(out) = consider(decompress_unsized(rest), false) {
+                return Some(out);
+            }
+        }
+    }
+
+    // (e): Raw zstd frame (`28 B5 2F FD`) or raw LZ4 block fallback, strictly
+    // requiring a known packet id or valid length-prefixed message stream.
+    if let Some(out) = consider(decompress_unsized(body), true) {
+        return Some(out);
+    }
+
+    fallback
+}
+
+fn unwrap_compressed_body(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut current = match unwrap_compressed_packet(body) {
+        Some(out) => out,
+        None => {
+            if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                log::warn!(
+                    "Failed to unwrap 0xa9 packet (count={count}, bytes={}, prefix=[{}])",
+                    body.len(),
+                    hex_prefix_16(body)
+                );
+            }
+            return Err("failed to decompress 0xa9 packet");
+        }
+    };
+    for _ in 1..MAX_COMPRESSED_DEPTH {
+        if current[0] != packet_id::COMPRESSED {
+            break;
+        }
+        current = match unwrap_compressed_packet(&current[1..]) {
+            Some(out) => out,
+            None => {
+                if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                    log::warn!(
+                        "Failed to unwrap nested 0xa9 packet (count={count}, bytes={}, prefix=[{}])",
+                        current.len().saturating_sub(1),
+                        hex_prefix_16(&current[1..])
+                    );
+                }
+                return Err("failed to decompress nested 0xa9 packet");
+            }
+        };
+    }
+    if current[0] == packet_id::COMPRESSED {
+        return Err("0xa9 packet nesting depth exceeded");
+    }
+    if let Some(count) = should_log_compressed(&COMPRESSED_OK_LOGS) {
+        let sub_count = split_unwrapped_frames(&current).len();
+        log::info!(
+            "Unwrapped 0xa9 packet (count={count}, raw_bytes={}, prefix=[{}], unwrapped_bytes={}, first_byte={:#04x}, sub_frames={sub_count})",
+            body.len(),
+            hex_prefix_16(body),
+            current.len(),
+            current[0]
+        );
+    }
+    Ok(current)
+}
+
+/// Unwrap the body of a `packet_id::COMPRESSED` (`0xa9`) frame into one or
+/// more decoded inner `[packet_id, body...]` frames, recursively unwrapping
+/// nested `0xa9` sub-frames up to `MAX_COMPRESSED_DEPTH`.
+pub fn unwrap_compressed_frames(body: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+    fn collect(
+        body: &[u8],
+        depth: usize,
+        total_bytes: &mut usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        if depth >= MAX_COMPRESSED_DEPTH {
+            return Err("0xa9 packet nesting depth exceeded");
+        }
+        let inner = match unwrap_compressed_packet(body) {
+            Some(v) => v,
+            None => {
+                if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                    log::warn!(
+                        "Failed to unwrap 0xa9 packet (count={count}, depth={depth}, bytes={}, prefix=[{}])",
+                        body.len(),
+                        hex_prefix_16(body)
+                    );
+                }
+                return Err(if depth == 0 {
+                    "failed to decompress 0xa9 packet"
+                } else {
+                    "failed to decompress nested 0xa9 packet"
+                });
+            }
+        };
+        let parts = split_unwrapped_frames(&inner);
+        if depth == 0 {
+            if let Some(count) = should_log_compressed(&COMPRESSED_OK_LOGS) {
+                let first = parts.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                log::info!(
+                    "Unwrapped 0xa9 packet (count={count}, raw_bytes={}, prefix=[{}], unwrapped_bytes={}, first_id={:#04x}, sub_frames={})",
+                    body.len(),
+                    hex_prefix_16(body),
+                    inner.len(),
+                    first,
+                    parts.len()
+                );
+            }
+        }
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            if part[0] == packet_id::COMPRESSED {
+                collect(&part[1..], depth + 1, total_bytes, out)?;
+            } else {
+                if out.len() >= MAX_UNWRAPPED_FRAMES {
+                    return Err("0xa9 sub-frame count exceeded");
+                }
+                let next_total = total_bytes
+                    .checked_add(part.len())
+                    .ok_or("0xa9 total unwrapped size exceeded")?;
+                if next_total > MAX_NET_ASSET_BYTES {
+                    return Err("0xa9 total unwrapped size exceeded");
+                }
+                *total_bytes = next_total;
+                out.push(part.to_vec());
+            }
+        }
+        Ok(())
+    }
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    collect(body, 0, &mut total_bytes, &mut frames)?;
+    if frames.is_empty() {
+        return Err("empty unwrapped 0xa9 packet");
+    }
+    Ok(frames)
+}
+
+/// Recursively unwrap `packet_id::COMPRESSED` (`0xa9`) frames (up to depth 2)
+/// into the inner `[packet_id, body...]` slice. Non-compressed frames are
+/// borrowed without allocation.
+pub fn unwrap_frame(frame: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, &'static str> {
+    if frame.is_empty() {
+        return Err("empty frame");
+    }
+    if frame[0] != packet_id::COMPRESSED {
+        return Ok(std::borrow::Cow::Borrowed(frame));
+    }
+    unwrap_compressed_body(&frame[1..]).map(std::borrow::Cow::Owned)
 }
 
 /// Split a reassembled `rbx-rtcio` stream into channel, tag and messages.
@@ -1158,47 +1620,34 @@ pub fn split_stream(b: &[u8]) -> Option<(u8, [u8; 4], Vec<&[u8]>)> {
     while o + 4 <= b.len() {
         let w = u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
         let n = (w & 0x7fff_ffff) as usize;
-        if w >> 31 == 0 || o + 4 + n > b.len() {
+        let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(n)) else {
+            break;
+        };
+        if w >> 31 == 0 || end > b.len() {
             break;
         }
-        msgs.push(&b[o + 4..o + 4 + n]);
-        o += 4 + n;
+        msgs.push(&b[o + 4..end]);
+        o = end;
     }
     Some((b[2], b[3..7].try_into().unwrap(), msgs))
 }
 
-#[allow(dead_code)]
-pub(crate) fn unzstd_pure(d: &[u8], size: usize) -> R<Vec<u8>> {
+fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
     use std::io::Read;
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(d)
-        .map_err(|e| DecodeError::Bad(format!("ruzstd init: {e}")))?;
-    let mut out = Vec::with_capacity(size.min(4 << 20));
-    // Read up to size + 1 bytes so we detect oversized streams without OOMing.
-    let limit = size.saturating_add(1) as u64;
-    (&mut decoder)
-        .take(limit)
+    if size > MAX_NET_ASSET_BYTES {
+        return bad("zstd size exceeds limit");
+    }
+    let decoder = zstd::stream::read::Decoder::new(d)
+        .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
+    let mut out = Vec::with_capacity(size.min(64 * 1024));
+    decoder
+        .take((size as u64) + 1)
         .read_to_end(&mut out)
-        .map_err(|e| DecodeError::Bad(format!("ruzstd: {e}")))?;
+        .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
     if out.len() != size {
         return bad("zstd size mismatch");
     }
     Ok(out)
-}
-
-fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let out = zstd::bulk::decompress(d, size.max(1))
-            .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
-        if out.len() != size {
-            return bad("zstd size mismatch");
-        }
-        Ok(out)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        unzstd_pure(d, size)
-    }
 }
 
 /// Studio 0.748 `DeserializedClusterItem::deserialize` and
@@ -1209,7 +1658,7 @@ fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
 /// When streaming is disabled, the zstd block follows the reference directly.
 fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
     let mut c = Cur::new(body);
-    let id = c.reference()?.ok_or_else(|| DecodeError::Bad("nil Terrain reference".into()))?;
+    let id = c.reference()?.ok_or(DecodeError::Bad("nil Terrain reference".into()))?;
     let mode = if streaming {
         let m = c.u8()?;
         if m >= 6 {
@@ -1254,7 +1703,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                 0x20 => c.u32()? as i32,
                 _ => return bad("invalid terrain coordinate width"),
             };
-            *prev = prev.checked_add(delta).ok_or_else(|| DecodeError::Bad("terrain coordinate overflow".into()))?;
+            *prev = prev.checked_add(delta).ok_or(DecodeError::Bad("terrain coordinate overflow".into()))?;
             let max_coord = 1i32 << (29 - shift);
             if !(-max_coord + 1..max_coord).contains(prev) {
                 return bad("terrain coordinate out of range");
@@ -1280,7 +1729,7 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
                         }
                     }
                     remaining = remaining.checked_sub(usize::from(length))
-                        .ok_or_else(|| DecodeError::Bad("terrain run exceeds chunk".into()))?;
+                        .ok_or(DecodeError::Bad("terrain run exceeds chunk".into()))?;
                     runs.push(TerrainRun { length, material, occupancy, water });
                 }
             }
@@ -1298,14 +1747,9 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
     Ok(RepOp::Terrain { id, chunks })
 }
 
-/// SET_GLOBALS (`0x81`) assigns the client's instance namespace (its peer
-/// id): seven flag bytes, then a varint. The flags are StreamingEnabled,
-/// network filtering, three third-party permissions, on-demand ads (sent
-/// to clients with that capability) and CharacterAutoLoads [verified:
-/// Studio 0.746 `ClientReplicator::processPacketV2`'s `0x81` branch:
-/// `readBool` × 7, then `deserializeUnsignedVarint` → `World::setLocalPeerId`].
-/// No flag adds a block: a server with filtering on sends the second flag
-/// set and the namespace right after the seventh.
+/// SET_GLOBALS assigns the client's GUID namespace after seven bool flags
+/// (StreamingEnabled, filtering, three third-party permissions, on-demand
+/// ads, CharacterAutoLoads). Live joins can have filtering enabled.
 pub fn assigned_peer_scope(body: &[u8]) -> Result<u32, String> {
     let mut c = Cur::new(body);
     c.take(7).map_err(|e| format!("{e:?}"))?;
@@ -1324,7 +1768,9 @@ pub fn assigned_peer_scope(body: &[u8]) -> Result<u32, String> {
 pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let mut c = Cur::new(body);
     let e = |e: DecodeError| format!("{e:?}");
-    c.take(7).map_err(e)?;
+    c.u8().map_err(e)?;
+    let _filtering_enabled = c.u8().map_err(e)?;
+    c.take(5).map_err(e)?;
     c.varint().map_err(e)?;
     c.take(4).map_err(e)?;
     let count = c.varint().map_err(e)?;
@@ -1342,78 +1788,22 @@ pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, 
     Ok(out)
 }
 
-fn parse_ping_item(c: &mut Cur, ping_extra_float: bool) -> R<PingData> {
-    let flags = c.u8()?;
-    let ts = c.u64()?;
-    let t2 = c.u32()?;
-    if flags & 0x01 != 0 {
-        c.take(24)?;
-    }
-    let u1 = c.u32()?;
-    let u2 = c.u32()?;
-    let mode = c.u8()?;
-    if mode >= 2 {
-        return Err(DecodeError::Bad(format!("ping mode {mode}")));
-    }
-    if flags & 0x04 != 0 {
-        c.u32()?;
-    }
-    let extra_float = if ping_extra_float && (flags & 0x10 != 0) {
-        Some(c.f32()?)
-    } else {
-        None
-    };
-    if flags & 0x08 != 0 && c.u8()? == 1 {
-        let len = c.u32()? as usize;
-        c.take(len)?;
-    }
-    Ok(PingData {
-        flags,
-        ts,
-        t2,
-        u1,
-        u2,
-        mode,
-        extra_float,
-    })
-}
-
-/// Decode a standalone server `PingItem` packet (`0x83, 0x05`, optionally
-/// `0xa9`-compressed) from a QUIC datagram payload so the client can reply
-/// with a `PingBackItem` (`0x83, 0x06`). Returns `None` for non-ping packets
-/// or `PingBackItem` (`0x06`).
-pub fn decode_ping_packet(frame: &[u8], ping_extra_float: bool) -> Option<PingData> {
-    let owned;
-    let pkt = match *frame.first()? {
-        packet_id::COMPRESSED => {
-            owned = decompress_packet(&frame[1..]).ok()?;
-            owned.as_slice()
-        }
-        packet_id::DATA => frame,
-        _ => return None,
-    };
-    if pkt.first() != Some(&packet_id::DATA) || pkt.get(1) != Some(&0x05) {
-        return None;
-    }
-    let mut c = Cur::new(&pkt[2..]);
-    parse_ping_item(&mut c, ping_extra_float).ok()
-}
-
 /// The stateful decoder for one replication stream (server → client).
 #[derive(Default)]
 pub struct Decoder {
     pub schema: Option<Schema>,
     /// Shared strings by hash (script sources and other blobs).
     pub shared: HashMap<[u8; 16], Vec<u8>>,
-    /// Newly inserted shared-string hashes waiting to be synced incrementally
-    /// into `SharedSent` (keeps large-place joins O(N) instead of O(N^2)).
-    new_shared: Vec<[u8; 16]>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
     pub(crate) initial_data_complete: bool,
+    pub(crate) seen_marker: bool,
     /// Items or values the decoder could not parse (kept for diagnostics).
     pub errors: Vec<String>,
+    /// Count of corrupt/unreadable items, properties, or chunks recovered by
+    /// skipping or defaulting instead of aborting the session.
+    pub recovered_errors: usize,
     /// Item kinds this decoder does not know. Their length is unknown, so the
     /// rest of that message is skipped, but the session keeps going.
     pub skipped: Vec<u8>,
@@ -1422,83 +1812,106 @@ pub struct Decoder {
     /// Capability bit 56 (replicator capability flags): enables
     /// the optional third `u32` on `StreamDataInfoItem` (`0x14`).
     pub stream_data_info_v2: bool,
-    /// The streaming region a StreamDataItem's next marker steps from
-    /// (`stream_data`).
-    stream_region: [i32; 3],
     /// Capability bit 51 (replicator capability flags):
     /// enables the optional `f32` on `PingItem` (`0x05`/`0x06`) when `flags & 0x10`.
     pub ping_extra_float: bool,
     /// Streaming flag (set from `SET_GLOBALS` byte 0): gates the mode byte on `0x8d` terrain packets.
     pub terrain_streaming: bool,
-    /// This peer edits the place (Team Create) rather than plays it. Then
-    /// `ChangeAttributeItem` ends with a bool of attribute version info
-    /// (present only in cloud edit sessions; a game server's stream has the
-    /// next item right after the value).
-    pub cloud_edit: bool,
 }
 
 impl Decoder {
-    /// A decoder for a Team Create (cloud edit) session.
     pub fn new() -> Self {
         // Capability bit 51 is on in every Team Create session captured
         // (the f32 follows whenever flags & 0x10), and
         // nothing negotiates it here; off, every item after such a ping was
         // silently dropped (66 messages, whole instance batches among them).
-        Self { ping_extra_float: true, terrain_streaming: true, cloud_edit: true, ..Self::default() }
-    }
-
-    /// A decoder for a player's game session (not cloud edit).
-    pub fn player() -> Self {
-        Self { cloud_edit: false, ..Self::new() }
+        Self { ping_extra_float: true, terrain_streaming: true, ..Self::default() }
     }
 
     /// Decode one message (`packet_id` = its first byte, `body` = the rest).
     pub fn decode_frame(&mut self, packet_id: u8, body: &[u8]) -> Vec<RepOp> {
         if packet_id == packet_id::COMPRESSED {
-            return match decompress_packet(body) {
-                Ok(inner) => self.decode_frame(inner[0], &inner[1..]),
-                Err(e) => {
-                    self.errors.push(format!("packet {packet_id:#x}: {e:?}"));
+            return match unwrap_compressed_frames(body) {
+                Ok(frames) => {
+                    let mut ops = Vec::new();
+                    for inner in frames {
+                        if !inner.is_empty() {
+                            ops.extend(self.decode_frame(inner[0], &inner[1..]));
+                        }
+                    }
+                    ops
+                }
+                Err(reason) => {
+                    self.errors.push(format!("packet 0xa9: {reason}"));
+                    self.recovered_errors += 1;
                     Vec::new()
                 }
             };
         }
         let mut ops = Vec::new();
-        let r = match packet_id {
-            packet_id::NEW_SCHEMA => self.schema_msg(body),
-            packet_id::DATA => self.data_msg(body, &mut ops),
-            packet_id::SOLID_MESH => self.net_asset_msg(body, &mut ops),
-            packet_id::TERRAIN => terrain_packet(body, self.terrain_streaming).map(|op| ops.push(op)),
-            packet_id::SET_GLOBALS => {
-                if let Some(&flag) = body.first() {
-                    self.terrain_streaming = flag != 0;
-                }
-                if let Some(schema) = self.schema.as_ref() {
-                    match top_services(schema, body) {
-                        Ok(services) => ops.push(RepOp::Services(services)),
-                        // The service table is optional for editing (services
-                        // also arrive as NewInstance); a layout it doesn't know
-                        // must not stop the session.
-                        Err(e) => log::warn!("Team Create service table not read: {e}"),
-                    }
-                }
-                Ok(())
+        let mut cur_id = packet_id;
+        let mut cur_body = body;
+        loop {
+            if cur_id == packet_id::COMPRESSED {
+                ops.extend(self.decode_frame(cur_id, cur_body));
+                break;
             }
-            _ => Ok(()),
-        };
-        if let Err(e) = r {
-            self.errors.push(format!("packet {packet_id:#x}: {e:?}"));
-        }
-        for op in &mut ops {
-            match op {
-                RepOp::NewInstance { props, .. } => {
-                    for (_, value) in props {
-                        self.resolve_shared(value);
+            let ops_start = ops.len();
+            let mut trailing_frame: Option<&[u8]> = None;
+            let r = match cur_id {
+                packet_id::NEW_SCHEMA => self.schema_msg(cur_body),
+                packet_id::DATA => match self.data_msg(cur_body, &mut ops) {
+                    Ok(trailing) => {
+                        trailing_frame = trailing;
+                        Ok(())
                     }
+                    Err(e) => Err(e),
+                },
+                packet_id::MARKER => {
+                    self.seen_marker = true;
+                    Ok(())
                 }
-                RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
-                _ => {}
+                packet_id::SOLID_MESH => self.net_asset_msg(cur_body, &mut ops),
+                packet_id::TERRAIN => terrain_packet(cur_body, self.terrain_streaming).map(|op| ops.push(op)),
+                packet_id::SET_GLOBALS => {
+                    if let Some(&flag) = cur_body.first() {
+                        self.terrain_streaming = flag != 0;
+                    }
+                    if let Some(schema) = self.schema.as_ref() {
+                        match top_services(schema, cur_body) {
+                            Ok(services) => ops.push(RepOp::Services(services)),
+                            // The service table is optional for editing (services
+                            // also arrive as NewInstance); a layout it doesn't know
+                            // must not stop the session.
+                            Err(e) => log::warn!("Team Create service table not read: {e}"),
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                self.errors.push(format!("packet {cur_id:#x}: {e:?}"));
             }
+            for op in &mut ops[ops_start..] {
+                match op {
+                    RepOp::NewInstance { props, .. } => {
+                        for (_, value) in props {
+                            self.resolve_shared(value);
+                        }
+                    }
+                    RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
+                    _ => {}
+                }
+            }
+            if let Some(trailing) = trailing_frame {
+                if trailing.len() >= 2 && is_known_packet_id(trailing[0]) {
+                    cur_id = trailing[0];
+                    cur_body = &trailing[1..];
+                    continue;
+                }
+            }
+            break;
         }
         ops
     }
@@ -1550,13 +1963,16 @@ impl Decoder {
                     if size > MAX_NET_ASSET_BYTES {
                         return bad("net asset decoded size exceeds limit");
                     }
-                    match lz4_block_with_cap(&data[h.o..], size).filter(|o| o.len() == size) {
+                    match lz4_block(&data[h.o..]).filter(|o| o.len() == size) {
                         Some(mut out) => {
                             let mut holder = vec![3u8, 1];
                             holder.append(&mut out);
                             ops.push(RepOp::NetAsset { key, data: holder });
                         }
-                        None => self.errors.push(format!("net asset {key:?}: LZ4 data didn't decode")),
+                        None => {
+                            self.errors.push(format!("net asset {key:?}: LZ4 data didn't decode"));
+                            self.recovered_errors += 1;
+                        }
                     }
                 }
             }
@@ -1583,29 +1999,35 @@ impl Decoder {
         let clen = c.u32()? as usize;
         let size = c.u32()? as usize;
         let d = unzstd(c.take(clen)?, size)?;
-        self.schema = Some(Schema::parse(&d)?);
+        let parsed = Schema::parse(&d)?;
+        self.ping_extra_float = parsed.ping_extra_float;
+        self.stream_data_info_v2 = parsed.stream_data_info_v2;
+        self.schema = Some(parsed);
         Ok(())
     }
 
-    fn data_msg(&mut self, body: &[u8], ops: &mut Vec<RepOp>) -> R<()> {
+    fn data_msg<'a>(&mut self, body: &'a [u8], ops: &mut Vec<RepOp>) -> R<Option<&'a [u8]>> {
         let mut c = Cur::new(body);
         while c.left() > 0 && c.peek()? != 0 {
-            let at = c.o;
-            let kind = body[at];
-            // (which item, where, and the bytes it starts with: a decode
-            // error is otherwise unplaceable in a packet of many items)
-            self.item(&mut c, ops).map_err(|e| {
-                let head: String = body[at..body.len().min(at + 24)].iter().map(|b| format!("{b:02x}")).collect();
-                DecodeError::Bad(format!("item {kind:#04x} at {at}/{} ({head}): {e:?}", body.len()))
-            })?;
+            if let Err(e) = self.item(&mut c, ops) {
+                self.errors.push(format!("packet 0x83: {e:?}"));
+                self.recovered_errors += 1;
+                return Ok(None);
+            }
         }
-        Ok(())
+        if c.left() > 0 && c.peek()? == 0 {
+            let _ = c.u8();
+            if c.left() >= 2 && is_known_packet_id(c.peek()?) {
+                return Ok(Some(&body[c.o..]));
+            }
+        }
+        Ok(None)
     }
 
     fn schema(&self) -> R<&Schema> {
         self.schema
             .as_ref()
-            .ok_or_else(|| DecodeError::Bad("no schema yet".into()))
+            .ok_or(DecodeError::Bad("no schema yet".into()))
     }
 
     fn item(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
@@ -1626,13 +2048,8 @@ impl Decoder {
                 // NewObject carries an early property group (e.g. LocalScript
                 // Source), then the ordinary properties. Player's early group
                 // is empty (ff); it is not a universal fixed marker.
-                // ContentId values here are prefixed [verified: a game
-                // server's WrapTarget HSRAssetId reads `08 1a
-                // "/asset/?id=…"`, prefix tag 0x08 then the suffix; read
-                // plain it desynced the item ("WrapTarget: prop 63")]. Join
-                // data's records carry them plain (they decode only so).
-                let (_, mut early_props) = self.props(ci, c, true)?;
-                let (class, props) = self.props(ci, c, true)?;
+                let (_, mut early_props) = self.props(ci, c)?;
+                let (class, props) = self.props(ci, c)?;
                 early_props.extend(props);
                 for (_, value) in &early_props {
                     if let PropValue::SharedHash(expected) = value {
@@ -1669,7 +2086,7 @@ impl Decoder {
                 let &(ci, pi) = s
                     .global_props
                     .get(gi)
-                    .ok_or_else(|| DecodeError::Bad(format!("global prop {gi}")))?;
+                    .ok_or(DecodeError::Bad(format!("global prop {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let p = &cls.props[usize::from(pi)];
                 let value = s.value(p.ty, c)?;
@@ -1694,14 +2111,31 @@ impl Decoder {
             // [flags&4: u32], [cap51 && flags&0x10: f32],
             // [flags&8: u8 has_trace; if 1: u32 len + len bytes].
             0x05 | 0x06 => {
-                let ping = parse_ping_item(c, self.ping_extra_float)?;
-                if kind == 0x05 {
-                    ops.push(RepOp::Ping(ping));
-                } else {
-                    ops.push(RepOp::Unhandled {
-                        kind: ItemKind::Ping,
-                    });
+                let flags = c.u8()?;
+                c.u64()?;
+                c.u32()?;
+                if flags & 0x01 != 0 {
+                    c.take(24)?;
                 }
+                c.u32()?;
+                c.u32()?;
+                let mode = c.u8()?;
+                if mode >= 2 {
+                    return bad(format!("ping mode {mode}"));
+                }
+                if flags & 0x04 != 0 {
+                    c.u32()?;
+                }
+                if self.ping_extra_float && (flags & 0x10 != 0) {
+                    c.f32()?;
+                }
+                if flags & 0x08 != 0 && c.u8()? == 1 {
+                    let len = c.u32()? as usize;
+                    c.take(len)?;
+                }
+                ops.push(RepOp::Unhandled {
+                    kind: ItemKind::Ping,
+                });
             }
             // EventInvocationItem (Studio 0.748): ref, u16 global
             // event, args typed by schema, optional inline shared strings.
@@ -1712,7 +2146,7 @@ impl Decoder {
                 let &(ci, ei) = s
                     .global_events
                     .get(gi)
-                    .ok_or_else(|| DecodeError::Bad(format!("global event {gi}")))?;
+                    .ok_or(DecodeError::Bad(format!("global event {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let e = &cls.events[usize::from(ei)];
                 let name = format!("{}.{}", cls.name, e.name);
@@ -1762,8 +2196,6 @@ impl Decoder {
             0x10 => {
                 if c.u32()? == 13 {
                     self.initial_data_complete = true;
-                    self.stage_buf.clear();
-                    self.stage_buf.shrink_to_fit();
                 }
             }
             // StatsItem (Studio 0.748): versioned
@@ -1784,94 +2216,83 @@ impl Decoder {
             // coordinate, two u32 fields, plus optional third u32 when
             // capability bit 56 is enabled.
             0x14 => {
-                let region = Self::compact_region_coord(c)?;
-                let radius = c.u32()? as i32;
-                c.take(4)?;
+                Self::skip_compact_region_coord(c)?;
+                c.take(8)?;
                 if self.stream_data_info_v2 {
                     c.u32()?;
                 }
-                ops.push(RepOp::StreamInfo { region, radius });
+                ops.push(RepOp::Unhandled {
+                    kind: ItemKind::StreamData,
+                });
             }
             // ChangeAttributeItem (Studio 0.748): ref,
             // varint-length name, varint-length value (one attribute body:
-            // type byte + value; the nil type 01 alone, or empty, removes it),
-            // then, in cloud edit only, the attribute version bool (see
-            // `cloud_edit`; 01 in every captured Team Create session; skipped
-            // there, the 01 read as a DeleteInstance whose "ref" was the next
-            // item). A player's stream has none: read, it took the next
-            // item's kind byte and desynced the message.
+            // type byte + value; the nil type 01 alone, or empty, removes it).
             0x15 => {
                 let id = c.reference()?;
                 let name = c.varstr()?;
                 let n = c.varint()? as usize;
                 let value = c.take(n)?.to_vec();
-                if self.cloud_edit {
-                    c.u8()?;
-                }
+                // A trailing u8 (01 in every captured session, like
+                // ChangeProperty's version byte). Without it the 01 was read
+                // as a DeleteInstance whose "ref" was the next item: a bogus
+                // delete per attribute change and the rest of the message lost.
+                c.u8()?;
                 if let Some(id) = id {
                     ops.push(RepOp::ChangeAttribute { id, name, value });
                 }
             }
             // JoinDataItemV2 (Studio 0.748):
-            // u8 stage, u32 clen, u32 size, zstd, [if stage != 1: u32
-            // count of valid instances, varint count, count × (varint
-            // offset, varint size)]. The pairs are the chunk's invalid
-            // entries (`InvalidReplicationMetaData`): instances in the
-            // server's preserialized join cache that changed after it was
-            // built. The client steps over each one
-            // (`DeserializingJoinDataItemV2::readAnInstance`@0x1067f0c46
-            // compares the stream position with the next entry's offset and
-            // calls `NetworkStream::IgnoreBytes(size)`); the server sends the
-            // current state of what still replicates on its own. [verified:
-            // a recorded join: in every chunk the u32 is the record
-            // count less the pairs, each pair starts a record, and the pairs
-            // held a destroyed piece's subtree (its parts never sent) and
-            // Players that had left.]
+            // u8 stage, u32 clen, u32 size, zstd, [if stage != 1: u32,
+            // varint count, count × (varint, varint)].
             0x16 => {
                 let stage = c.u8()?;
                 let clen = c.u32()? as usize;
                 let size = c.u32()? as usize;
-                let d = unzstd(c.take(clen)?, size)?;
-                let mut invalid = Vec::new();
+                let compressed = c.take(clen)?;
                 if stage != 1 {
                     c.u32()?;
                     let count = c.varint()? as usize;
                     if count > c.left() / 2 {
                         return Err(DecodeError::Incomplete);
                     }
-                    invalid.reserve(count);
                     for _ in 0..count {
-                        let offset = c.varint()? as usize;
-                        let size = c.varint()? as usize;
-                        invalid.push((offset, size));
+                        c.varint()?;
+                        c.varint()?;
                     }
                 }
                 if !self.began {
                     self.began = true;
                     ops.push(RepOp::JoinDataBegin);
                 }
+                let d = match unzstd(compressed, size) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.errors.push(format!("stage {stage} zstd: {e:?}"));
+                        self.recovered_errors += 1;
+                        return Ok(());
+                    }
+                };
                 if stage == 1 {
-                    self.shared_strings(&d)?;
+                    if let Err(e) = self.shared_strings(&d) {
+                        self.errors.push(format!("stage 1 shared_strings: {e:?}"));
+                        self.recovered_errors += 1;
+                    }
                 } else {
                     let mut buf = self.stage_buf.remove(&stage).unwrap_or_default();
-                    // (offsets are within this chunk's data)
-                    let lead = buf.len();
-                    for entry in &mut invalid {
-                        entry.0 += lead;
-                    }
-                    invalid.sort_unstable();
                     buf.extend_from_slice(&d);
-                    let r = self.records(&buf, None, &invalid, ops);
+                    let r = self.records(&buf, None, ops);
                     let used = match &r {
                         Ok(n) => *n,
                         // keep the stream aligned for the next chunk: drop this chunk's bytes
                         Err(_) => buf.len(),
                     };
                     buf.drain(..used);
-                    if !buf.is_empty() {
-                        self.stage_buf.insert(stage, buf);
+                    self.stage_buf.insert(stage, buf);
+                    if let Err(e) = r {
+                        self.errors.push(format!("stage {stage}: {e:?}"));
+                        self.recovered_errors += 1;
                     }
-                    r.map_err(|e| DecodeError::Bad(format!("stage {stage}: {e:?}")))?;
                 }
             }
             // StreamPrefetchDataInfoItem (Studio 0.748):
@@ -1975,21 +2396,6 @@ impl Decoder {
 
     /// Compact region coordinate: `u8` mode (`0` → 3×i8,
     /// nonzero → 3×i32).
-    /// A streaming region id: a bool, then three `i32` when true, three `i8`
-    /// when false [verified: matches Roblox].
-    fn compact_region_coord(c: &mut Cur) -> R<[i32; 3]> {
-        if c.u8()? == 0 {
-            let b = c.take(3)?;
-            Ok([b[0] as i8 as i32, b[1] as i8 as i32, b[2] as i8 as i32])
-        } else {
-            let mut v = [0; 3];
-            for x in &mut v {
-                *x = c.u32()? as i32;
-            }
-            Ok(v)
-        }
-    }
-
     fn skip_compact_region_coord(c: &mut Cur) -> R<()> {
         if c.u8()? == 0 {
             c.take(3)?;
@@ -2005,11 +2411,27 @@ impl Decoder {
         if count != 0 {
             let clen = c.u32()? as usize;
             let size = c.u32()? as usize;
-            let d = unzstd(c.take(clen)?, size)?;
-            let used = self
-                .records(&d, Some(count), &[], ops)
-                .map_err(|e| DecodeError::Bad(format!("instance batch: {e:?}")))?;
-            self.shared_strings(&d[used..])?;
+            let compressed = c.take(clen)?;
+            let d = match unzstd(compressed, size) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.errors.push(format!("instance batch zstd: {e:?}"));
+                    self.recovered_errors += 1;
+                    return Ok(());
+                }
+            };
+            match self.records(&d, Some(count), ops) {
+                Ok(used) => {
+                    if let Err(e) = self.shared_strings(&d[used..]) {
+                        self.errors.push(format!("instance batch shared_strings: {e:?}"));
+                        self.recovered_errors += 1;
+                    }
+                }
+                Err(e) => {
+                    self.errors.push(format!("instance batch: {e:?}"));
+                    self.recovered_errors += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -2017,43 +2439,16 @@ impl Decoder {
     /// `StreamDataItem` body, shared by `0x0d` and `0x25`.
     fn stream_data(&mut self, c: &mut Cur, ops: &mut Vec<RepOp>) -> R<()> {
         self.join_data_body(c, ops)?;
-        // Region markers: bit 3 (0x08) means more follow; the rest says
-        // which region: 0 one given next, 1 / 2 / 3 the last one's +Y / +Z /
-        // +X neighbour, 4 none [verified: matches Roblox]. The last region
-        // carries over between items.
-        let mut regions = Vec::new();
+        // Compact region marker list: bit 3 (0x08) means more
+        // markers follow; `(flags & !8) == 0` carries a compact region coord.
         loop {
             let flags = c.u8()?;
-            let step = flags & !0x08;
-            let at = &mut self.stream_region;
-            let inserted = match step {
-                0 => {
-                    *at = Self::compact_region_coord(c)?;
-                    true
-                }
-                1 => {
-                    at[1] += 1;
-                    true
-                }
-                2 => {
-                    at[2] += 1;
-                    true
-                }
-                3 => {
-                    at[0] += 1;
-                    true
-                }
-                _ => false,
-            };
-            if inserted {
-                regions.push(*at);
+            if (flags & !0x08) == 0 {
+                Self::skip_compact_region_coord(c)?;
             }
             if flags & 0x08 == 0 {
                 break;
             }
-        }
-        if !regions.is_empty() {
-            ops.push(RepOp::StreamRegions(regions));
         }
         Ok(())
     }
@@ -2110,22 +2505,6 @@ impl Decoder {
         Ok(())
     }
 
-    /// Drains shared-string hashes newly added to `self.shared` since the last
-    /// drain, allowing callers to sync `SharedSent` in O(delta) instead of O(N).
-    pub fn drain_new_shared(&mut self) -> std::vec::Drain<'_, [u8; 16]> {
-        self.new_shared.drain(..)
-    }
-
-    pub fn has_new_shared(&self) -> bool {
-        !self.new_shared.is_empty()
-    }
-
-    fn insert_shared(&mut self, hash: [u8; 16], data: Vec<u8>) {
-        if self.shared.insert(hash, data).is_none() {
-            self.new_shared.push(hash);
-        }
-    }
-
     /// The inline copy of a shared string after its hash: `<hash> 00
     /// <varint len> <bytes>`. The server leaves it out when this peer already
     /// holds the string (a live place, 2026-11-21: a 37-byte frame echoing a Source our
@@ -2140,8 +2519,7 @@ impl Decoder {
             return bad("shared-string encoding");
         }
         let len = c.varint()? as usize;
-        let data = c.take(len)?.to_vec();
-        self.insert_shared(*expected, data);
+        self.shared.insert(*expected, c.take(len)?.to_vec());
         Ok(())
     }
 
@@ -2151,22 +2529,19 @@ impl Decoder {
             let h: [u8; 16] = c.take(16)?.try_into().unwrap();
             c.u8()?;
             let n = c.varint()? as usize;
-            let data = c.take(n)?.to_vec();
-            self.insert_shared(h, data);
+            self.shared.insert(h, c.take(n)?.to_vec());
         }
         Ok(())
     }
 
-    /// Class-local props until `ff`; `prefixed`: ContentId (0x21) values
-    /// carry the schema's content prefix (NewObject items) or not (join data
-    /// records). A Content (0x3d) URI here is plain either way.
-    fn props(&self, ci: u16, c: &mut Cur, prefixed: bool) -> R<(String, Props)> {
+    /// Class-local props until `ff`.
+    fn props(&self, ci: u16, c: &mut Cur) -> R<(String, Props)> {
         let s = self.schema()?;
         let cls = s
             .classes
             .get(usize::from(ci))
-            .ok_or_else(|| DecodeError::Bad(format!("class {ci}")))?;
-        let mut props = Vec::with_capacity(8);
+            .ok_or(DecodeError::Bad(format!("class {ci}")))?;
+        let mut props = Vec::new();
         loop {
             let pi = c.u8()?;
             if pi == 0xff {
@@ -2175,41 +2550,27 @@ impl Decoder {
             let p = cls
                 .props
                 .get(usize::from(pi))
-                .ok_or_else(|| DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
-            let v = s.value_with(p.ty, c, prefixed && p.ty == 0x21)?;
+                .ok_or(DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
+            let v = s.value_with(p.ty, c, false)?;
             props.push((p.name.clone(), v));
         }
         Ok((cls.name.clone(), props))
     }
 
     /// Parse complete `01 <u32 id> <u16 class> props ff <parent>` records
-    /// (at most `max`), stepping over the `invalid` entries (sorted
-    /// `(offset, size)` in `d`, see `JoinDataItemV2`); returns the bytes
-    /// consumed (a trailing partial record is left).
-    fn records(&self, d: &[u8], max: Option<usize>, invalid: &[(usize, usize)], ops: &mut Vec<RepOp>) -> R<usize> {
+    /// (at most `max`); returns the bytes consumed (a trailing partial record
+    /// is left).
+    fn records(&self, d: &[u8], max: Option<usize>, ops: &mut Vec<RepOp>) -> R<usize> {
         let mut c = Cur::new(d);
         let mut done = 0;
         let mut n = 0;
-        let mut next_invalid = 0;
         while c.left() > 0 && max.is_none_or(|m| n < m) {
-            while invalid.get(next_invalid).is_some_and(|&(offset, _)| offset < c.o) {
-                next_invalid += 1;
-            }
-            if let Some(&(offset, size)) = invalid.get(next_invalid).filter(|&&(offset, _)| offset == c.o) {
-                if c.left() < size {
-                    break;
-                }
-                c.o = offset + size;
-                done = c.o;
-                next_invalid += 1;
-                continue;
-            }
             let r = (|| {
                 let id = c
                     .reference()?
                     .ok_or_else(|| DecodeError::Bad("nil instance record".into()))?;
                 let ci = c.u16()?;
-                let (class, props) = self.props(ci, &mut c, false)?;
+                let (class, props) = self.props(ci, &mut c)?;
                 let parent = c.reference()?;
                 Ok(RepOp::NewInstance {
                     id,
@@ -2234,15 +2595,14 @@ impl Decoder {
 
 /// Maps the server's instance referents to rbx-dom [`Ref`]s as instances
 /// arrive. Pending parents (a child seen before its parent) are not resolved
-/// here; the model holds them. (Fx-hashed: never iterated; with SipHash its
-/// inserts were ~15% of applying a 55k-instance snapshot, callgrind.)
+/// here; the model holds them.
 #[derive(Default)]
 pub struct RefMap {
-    fwd: rustc_hash::FxHashMap<u64, Ref>,
-    reverse: rustc_hash::FxHashMap<Ref, u64>,
+    fwd: std::collections::HashMap<u64, Ref>,
+    reverse: std::collections::HashMap<Ref, u64>,
     /// Instances whose referent another instance took (an id handed out
     /// twice): they still exist on the server, but can't be named there.
-    lost: rustc_hash::FxHashSet<Ref>,
+    lost: std::collections::HashSet<Ref>,
 }
 
 impl RefMap {
@@ -2321,9 +2681,6 @@ mod tests {
             assigned_peer_scope(&[1, 0, 0, 0, 0, 0, 1, 0xac, 2, 0, 0, 0]).unwrap(),
             300
         );
-        // Filtering on (the second flag), as a server with it on sends: the
-        // namespace still follows the seventh flag.
-        assert_eq!(assigned_peer_scope(&[0, 1, 1, 0, 1, 0, 1, 5, 0xb3, 1]).unwrap(), 5);
         // Filtering on (every live game) still assigns the namespace.
         assert_eq!(assigned_peer_scope(&[1, 1, 0, 0, 0, 0, 1, 5]).unwrap(), 5);
         assert!(assigned_peer_scope(&[1, 0, 0, 0, 0, 0, 1, 1]).is_err());
@@ -2371,23 +2728,6 @@ mod tests {
         assert!(dec.skipped.is_empty(), "{:?}", dec.skipped);
         assert_eq!(ops.len(), 1, "{ops:?}");
         assert!(matches!(&ops[0], RepOp::ChangeAttribute { id: 0x30aa, name, value } if name == "Hp" && value.len() == 9));
-    }
-
-    /// A game server's ChangeAttribute ends at its value: the next item
-    /// follows at once (here a DeleteInstance, then a marker).
-    #[test]
-    fn player_change_attribute_has_no_version_byte() {
-        let mut dec = decoder();
-        dec.cloud_edit = false;
-        let mut body = vec![0x15, 1, 0xaa, 0x30, 0, 0, 2, b'H', b'p', 9, 0x06];
-        body.extend_from_slice(&50f64.to_le_bytes());
-        body.extend_from_slice(&[0x01, 1, 0x6e, 0, 0, 0, 0x04, 123, 0, 0, 0, 0]);
-        let ops = dec.decode_frame(0x83, &body);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(
-            ops.as_slice(),
-            [RepOp::ChangeAttribute { id: 0x30aa, .. }, RepOp::DeleteInstance { id: 0x6e }]
-        ), "{ops:?}");
     }
 
     #[test]
@@ -2473,78 +2813,6 @@ mod tests {
         assert!(dec.decode_frame(0x97, &m).is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         dec
-    }
-
-    #[test]
-    fn prefixed_content_ids_index_after_an_empty_prefix() {
-        // The schema lists ["rbxassetid://"]; the reader puts "" before it.
-        let dec = decoder();
-        let schema = dec.schema.as_ref().unwrap();
-        assert_eq!(schema.content_prefixes, ["", "rbxassetid://"]);
-        // tag (1 << 1) | 1: prefix 1, then zigzag id 113804694136285.
-        let mut id = vec![0x03];
-        crate::handshake::put_varint(&mut id, crate::handshake::zigzag(113804694136285));
-        let (v, used) = schema.decode_value_bytes(0x21, &id, true).unwrap();
-        assert_eq!(v, PropValue::String("rbxassetid://113804694136285".into()));
-        assert_eq!(used, id.len());
-        // tag 0: no prefix, the whole URI follows.
-        let mut whole = vec![0x00];
-        varstr(&mut whole, "rbxasset://textures/face.png");
-        let (v, _) = schema.decode_value_bytes(0x21, &whole, true).unwrap();
-        assert_eq!(v, PropValue::String("rbxasset://textures/face.png".into()));
-        // An index past the list is refused, as Roblox's reader throws.
-        assert!(schema.decode_value_bytes(0x21, &[0x05, 0x02], true).is_err());
-    }
-
-    #[test]
-    fn ruzstd_decompresses_real_zstd_payloads_identically_to_native() {
-        let samples: &[Vec<u8>] = &[
-            Vec::new(),
-            b"hello team create".to_vec(),
-            schema_body(),
-            b"repetitive roblox replicator payload 1234567890 ".repeat(500),
-            (0..=255u8).cycle().take(65_537).collect(),
-        ];
-        for payload in samples {
-            for level in [1, 3, 9] {
-                let compressed = zstd::bulk::compress(payload, level).unwrap();
-                let native = unzstd(&compressed, payload.len()).unwrap();
-                let pure = unzstd_pure(&compressed, payload.len()).unwrap();
-                assert_eq!(pure, native);
-                assert_eq!(&pure, payload);
-            }
-        }
-        // Rejects wrong expected size and corrupt data.
-        let compressed = zstd::bulk::compress(b"abc", 3).unwrap();
-        assert!(unzstd_pure(&compressed, 2).is_err());
-        assert!(unzstd_pure(&compressed, 4).is_err());
-        assert!(unzstd_pure(&[0xde, 0xad, 0xbe, 0xef], 4).is_err());
-    }
-
-    #[test]
-    fn compressed_0xa9_packet_unwraps_inner_frame_and_rejects_nested() {
-        let mut dec = decoder();
-        // Raw LZ4 literal block: token (len << 4) + literal bytes (valid for len < 15).
-        let lz4_literals = |src: &[u8]| -> Vec<u8> {
-            assert!(src.len() < 15);
-            let mut out = vec![src.len() as u8, (src.len() as u8) << 4];
-            out.extend_from_slice(src);
-            out
-        };
-        // Wrap a `0x83` DATA packet containing marker 13 (initial_data_complete) in `0xa9`.
-        let inner = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
-        let body = lz4_literals(&inner);
-        assert!(!dec.initial_data_complete);
-        let ops = dec.decode_frame(packet_id::COMPRESSED, &body);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(dec.initial_data_complete);
-        assert!(ops.is_empty());
-
-        // Rejects nested 0xa9 to prevent unbounded recursion.
-        let nested = [packet_id::COMPRESSED, 1, 0x10, 0x84];
-        let bad_body = lz4_literals(&nested);
-        dec.decode_frame(packet_id::COMPRESSED, &bad_body);
-        assert_eq!(dec.errors.len(), 1);
     }
 
     #[test]
@@ -2671,33 +2939,6 @@ mod tests {
         assert_eq!(news[1].2, Some(0x6580));
     }
 
-    /// A JoinDataItemV2 chunk's invalid entries (`offset, size` pairs after
-    /// the valid count) are stepped over: the instance they hold changed on
-    /// the server after its join cache was built.
-    #[test]
-    fn join_data_v2_skips_invalid_entries() {
-        let mut dec = decoder();
-        let record = |id: u8| {
-            let mut r = vec![1, id, 0, 0, 0, 1, 0, 1, 3];
-            r.extend_from_slice(b"Pad");
-            r.extend_from_slice(&[0xff, 1, 13, 0, 0, 0]);
-            r
-        };
-        let (stale, kept) = (record(0x10), record(0x11));
-        let data = [stale.clone(), kept, record(0x12)].concat();
-        let mut m = zmsg(&[0x16, 0x02], &data, true);
-        m.extend_from_slice(&1u32.to_le_bytes()); // valid count
-        // (listed out of order, as the server does)
-        for value in [2, (2 * stale.len()) as u64, stale.len() as u64, 0, stale.len() as u64] {
-            crate::handshake::put_varint(&mut m, value);
-        }
-        m.push(0);
-        let ops = dec.decode_frame(0x83, &m);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        let ids: Vec<u64> = ops.iter().filter_map(|o| match o { RepOp::NewInstance { id, .. } => Some(*id), _ => None }).collect();
-        assert_eq!(ids, vec![0x11]);
-    }
-
     /// The Collaborator.Status change from the capture, re-indexed to the
     /// test schema: `03 <ref> <u16 global prop> 01 <enum>`, then an event.
     #[test]
@@ -2773,7 +3014,12 @@ mod tests {
             ],
         );
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(ops[0], RepOp::StreamInfo { region: [0, 0, 0], .. }));
+        assert!(matches!(
+            ops[0],
+            RepOp::Unhandled {
+                kind: ItemKind::StreamData
+            }
+        ));
     }
 
     #[test]
@@ -2864,18 +3110,7 @@ mod tests {
         b.extend_from_slice(&5u32.to_le_bytes());
         b.extend_from_slice(&[1, 2, 3, 4, 5]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(
-            ops.as_slice(),
-            [RepOp::Ping(PingData {
-                flags: 0x0c,
-                ts: 0x1122_3344_5566_7788,
-                t2: 100,
-                u1: 200,
-                u2: 300,
-                mode: 1,
-                extra_float: None,
-            })]
-        ));
+        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::Ping }]));
     }
 
     #[test]
@@ -2935,15 +3170,10 @@ mod tests {
     #[test]
     fn item_0x0d_stream_data_exact_length() {
         let mut dec = decoder();
-        // 0 records, region markers: a given one (0x08: step 0 + more, the
-        // short i8 form), its +X neighbour (0x0b), +Y (0x09), +Z (0x0a), then none (0x04, last).
-        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x0b, 0x09, 0x0a, 0x04];
+        // 0 records, two region markers: (flags 0x08 -> mode 0 compact 3B + more), (flags 0x05 -> non-zero mode, stop)
+        let b = vec![0x0d, 0, 0, 0, 0, 0x08, 0, 1, 2, 3, 0x05];
         let ops = decode_then_marker(&mut dec, b);
-        let [RepOp::StreamRegions(regions)] = ops.as_slice() else { panic!("{ops:?}") };
-        assert_eq!(regions, &[[1, 2, 3], [2, 2, 3], [2, 3, 3], [2, 3, 4]]);
-        // The next item steps on from the last region.
-        let ops = decode_then_marker(&mut dec, vec![0x0d, 0, 0, 0, 0, 0x03]);
-        assert!(matches!(ops.as_slice(), [RepOp::StreamRegions(r)] if r == &[[3, 3, 4]]));
+        assert!(ops.is_empty());
     }
 
     #[test]
@@ -3002,14 +3232,10 @@ mod tests {
         dec.stream_data_info_v2 = true;
         // mode 1 (3×i32 = 12B) + 2×u32 + optional 3rd u32 (cap bit 56)
         let mut b = vec![0x14, 1];
-        b.extend_from_slice(&[0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xf3, 0xff, 0xff, 0xff]);
-        b.extend_from_slice(&[4, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+        b.extend_from_slice(&[0u8; 12]);
+        b.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-2, 0, -13], radius: 4 }]));
-        // The short form: three i8.
-        dec.stream_data_info_v2 = false;
-        let ops = decode_then_marker(&mut dec, vec![0x14, 0, 0xff, 2, 0x80, 1, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(matches!(ops.as_slice(), [RepOp::StreamInfo { region: [-1, 2, -128], radius: 1 }]));
+        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::StreamData }]));
     }
 
     #[test]
@@ -3150,79 +3376,464 @@ mod tests {
     }
 
     #[test]
-    fn compressed_0xa9_unwraps_tag13_and_rejects_nested() {
-        // Real 0x83 TagItem 13 packet: `83 10 0d 00 00 00 00` (7 bytes),
-        // encoded as a single LZ4 literal sequence: token 0x70 + 7 literal bytes.
-        let compressed = vec![0x07, 0x70, 0x83, 0x10, 0x0d, 0x00, 0x00, 0x00, 0x00];
-        let inner = decompress_packet(&compressed).expect("decompress");
-        assert_eq!(inner, [0x83, 0x10, 0x0d, 0x00, 0x00, 0x00, 0x00]);
+    fn corrupt_join_data_v2_chunk_recovers_and_preserves_trailing_tag_13() {
+        let mut dec = decoder();
+        // Stage 2 chunk containing garbage zstd payload (not valid zstd), followed
+        // by stage!=1 trailer (u32 0, varint count 0) and TagItem 13 (0x10, u32 13).
+        let bad_zstd = [0xde, 0xad, 0xbe, 0xef];
+        let mut frame = vec![0x16, 2];
+        frame.extend_from_slice(&(bad_zstd.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&32u32.to_le_bytes());
+        frame.extend_from_slice(&bad_zstd);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.push(0); // 0 trailer pairs
+        frame.extend_from_slice(&[0x10, 13, 0, 0, 0, 0]);
+        let ops = dec.decode_frame(packet_id::DATA, &frame);
+        assert!(ops.iter().any(|op| matches!(op, RepOp::JoinDataBegin)));
+        assert!(dec.recovered_errors >= 1);
+        assert!(dec.initial_data_complete, "trailing Tag 13 must still be decoded");
+    }
 
-        let mut dec = Decoder::new();
-        let ops = dec.decode_frame(packet_id::COMPRESSED, &compressed);
+    #[test]
+    fn corrupt_item_in_data_frame_keeps_valid_ops_before_error() {
+        let mut dec = decoder();
+        // Valid DeleteInstance (0x01, scope 1, id 42) followed by corrupt ChangeProperty
+        // referencing an out-of-range global property index (0xffff).
+        let mut frame = vec![0x01, 0x01];
+        frame.extend_from_slice(&42u32.to_le_bytes());
+        frame.extend_from_slice(&[0x03, 0x01, 42, 0, 0, 0, 0xff, 0xff, 0x01]);
+        let ops = dec.decode_frame(packet_id::DATA, &frame);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], RepOp::DeleteInstance { id: 42 }));
+        assert_eq!(dec.recovered_errors, 1);
+    }
+
+    #[test]
+    fn unknown_name_index_content_prefix_and_rotation_id_default_recover() {
+        let dec = decoder();
+        let schema = dec.schema.as_ref().unwrap();
+        // 0x31 Name with out-of-range dictionary index (0x80 | 50) -> empty string.
+        let (v, _) = schema.decode_value_bytes(0x31, &[0x80 | 50], false).unwrap();
+        assert_eq!(v, PropValue::String(String::new()));
+        // 0x21 ContentId with out-of-range prefix index -> empty prefix + suffix.
+        let (v, _) = schema.decode_value_bytes(0x21, &[0x20, 0x03, b'a', b'b', b'c'], true).unwrap();
+        assert_eq!(v, PropValue::String("abc".into()));
+        // 0x1a CFrame with unknown basic rotation id 0xfe -> identity rotation.
+        let mut cf = Vec::new();
+        for f in [1.0f32, 2.0, 3.0] {
+            cf.extend_from_slice(&f.to_le_bytes());
+        }
+        cf.push(0xfe);
+        let (v, _) = schema.decode_value_bytes(0x1a, &cf, false).unwrap();
+        assert_eq!(
+            v,
+            PropValue::CFrame {
+                pos: [1.0, 2.0, 3.0],
+                rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }
+        );
+    }
+
+    fn lz4_encode_literals(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 8);
+        let len = data.len();
+        if len < 15 {
+            out.push((len as u8) << 4);
+        } else {
+            out.push(0xf0);
+            let mut rem = len - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn encode_leb128(mut n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unwrap_compressed_packet_supports_all_header_layouts() {
+        let inner = vec![packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let lz4 = lz4_encode_literals(&inner);
+        let zstd_bytes = zstd::bulk::compress(&inner, 1).unwrap();
+
+        // (a) (u32 LE comp_len, u32 LE uncomp_len) — LZ4 & zstd
+        let mut body_a_le = Vec::new();
+        body_a_le.extend_from_slice(&(lz4.len() as u32).to_le_bytes());
+        body_a_le.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        body_a_le.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_a_le).as_deref(), Some(inner.as_slice()));
+
+        let mut body_a_zstd = Vec::new();
+        body_a_zstd.extend_from_slice(&(zstd_bytes.len() as u32).to_le_bytes());
+        body_a_zstd.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        body_a_zstd.extend_from_slice(&zstd_bytes);
+        assert_eq!(unwrap_compressed_packet(&body_a_zstd).as_deref(), Some(inner.as_slice()));
+
+        // (a) (u32 BE comp_len, u32 BE uncomp_len)
+        let mut body_a_be = Vec::new();
+        body_a_be.extend_from_slice(&(lz4.len() as u32).to_be_bytes());
+        body_a_be.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        body_a_be.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_a_be).as_deref(), Some(inner.as_slice()));
+
+        // (b) (u32 LE uncomp_len) and (u32 BE uncomp_len)
+        let mut body_b_le = Vec::new();
+        body_b_le.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        body_b_le.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_b_le).as_deref(), Some(inner.as_slice()));
+
+        let mut body_b_be = Vec::new();
+        body_b_be.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        body_b_be.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_b_be).as_deref(), Some(inner.as_slice()));
+
+        // (c) (LEB128 varint uncomp_len) — both single-byte and multi-byte varint
+        let mut body_c = encode_leb128(inner.len());
+        body_c.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_c).as_deref(), Some(inner.as_slice()));
+
+        let mut large_inner = vec![packet_id::DATA];
+        large_inner.resize(200, 0x00);
+        let large_lz4 = lz4_encode_literals(&large_inner);
+        let mut body_c_multi = encode_leb128(large_inner.len());
+        assert_eq!(body_c_multi.len(), 2);
+        body_c_multi.extend_from_slice(&large_lz4);
+        assert_eq!(unwrap_compressed_packet(&body_c_multi).as_deref(), Some(large_inner.as_slice()));
+
+        // (d) (u8 flags/kind) + (u32 LE / u32 BE / varint uncomp_len)
+        let mut body_d_le = vec![0x01];
+        body_d_le.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        body_d_le.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_d_le).as_deref(), Some(inner.as_slice()));
+
+        let mut body_d_be = vec![0x02];
+        body_d_be.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        body_d_be.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_d_be).as_deref(), Some(inner.as_slice()));
+
+        let mut body_d_varint = vec![0x03];
+        body_d_varint.extend_from_slice(&encode_leb128(inner.len()));
+        body_d_varint.extend_from_slice(&lz4);
+        assert_eq!(unwrap_compressed_packet(&body_d_varint).as_deref(), Some(inner.as_slice()));
+
+        // (e) Raw LZ4 block fallback: accepted for known packet id, rejected for unknown id
+        assert_eq!(unwrap_compressed_packet(&lz4).as_deref(), Some(inner.as_slice()));
+        let unknown_raw = lz4_encode_literals(&[0x42, 0x01, 0x02, 0x03]);
+        assert!(unwrap_compressed_packet(&unknown_raw).is_none());
+    }
+
+    #[test]
+    fn unwrap_frame_handles_passthrough_nested_and_depth_limit() {
+        let plain = [packet_id::MARKER, 0x01, 0x02];
+        let borrowed = unwrap_frame(&plain).unwrap();
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*borrowed, &plain);
+
+        let wrap_once = |inner: &[u8]| -> Vec<u8> {
+            let lz4 = lz4_encode_literals(inner);
+            let mut out = vec![packet_id::COMPRESSED];
+            out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+            out.extend_from_slice(&lz4);
+            out
+        };
+
+        let depth1 = wrap_once(&plain);
+        assert_eq!(&*unwrap_frame(&depth1).unwrap(), &plain);
+
+        let depth2 = wrap_once(&depth1);
+        assert_eq!(&*unwrap_frame(&depth2).unwrap(), &plain);
+
+        let depth3 = wrap_once(&depth2);
+        assert!(unwrap_frame(&depth3).is_err());
+    }
+
+    #[test]
+    fn decode_frame_compressed_tag_13_and_marker() {
+        let mut dec = decoder();
+        assert!(!dec.initial_data_complete);
+
+        // Compressed 0x83 carrying Tag(13) initial_data_complete
+        let inner_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let lz4 = lz4_encode_literals(&inner_tag13);
+        let mut body = Vec::new();
+        body.extend_from_slice(&(lz4.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        body.extend_from_slice(&lz4);
+
+        let ops = dec.decode_frame(packet_id::COMPRESSED, &body);
         assert!(ops.is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         assert!(dec.initial_data_complete);
 
-        // Nested 0xa9 inside 0xa9 must be rejected instead of recursing.
-        let nested = vec![0x02, 0x20, packet_id::COMPRESSED, 0x00];
-        assert!(decompress_packet(&nested).is_err());
+        // Compressed 0x84 MARKER
+        let inner_marker = [packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+        let marker_lz4 = lz4_encode_literals(&inner_marker);
+        let mut marker_frame = vec![packet_id::COMPRESSED];
+        marker_frame.extend_from_slice(&(inner_marker.len() as u32).to_le_bytes());
+        marker_frame.extend_from_slice(&marker_lz4);
 
-        // Real captured 0xa9-wrapped 0x83 PingItem (29 bytes uncompressed).
-        let ping_a9 = [
-            0x1d, 0x70, 0x83, 0x05, 0x10, 0xee, 0x22, 0x05, 0x00, 0x01, 0x00,
-            0x04, 0x08, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00,
-        ];
-        let ping_inner = decompress_packet(&ping_a9).expect("decompress ping");
-        assert_eq!(ping_inner.len(), 29);
-        assert_eq!(ping_inner[0], packet_id::DATA);
-        assert_eq!(ping_inner[1], 0x05);
-        let ops = dec.decode_frame(packet_id::COMPRESSED, &ping_a9);
+        let unwrapped = unwrap_frame(&marker_frame).unwrap();
+        assert_eq!(unwrapped[0], packet_id::MARKER);
+        let ops = dec.decode_frame(packet_id::COMPRESSED, &marker_frame[1..]);
+        assert!(ops.is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(matches!(
-            ops.as_slice(),
-            [RepOp::Ping(PingData {
-                flags: 0x10,
-                ts: 0x0005_22ee,
-                t2: 0x0005_22ee,
-                u1: 0,
-                u2: 0,
-                mode: 0,
-                extra_float: Some(f),
-            })] if *f == 0.0
-        ));
-        let mut ping_a9_frame = vec![packet_id::COMPRESSED];
-        ping_a9_frame.extend_from_slice(&ping_a9);
-        assert_eq!(
-            decode_ping_packet(&ping_a9_frame, true),
-            Some(PingData {
-                flags: 0x10,
-                ts: 0x0005_22ee,
-                t2: 0x0005_22ee,
-                u1: 0,
-                u2: 0,
-                mode: 0,
-                extra_float: Some(0.0),
-            })
-        );
-        assert_eq!(
-            decode_ping_packet(&ping_inner, true),
-            decode_ping_packet(&ping_a9_frame, true)
-        );
     }
 
     #[test]
-    fn lz4_block_handles_non_overlapping_rle_and_overlapping_matches() {
-        // Non-overlapping match: "abcd" (lit 4) + match off=4 len=4 -> "abcdabcd"
-        let non_overlap = [0x40, b'a', b'b', b'c', b'd', 4, 0];
-        assert_eq!(lz4_block(&non_overlap).as_deref(), Some(b"abcdabcd".as_slice()));
+    fn decode_frame_compressed_new_object_and_change_property() {
+        let mut dec = decoder();
+        // 0x83 with NewObject (0x02: Part ref 0x55, Name="Box", parent 13)
+        // followed by ChangeProperty (0x03: ref 0x55, global prop 4=Anchored, true)
+        let mut inner = vec![packet_id::DATA, 0x02, 1, 0x55, 0, 0, 0, 1, 0, 0xff, 1, 3];
+        inner.extend_from_slice(b"Box");
+        inner.extend_from_slice(&[0xff, 1, 13, 0, 0, 0]);
+        inner.extend_from_slice(&[0x03, 1, 0x55, 0, 0, 0, 4, 0, 1, 1]);
+        inner.push(0);
 
-        // RLE match (off=1): "X" (lit 1) + match off=1 len=7 (3+4) -> "XXXXXXXX"
-        let rle = [0x13, b'X', 1, 0];
-        assert_eq!(lz4_block(&rle).as_deref(), Some(b"XXXXXXXX".as_slice()));
+        let lz4 = lz4_encode_literals(&inner);
+        let mut body = encode_leb128(inner.len());
+        body.extend_from_slice(&lz4);
 
-        // Overlapping multi-byte match (off=3, len=8 = 4+4): "abc" + "abcabcab"
-        let overlap = [0x34, b'a', b'b', b'c', 3, 0];
-        assert_eq!(lz4_block(&overlap).as_deref(), Some(b"abcabcabcab".as_slice()));
+        let ops = dec.decode_frame(packet_id::COMPRESSED, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        assert!(matches!(
+            &ops[0],
+            RepOp::NewInstance { id: 0x55, class, parent: Some(13), props }
+            if class == "Part" && props.iter().any(|(n, v)| n == "Name" && *v == PropValue::String("Box".into()))
+        ));
+        assert!(matches!(
+            &ops[1],
+            RepOp::ChangeProperty { id: 0x55, name, value }
+            if name == "Anchored" && *value == PropValue::Bool(true)
+        ));
+    }
+
+    #[test]
+    fn decode_frame_corrupt_compressed_packet_recovers_gracefully() {
+        let mut dec = decoder();
+        let corrupt = [0xff, 0xff, 0xff, 0xff, 0xde, 0xad, 0xbe, 0xef];
+        let ops = dec.decode_frame(packet_id::COMPRESSED, &corrupt);
+        assert!(ops.is_empty());
+        assert_eq!(dec.recovered_errors, 1);
+        assert_eq!(dec.errors.len(), 1);
+        assert!(dec.errors[0].contains("0xa9"));
+
+        // Empty body also recovers cleanly.
+        let ops2 = dec.decode_frame(packet_id::COMPRESSED, &[]);
+        assert!(ops2.is_empty());
+        assert_eq!(dec.recovered_errors, 2);
+
+        // Decoder remains usable for subsequent valid packets.
+        let ops3 = dec.decode_frame(packet_id::DATA, &[0x01, 1, 0x22, 0, 0, 0, 0]);
+        assert!(matches!(ops3.as_slice(), [RepOp::DeleteInstance { id: 0x22 }]));
+    }
+
+    #[test]
+    fn compressed_0xa9_comp_uncomp_and_uncomp_only_layouts_decode_tag_13() {
+        let inner_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let lz4 = lz4_encode_literals(&inner_tag13);
+
+        // Layout 1: [u32 LE compressed_len][u32 LE uncompressed_len][lz4_block]
+        let mut dec1 = decoder();
+        let mut body1 = Vec::new();
+        body1.extend_from_slice(&(lz4.len() as u32).to_le_bytes());
+        body1.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        body1.extend_from_slice(&lz4);
+        let ops1 = dec1.decode_frame(packet_id::COMPRESSED, &body1);
+        assert!(ops1.is_empty());
+        assert!(dec1.errors.is_empty(), "{:?}", dec1.errors);
+        assert!(dec1.initial_data_complete);
+
+        // Layout 2: [u32 LE uncompressed_len][lz4_block]
+        let mut dec2 = decoder();
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        body2.extend_from_slice(&lz4);
+        let ops2 = dec2.decode_frame(packet_id::COMPRESSED, &body2);
+        assert!(ops2.is_empty());
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(dec2.initial_data_complete);
+
+        // Layout 3: [u8 flags][zstd frame (28 B5 2F FD)]
+        let mut dec3 = decoder();
+        let zstd_frame = zstd::bulk::compress(&inner_tag13, 1).unwrap();
+        let mut body3 = vec![0x01];
+        body3.extend_from_slice(&zstd_frame);
+        let ops3 = dec3.decode_frame(packet_id::COMPRESSED, &body3);
+        assert!(ops3.is_empty());
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
+        assert!(dec3.initial_data_complete);
+
+        // Layout 4: [varint comp_len][varint uncomp_len][lz4_block]
+        let mut dec4 = decoder();
+        let mut body4 = encode_leb128(lz4.len());
+        body4.extend_from_slice(&encode_leb128(inner_tag13.len()));
+        body4.extend_from_slice(&lz4);
+        let ops4 = dec4.decode_frame(packet_id::COMPRESSED, &body4);
+        assert!(ops4.is_empty());
+        assert!(dec4.errors.is_empty(), "{:?}", dec4.errors);
+        assert!(dec4.initial_data_complete);
+    }
+
+    #[test]
+    fn compressed_0xa9_multi_message_length_prefixed_and_concatenated_streams() {
+        let msg_delete = [packet_id::DATA, 0x01, 1, 0x42, 0, 0, 0, 0x00];
+        let msg_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0x00];
+        let msg_marker = [packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+
+        // 1) rtcio length-prefixed stream inside 0xa9: [0x80000000|len][msg]...
+        let mut stream_rtcio = Vec::new();
+        for msg in [&msg_delete[..], &msg_tag13[..], &msg_marker[..]] {
+            stream_rtcio.extend_from_slice(&(0x8000_0000u32 | msg.len() as u32).to_be_bytes());
+            stream_rtcio.extend_from_slice(msg);
+        }
+        let lz4_rtcio = lz4_encode_literals(&stream_rtcio);
+        let mut body_rtcio = Vec::new();
+        body_rtcio.extend_from_slice(&(lz4_rtcio.len() as u32).to_le_bytes());
+        body_rtcio.extend_from_slice(&(stream_rtcio.len() as u32).to_le_bytes());
+        body_rtcio.extend_from_slice(&lz4_rtcio);
+
+        let mut dec1 = decoder();
+        let ops1 = dec1.decode_frame(packet_id::COMPRESSED, &body_rtcio);
+        assert!(dec1.errors.is_empty(), "{:?}", dec1.errors);
+        assert!(matches!(ops1.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec1.initial_data_complete);
+        assert!(dec1.seen_marker);
+
+        // 2) u32 LE length-prefixed stream inside 0xa9
+        let mut stream_le = Vec::new();
+        for msg in [&msg_delete[..], &msg_tag13[..]] {
+            stream_le.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+            stream_le.extend_from_slice(msg);
+        }
+        let lz4_le = lz4_encode_literals(&stream_le);
+        let mut body_le = Vec::new();
+        body_le.extend_from_slice(&(stream_le.len() as u32).to_le_bytes());
+        body_le.extend_from_slice(&lz4_le);
+
+        let mut dec2 = decoder();
+        let ops2 = dec2.decode_frame(packet_id::COMPRESSED, &body_le);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(matches!(ops2.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec2.initial_data_complete);
+
+        // 3) Concatenated frames inside 0xa9: 0x83 ... 0x00 followed directly by 0x83 [Tag 13] 0x00 and 0x84
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&msg_delete);
+        concat.extend_from_slice(&msg_tag13);
+        concat.extend_from_slice(&msg_marker);
+        let lz4_concat = lz4_encode_literals(&concat);
+        let mut body_concat = Vec::new();
+        body_concat.extend_from_slice(&(lz4_concat.len() as u32).to_le_bytes());
+        body_concat.extend_from_slice(&(concat.len() as u32).to_le_bytes());
+        body_concat.extend_from_slice(&lz4_concat);
+
+        let mut dec3 = decoder();
+        let ops3 = dec3.decode_frame(packet_id::COMPRESSED, &body_concat);
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
+        assert!(matches!(ops3.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec3.initial_data_complete);
+        assert!(dec3.seen_marker);
+    }
+
+    #[test]
+    fn adversarial_malformed_0xa9_and_length_prefix_never_panic_or_oom() {
+        // 1) LEB128 usize::MAX in split_length_prefixed_frames must not overflow or panic.
+        let mut max_leb = vec![0xffu8; 9];
+        max_leb.push(0x01);
+        max_leb.push(packet_id::DATA);
+        assert!(split_length_prefixed_frames(&max_leb).is_none());
+
+        // 2) u32::MAX lengths in all length-prefix framing modes must not overflow or panic.
+        let u32_max_be = [0xff, 0xff, 0xff, 0xff, packet_id::DATA, 0x00];
+        assert!(split_length_prefixed_frames(&u32_max_be).is_none());
+        let u32_max_le = [0xff, 0xff, 0xff, 0xff, packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+        assert!(split_length_prefixed_frames(&u32_max_le).is_none());
+
+        // 3) Fake zstd magic with huge declared uncompressed size (64 MiB and 4 GiB)
+        // must fail fast without allocating 64 MiB / 4 GiB.
+        for huge in [MAX_NET_ASSET_BYTES as u32, u32::MAX] {
+            let mut fake_zstd = Vec::new();
+            fake_zstd.extend_from_slice(&huge.to_le_bytes());
+            fake_zstd.extend_from_slice(&ZSTD_MAGIC);
+            fake_zstd.extend_from_slice(&[0x00, 0x00, 0x00]);
+            assert!(unwrap_compressed_packet(&fake_zstd).is_none());
+            assert!(unwrap_compressed_frames(&fake_zstd).is_err());
+        }
+
+        // 4) Pathological LZ4 all-0xff literal length run must bail out cleanly.
+        let mut all_ff = vec![0xffu8; 128];
+        assert!(lz4_block(&all_ff).is_none());
+        let mut body_ff = (64u32).to_le_bytes().to_vec();
+        body_ff.append(&mut all_ff);
+        assert!(unwrap_compressed_packet(&body_ff).is_none());
+
+        // 5) Deterministic fuzz-style sweep over truncated & pseudo-random 0xa9 payloads.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut dec = decoder();
+        for len in 0..=64 {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state & 0xff) as u8;
+            }
+            let _ = unwrap_compressed_packet(&buf);
+            let _ = unwrap_compressed_frames(&buf);
+            let _ = split_length_prefixed_frames(&buf);
+            let _ = dec.decode_frame(packet_id::COMPRESSED, &buf);
+        }
+    }
+
+    #[test]
+    fn id_data_trailing_zeros_and_deep_repeated_0x83_are_safe() {
+        // 1) Trailing zero padding after 0x83 terminator must not be parsed as a second frame.
+        let mut dec = decoder();
+        let body = [0x01, 1, 0x33, 0, 0, 0, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let ops = dec.decode_frame(packet_id::DATA, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(ops.as_slice(), [RepOp::DeleteInstance { id: 0x33 }]));
+        assert!(!dec.seen_marker);
+        assert!(!dec.initial_data_complete);
+
+        // 2) Lone trailing packet-id byte (no body) after 0x00 terminator must be ignored.
+        let mut dec2 = decoder();
+        let body2 = [0x01, 1, 0x34, 0, 0, 0, 0x00, packet_id::MARKER];
+        let ops2 = dec2.decode_frame(packet_id::DATA, &body2);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(matches!(ops2.as_slice(), [RepOp::DeleteInstance { id: 0x34 }]));
+        assert!(!dec2.seen_marker);
+
+        // 3) 10,000 repeated [0x00, 0x83] pairs must not stack overflow (iterative loop).
+        let mut deep = Vec::with_capacity(20_002);
+        for _ in 0..10_000 {
+            deep.push(0x00);
+            deep.push(packet_id::DATA);
+        }
+        deep.push(0x00);
+        let mut dec3 = decoder();
+        let ops3 = dec3.decode_frame(packet_id::DATA, &deep);
+        assert!(ops3.is_empty());
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
     }
 }

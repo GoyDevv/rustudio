@@ -6,7 +6,7 @@ use rapier3d::prelude as rp;
 use rbx_dom_weak::types::Ref;
 use rustc_hash::FxHashMap;
 
-use super::body::{flag, BodySet, SolveSpan, NONE};
+use super::body::{flag, BodySet, NONE};
 use super::contact::{self, ContactStore};
 use super::dual::{self, BodyRec, ConnSrc, DualBatch, LevelCfg, MassRec};
 use super::island::Islands;
@@ -25,6 +25,16 @@ struct LevelChange {
     level: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SolveSpan {
+    from_pos: Vec3,
+    from_rot: Quat,
+    to_pos: Vec3,
+    to_rot: Quat,
+    level: u8,
+    tick: u64,
+}
+
 pub struct StudioSolver {
     /// Which Studio solver: `Studio` = the legacy one (dual LDL + PGS, what 0.747
     /// runs at NextGenerationPhysicsSolver = Default), `StudioNextGen` = primal.
@@ -33,10 +43,6 @@ pub struct StudioSolver {
     /// throttle.rs): only the bodies in `throttle_exempt` (Humanoid assemblies) step.
     pub throttled: bool,
     pub throttle_exempt: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
-    /// Bodies held still on every tick while the client's streaming integrity
-    /// pauses them (physics.rs `set_stream_pause`): frozen like a throttled tick's
-    /// environment, their velocity kept for when they go on.
-    pub paused: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
     /// An environment catch-up tick at this phase (physics.rs `catch_up_environment`): the
     /// reverse of a throttled tick. The bodies in `throttle_exempt` (Humanoid assemblies,
     /// the client's stand-ins) are held still and everything else steps the tick a
@@ -81,6 +87,7 @@ pub struct StudioSolver {
     /// instructions under RUSTUDIO_BENCH_INSTR), taken by `take_costs` on the
     /// calling thread (bench sections are per thread). Order: STAGES.
     pub costs: [f64; 5],
+    spans: Vec<Option<SolveSpan>>,
 }
 
 impl StudioSolver {
@@ -89,7 +96,6 @@ impl StudioSolver {
             path,
             throttled: false,
             throttle_exempt: Default::default(),
-            paused: Default::default(),
             env_phase: None,
             cfg: Default::default(),
             bodies: Default::default(),
@@ -114,6 +120,7 @@ impl StudioSolver {
             prim_id: Default::default(),
             shape_class: Vec::new(),
             costs: [0.0; 5],
+            spans: Vec::new(),
         }
     }
 }
@@ -180,7 +187,8 @@ fn state_hash(s: &StudioSolver) {
 /// and external force / torque>` line: the tick's inputs, so a run-to-run split can be told
 /// from the inputs (a collider an Animator moved, a Humanoid's force) or from the step.
 fn input_hash(s: &StudioSolver, world: &rp::PhysicsWorld) {
-    if std::env::var_os("RUSTUDIO_SOLVER_HASH").is_none() {
+    static HASH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*HASH_ENABLED.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_HASH").is_some()) {
         return;
     }
     use std::hash::{Hash, Hasher};
@@ -369,7 +377,7 @@ impl StudioSolver {
             self.islands.set_due(phase);
             // JOINTS: force items (JOINT I.14) on body A's own solve tick, and the
             // spring arbiter's slot-2 requests (JOINT §5).
-            self.joints.apply_forces(&mut self.bodies, &self.islands, gravity);
+            self.joints.apply_forces(&mut self.bodies, &self.islands);
             self.joints.winch_callbacks(&self.bodies, &self.islands, h);
             self.joints.apply_level_requests(&mut self.bodies);
             if self.cfg.max_level > 1 {
@@ -407,16 +415,12 @@ impl StudioSolver {
             b.flags[s] &= !flag::FROZEN;
         }
         let env_only = self.env_phase.is_some();
-        let throttled = self.throttled || env_only;
-        if !throttled && self.paused.is_empty() {
+        if !self.throttled && !env_only {
             return;
         }
         for s in 0..b.len() {
             let f = b.flags[s];
-            let h = &b.handle[s];
-            if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE)
-                && (self.paused.contains(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
-            {
+            if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE) && self.throttle_exempt.contains(&b.handle[s]) == env_only {
                 b.flags[s] = (f & !flag::AWAKE) | flag::FROZEN;
             }
         }
@@ -454,21 +458,13 @@ impl StudioSolver {
         (sp.written_pos == pos && sp.written_rot == rot).then(|| super::body::m3::to_glam(&sp.r))
     }
 
-    /// Where a body between two solves of its level is drawn: after a frame's
-    /// last world step, an adaptive level-L body solved over L ticks shows the
-    /// pose k/L of the way from where that solve began to where it ended
-    /// (k = world ticks since it began, linearly interpolated position and
-    /// slerped rotation), and the solve's end once k reaches L. Draw-only:
-    /// the world steps on from the solve's end.
-    /// None: show the body as it is (level 1, a solve's end, or a body moved
-    /// since its solve — a teleport or a CFrame write is not blended).
     pub fn shown_pose(&self, b: rp::RigidBodyHandle, pos: Vec3, rot: glam::Quat) -> Option<(Vec3, glam::Quat)> {
         let (i, g) = b.into_raw_parts();
         let p = self.bodies.persist.get(i as usize)?;
         if !p.live || p.generation != g {
             return None;
         }
-        let span = p.span?;
+        let span = self.spans.get(i as usize).copied().flatten()?;
         let k = self.ticks.checked_sub(span.tick)?;
         if k == 0 || k >= u64::from(span.level) {
             return None;
@@ -726,11 +722,7 @@ impl StudioSolver {
             rows += w.rows;
             for o in w.out.drain(..) {
                 let s = o.slot as usize;
-                let mut persist = o.persist;
-                // A level-2+ solve on a world tick (not an environment catch-up
-                // tick, which runs behind the world): where it began, for
-                // `shown_pose`. Any other solve ends the last one's span.
-                persist.span = (o.dirty && o.level > 1 && self.env_phase.is_none()).then(|| SolveSpan {
+                let span = (o.dirty && o.level > 1 && self.env_phase.is_none()).then(|| SolveSpan {
                     from_pos: self.bodies.pos[s],
                     from_rot: self.bodies.rot[s],
                     to_pos: o.pos,
@@ -748,7 +740,11 @@ impl StudioSolver {
                     self.bodies.flags[s] |= flag::DIRTY | flag::STUDIO_POSE;
                 }
                 let idx = self.bodies.handle[s].into_raw_parts().0 as usize;
-                self.bodies.persist[idx] = persist;
+                if self.spans.len() <= idx {
+                    self.spans.resize(idx + 1, None);
+                }
+                self.spans[idx] = span;
+                self.bodies.persist[idx] = o.persist;
             }
             for (c, kept) in w.kept.drain(..) {
                 self.contacts.conn_mut(c as usize).kept = kept;
@@ -880,7 +876,6 @@ struct BodyOut {
     /// Studio's R after the solve (STEP §4.2 [L2]).
     mat: Mat3,
     pos: Vec3,
-    /// The island level it was solved at (ticks the solve spans).
     level: u8,
     persist: super::body::Persist,
 }
@@ -1051,10 +1046,6 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
             let dv = (rec.vf + Vec3::new(u[0], u[4], u[8])) - rec.v0;
             let dw = (rec.wf + Vec3::new(u[2], u[6], u[10])) - rec.w0;
             p.sleep.asleep_solve(dv, dw, phase, sh.cfg.max_level);
-            // The Force items' accumulators were read by this solve's free
-            // velocity, as an awake body's are (cleared below): kept, they
-            // added up over the asleep ticks and came out all at once on
-            // waking (a resting VectorForce body kicked up about once a second).
             p.f_solver = Vec3::ZERO;
             p.t_solver = Vec3::ZERO;
             let b = sh.bodies;

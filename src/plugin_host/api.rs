@@ -817,7 +817,11 @@ fn core_newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> ml
             if let Some(mut s) = lua.app_data_mut::<SelectionExtras>() {
                 s.active = target;
             }
-            world(lua)?.fire(r, "Changed", vec![lstr(lua, "ActiveInstance")?]);
+            {
+                let mut w = world(lua)?;
+                w.fire(r, "Changed", vec![lstr(lua, "ActiveInstance")?]);
+                w.fire(r, "Changed:ActiveInstance", vec![]);
+            }
             Ok(true)
         }
         ("Selection", "ShowActiveInstanceHighlight") => {
@@ -871,7 +875,7 @@ fn core_call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -
             ret1(Value::Boolean(v))
         })(),
         ("Plugin", "Activate") => (|| {
-            let exclusive = arg_bool(args, 1)?;
+            let exclusive = arg_bool_or(args, 1, false);
             activate(lua, this, exclusive)?;
             ret0()
         })(),
@@ -1004,8 +1008,8 @@ fn set_selection(lua: &Lua, sel: Ref, rule: SelFire, f: impl FnOnce(Vec<Ref>) ->
         // task.wait). The edit VM's host fires them at the end of the frame
         // (PluginHost::tick); a Play copy has no host: at once.
         if w.mode == RunMode::Edit {
-            let seq = w.conn_seq();
             drop(w);
+            let seq = world(lua).map(|w| w.conn_seq()).unwrap_or(0);
             if let Some(mut v) = vm::vm(lua) {
                 v.selection_fires.push(seq);
             }
@@ -1026,6 +1030,14 @@ pub(crate) fn activate(lua: &Lua, this: Ref, exclusive: bool) -> mlua::Result<()
         let mut v = vm::vm(lua).ok_or_else(|| rt_err("This Plugin is not loaded"))?;
         let id = v.by_root(this).map(|p| p.id).ok_or_else(|| rt_err("This Plugin is not loaded"))?;
         if v.active == Some(id) {
+            if exclusive {
+                if let Some(p) = v.plugins.iter_mut().find(|p| p.id == id) {
+                    if !p.exclusive_mouse {
+                        p.exclusive_mouse = true;
+                        v.activation_seq += 1;
+                    }
+                }
+            }
             return Ok(());
         }
         let prev = v.active.and_then(|a| v.by_id(a).map(|p| p.root));

@@ -44,7 +44,7 @@ impl crate::app::Editor {
     pub(crate) fn live_draft_state(&self, reference: Ref) -> DraftState {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else { return DraftState::NotLive };
         let Some(id) = live.model.server_id(reference) else { return DraftState::NotLive };
-        if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+        if live.script_commits.values().any(|(script, _, _)| *script == id) {
             return DraftState::Committing;
         }
         match live.drafts.get(id) {
@@ -72,21 +72,6 @@ impl crate::app::Editor {
             unsynced: live.unsynced.len(),
             sync_failed: live.sync_failed,
         })
-    }
-
-    /// Unsynced Team Create edits recorded from `since..`, returning the new
-    /// total length and `(reference, path)` for each new entry.
-    pub(crate) fn live_unsynced_since(&self, since: usize) -> Option<(usize, Vec<(Option<Ref>, Option<String>)>)> {
-        let live = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id))?;
-        let total = live.unsynced.len();
-        let items = live
-            .unsynced
-            .get(since..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|u| (u.reference, u.path.clone()))
-            .collect();
-        Some((total, items))
     }
 
     /// Scripts of the live document with a draft.
@@ -125,7 +110,7 @@ impl crate::app::Editor {
         let commits: Vec<J> = live
             .script_commits
             .values()
-            .map(|(id, at, _, _)| json!({ "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")), "seconds": at.elapsed().as_secs_f32() }))
+            .map(|(id, at, _)| json!({ "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")), "seconds": at.elapsed().as_secs_f32() }))
             .collect();
         let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| l).collect();
         json!({
@@ -135,7 +120,7 @@ impl crate::app::Editor {
             "place_name": live.origin.as_ref().map(|o| o.name.clone()),
             "instances": live.model.instance_count(),
             "sync_failed": live.sync_failed,
-            "unsynced": live.unsynced.iter().map(|u| &u.message).collect::<Vec<_>>(),
+            "unsynced": live.unsynced,
             "sent_last_10s": recent,
             "seconds_since_last_send": live.sent.back().map(|(at, _)| at.elapsed().as_secs_f32()),
             "drafts": drafts,
@@ -160,13 +145,13 @@ impl crate::app::Editor {
         if draft.submitted {
             return Ok("already sent".into());
         }
-        if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+        if live.script_commits.values().any(|(script, _, _)| *script == id) {
             return Ok("a commit is already waiting for the server".into());
         }
         let conflict = live.drafts.conflict(id);
-        let text = live.drafts.commit_text(id, conflict || replace)?;
+        let text = live.drafts.commit_text(id, replace)?;
         let inst = self.game.doc.dom.get_by_ref(reference).ok_or("The script was removed")?;
-        let guid = inst.properties.get(&"ScriptGuid".into()).and_then(|v| if let rbx_types::Variant::String(g) = v { Some(g.clone()) } else { None });
+        let guid = inst.properties.get(&"ScriptGuid".into()).and_then(|v| match v { rbx_types::Variant::String(g) if !g.is_empty() => Some(g.clone()), _ => None });
         let class = inst.class.to_string();
         if let (Some(service), Some(guid)) = (live.script_service, guid) {
             if !live.script_configuration_sent {
@@ -180,7 +165,7 @@ impl crate::app::Editor {
             let base = live.drafts.source(id).ok_or("The server source is unavailable")?;
             let args = rustudio_net::scripts::replace(request, &guid, base, &text);
             live.session.send_event(service, "LiveScriptingService".into(), "SendAtomicOperation".into(), args).map_err(|e| e.to_string())?;
-            live.script_commits.insert(request, (id, Instant::now(), text, false));
+            live.script_commits.insert(request, (id, Instant::now(), text));
             Ok(if conflict { "commit sent, replacing a newer server version; waiting for the server".into() } else { "commit sent; waiting for the server".into() })
         } else {
             live.session.send_property(id, class, "Source".into(), rustudio_net::replicator::PropValue::String(text)).map_err(|e| e.to_string())?;

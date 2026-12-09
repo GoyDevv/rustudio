@@ -17,14 +17,6 @@ pub trait TabViewer {
     /// The title to be displayed in the tab bar.
     fn title(&mut self, tab: &mut Self::Tab) -> WidgetText;
 
-    /// rustudio: optional leading icon size (square) painted before the tab title.
-    fn tab_icon(&mut self, _tab: &mut Self::Tab) -> Option<f32> {
-        None
-    }
-
-    /// rustudio: paint the leading tab icon inside `rect`.
-    fn paint_tab_icon(&mut self, _ui: &mut Ui, _tab: &mut Self::Tab, _rect: egui::Rect) {}
-
     /// Actual tab content.
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab);
 
@@ -45,6 +37,14 @@ pub trait TabViewer {
 
     /// rustudio: the tab's pop-out button was clicked.
     fn on_pop_out(&mut self, _tab: &mut Self::Tab) {}
+
+    /// rustudio: whether the tab shows a minimize button left of pop-out/close.
+    fn show_minimize_button(&self, _tab: &Self::Tab) -> bool {
+        false
+    }
+
+    /// rustudio: the tab's minimize button was clicked.
+    fn on_minimize(&mut self, _tab: &mut Self::Tab) {}
 
     /// rustudio: whether the tab's context menu has egui_dock's own "Eject"
     /// (a new floating window; rustudio's menu has Pop Out instead).
@@ -118,24 +118,6 @@ pub trait TabViewer {
 
     /// Sets custom style for given tab.
     fn tab_style_override(&self, _tab: &Self::Tab, _global_style: &TabStyle) -> Option<TabStyle> {
-        None
-    }
-
-    /// rustudio: per-leaf style override with access to all tabs in the leaf.
-    /// Defaults to [`Self::tab_style_override`].
-    fn leaf_tab_style_override(
-        &self,
-        _tabs: &[Self::Tab],
-        tab: &Self::Tab,
-        global_style: &TabStyle,
-    ) -> Option<TabStyle> {
-        self.tab_style_override(tab, global_style)
-    }
-
-    /// rustudio: override `TabBarStyle::fill_tab_bar` per leaf.
-    /// `Some(false)` uses compact content-sized tabs aligned to the left;
-    /// `Some(true)` stretches tabs across the tab bar; `None` uses the style default.
-    fn fill_tab_bar(&self, _tabs: &[Self::Tab]) -> Option<bool> {
         None
     }
 

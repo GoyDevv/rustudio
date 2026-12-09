@@ -579,10 +579,128 @@
    "source": "Studio (offline Studio) Play: CurrentCamera LookVector.Y −0.2599; matched by the CameraModule in rustudio"
   },
   {
-   "name": "game PointerAction wheel per notch",
+   "name": "game wheel input per notch",
    "group": "camera",
    "value": 0.5,
-   "source": "Studio (offline Studio): one Qt wheel event of −3/+2/−1 notches zoomed the camera (PointerAction) 12.5 → 23.375 → 14.917 → 19.146 studs (ZoomController step at 0.5 per notch); a MouseWheel InputObject's Position.Z is 1 a notch (Roblox, devforum 3505033)"
+   "source": "Studio (offline Studio): one Qt wheel event of −3/+2/−1 notches zoomed 12.5 → 23.375 → 14.917 → 19.146 studs (ZoomController step at 0.5 per notch)"
+  },
+  {
+   "name": "pinch zoom notches per doubling",
+   "group": "camera",
+   "value": 4,
+   "unit": "notches",
+   "estimated": true,
+   "source": "touch screens: a pinch that doubles the finger distance zooms like 4 wheel notches, in either camera"
+  },
+  {
+   "name": "touch hold before press",
+   "group": "controls",
+   "value": 320,
+   "unit": "ms",
+   "estimated": true,
+   "source": "touch screens: a finger still this long is a press, then a drag; Android's own long-press timeout is 400 ms"
+  },
+  {
+   "name": "touch slop",
+   "group": "controls",
+   "value": 8,
+   "unit": "points",
+   "estimated": true,
+   "source": "touch screens: moved this far before the hold, the finger scrolls or turns the camera; Android's touch slop is 8 dp"
+  },
+  {
+   "name": "touch fling stop speed",
+   "group": "controls",
+   "value": 40,
+   "unit": "points/s",
+   "estimated": true
+  },
+  {
+   "name": "touch fling decay",
+   "group": "controls",
+   "value": 2.8,
+   "unit": "1/s",
+   "estimated": true,
+   "source": "fling speed halves about every 0.25 s"
+  },
+  {
+   "name": "touch fling speed window",
+   "group": "controls",
+   "value": 100,
+   "unit": "ms",
+   "estimated": true,
+   "source": "the lift's speed is averaged over the finger's last 100 ms"
+  },
+  {
+   "name": "touch stick radius",
+   "group": "controls",
+   "value": 56,
+   "unit": "points",
+   "estimated": true,
+   "source": "Play: the movement stick's knob moves this far from where the finger landed (Roblox's dynamic thumbstick is about this size)"
+  },
+  {
+   "name": "touch stick dead zone",
+   "group": "controls",
+   "value": 10,
+   "unit": "points",
+   "estimated": true
+  },
+  {
+   "name": "touch jump button size",
+   "group": "controls",
+   "value": 72,
+   "unit": "points",
+   "estimated": true,
+   "source": "Play: Roblox's jump button is 70 × 70"
+  },
+  {
+   "name": "touch jump button margin",
+   "group": "controls",
+   "value": 28,
+   "unit": "points",
+   "estimated": true,
+   "source": "Play: distance from the view's bottom-right corner"
+  },
+  {
+   "name": "touch tap time",
+   "group": "controls",
+   "value": 300,
+   "unit": "ms",
+   "estimated": true,
+   "source": "the game's fingers: lifted within this of landing (and within the tap slop) a finger is a tap: UserInputService.TouchTap / TouchTapInWorld, GuiObject.TouchTap; Android's tap timeout is 300 ms"
+  },
+  {
+   "name": "touch tap slop",
+   "group": "controls",
+   "value": 12,
+   "unit": "px",
+   "estimated": true,
+   "source": "the game's fingers: a tap moves less than this"
+  },
+  {
+   "name": "touch long press (game)",
+   "group": "controls",
+   "value": 500,
+   "unit": "ms",
+   "estimated": true,
+   "source": "the game's fingers: a finger still this long is UserInputService.TouchLongPress (iOS's long-press recognizer default, which Roblox's gestures follow)"
+  },
+  {
+   "name": "touch pan slop",
+   "group": "controls",
+   "value": 10,
+   "unit": "px",
+   "estimated": true,
+   "source": "the game's fingers: moved this far, a finger starts UserInputService.TouchPan (iOS's pan recognizer starts at 10 pt)"
+  },
+  {
+   "name": "touch swipe speed",
+   "group": "controls",
+   "value": 1000,
+   "unit": "px/s",
+   "estimated": true,
+   "source": "the game's fingers: a pan lifted faster than this (and longer than 50 px) is UserInputService.TouchSwipe"
   },
   {
    "name": "game camera right-drag turn",
@@ -752,6 +870,12 @@
    "group": "character",
    "value": "Studio's StarterPlayerScripts/PlayerModule.module (CameraModule 25338, ControlModule 24195 chars)",
    "source": "Studio (offline Studio) Play: client PlayerScripts source lengths equal the install's files"
+  },
+  {
+   "name": "default PlayerScripts layout",
+   "group": "character",
+   "value": "Workspace.PlayerScriptsUseInputActionSystem Default or Disabled: PlayerScriptsLoader + PlayerModule + RbxCharacterSounds in StarterPlayerScripts (the client's PlayerScripts); Enabled: StarterPlayer.PlayerModule (PlayerScripts.rbxp, InputContexts) + RbxCharacterSounds. PLAYER_SCRIPTS_DEFAULT_IAS = false",
+   "source": "Roblox's rollout (devforum Input Action System: PlayerScripts rollout, t/4678416): phase 1 through 2026 Default = Disabled, phase 2 early 2027 Default = Enabled; a live Baseplate's Player.PlayerScripts holds the three"
   },
   {
    "name": "default Animate (R15)",
@@ -988,53 +1112,10 @@
    "estimated": true
   },
   {
-   "name": "draw sync budget",
-   "group": "performance",
-   "value": 4,
-   "unit": "ms per frame",
-   "estimated": true
-  },
-  {
-   "name": "animation clip load budget",
-   "group": "performance",
-   "value": 4,
-   "unit": "ms per Animator step",
-   "estimated": true
-  },
-  {
-   "name": "asset worker threads",
-   "group": "performance",
-   "value": 4,
-   "unit": "threads at most (half the cores, at least one)",
-   "estimated": true
-  },
-  {
-   "name": "mesh upload budget",
-   "group": "performance",
-   "value": [8388608, 3],
-   "unit": "bytes, ms per frame",
-   "estimated": true
-  },
-  {
-   "name": "GPU worker exit wait",
-   "group": "performance",
-   "value": 2,
-   "unit": "s",
-   "estimated": true
-  },
-  {
    "name": "script frame budget",
    "group": "scripts",
    "value": 6,
    "unit": "ms per side",
-   "estimated": true
-  },
-  {
-   "name": "display waits for the gameplay step",
-   "group": "performance",
-   "value": 66.7,
-   "unit": "ms",
-   "source": "Studio draws the state its DataModel step left; the bound (one 1/15 s frame) is estimated",
    "estimated": true
   },
   {
@@ -1122,39 +1203,25 @@
    "source": "Humanoid:MoveTo docs"
   },
   {
-   "name": "explosion blast radius max",
+   "name": "explosion push",
    "group": "game",
-   "value": 100,
-   "unit": "studs",
-   "source": "Roblox Studio 0.746 Explosion::setBlastRadius"
+   "value": 0.0004,
+   "unit": "studs/s per (BlastPressure/mass)",
+   "estimated": true
   },
   {
-   "name": "explosion impulse scale",
+   "name": "explosion max speed",
    "group": "game",
-   "value": 0.00021929825,
-   "unit": "1/4560 (impulse = dir * r^2 * BlastPressure / 4560)",
-   "source": "Roblox Studio 0.746 Explosion blast impulse"
+   "value": 150,
+   "unit": "studs/s",
+   "estimated": true
   },
   {
-   "name": "explosion angular impulse factor",
+   "name": "explosion flash",
    "group": "game",
-   "value": 0.5,
-   "unit": "x (torque impulse = linearImpulse * 0.5 * primRadius)",
-   "source": "Roblox Studio 0.746 Explosion blast torque"
-  },
-  {
-   "name": "explosion max part radius ratio",
-   "group": "game",
-   "value": 2,
-   "unit": "x BlastRadius (parts with primRadius >= 2 * BlastRadius are skipped)",
-   "source": "Roblox Studio 0.746 Explosion blast filter"
-  },
-  {
-   "name": "explosion lifetime base",
-   "group": "game",
-   "value": 3,
-   "unit": "s ((r >= 1 ? 3 - 1/r : 3) / max(TimeScale, 0.01))",
-   "source": "Roblox Studio 0.746 Explosion auto-cleanup"
+   "value": 0.6,
+   "unit": "s",
+   "estimated": true
   },
   {
    "name": "chat line time",
@@ -1188,6 +1255,20 @@
    "value": 58,
    "unit": "px",
    "source": "Roblox Studio (offline Studio, Play, 863x675 view): GuiService:GetGuiInset() = (0, 58); ScreenGui without IgnoreGuiInset 863x617 at (0,0), with it 863x675 at (0,-58)"
+  },
+  {
+   "name": "gui top bar free area left",
+   "group": "gui",
+   "value": 72,
+   "unit": "px",
+   "source": "the CoreScripts' TopBar constants (Studio's ExtraContent/scripts/CoreScripts/Modules/TopBar/Constants.lua): ScreenSideOffset 16 + TopBarButtonHeight 44 + TopBarPadding 12 past the Roblox button; GuiService.TopbarInset.Min.X and where a ScreenInsets TopbarSafeInsets ScreenGui starts, with Roblox's chat off (this build's bar, not a measurement of Roblox's unibar)"
+  },
+  {
+   "name": "gui top bar free area left with chat",
+   "group": "gui",
+   "value": 128,
+   "unit": "px",
+   "source": "the same with the chat button (TopBarPadding 12 + TopBarButtonHeight 44) after the Roblox button"
   },
   {
    "name": "gui font em per text size",
@@ -2337,329 +2418,6 @@
    "group": "terrain",
    "value": "surfaces over the camera only (normal y >= 0.5, seen from below)",
    "source": "offline Studio: terrain Place A (surface drawn) and Place B F4 (no water walls)"
-  },
-  {
-   "name": "device simulator fit padding",
-   "group": "device simulator",
-   "value": 17,
-   "unit": "px",
-   "source": "Roblox Studio's Device Simulator, measured: iPhone 14's frame 17 px from a 718 px panel's edges upright, its buttons 17-19 px in landscape"
-  },
-  {
-   "name": "device simulator screen size rounding",
-   "group": "device simulator",
-   "value": "floor(floor(points × scale) / scale)",
-   "source": "Roblox Studio's Device Simulator, measured: iPhone 14 844x390 reports 843x389 fitted in a 1914x718 panel"
-  },
-  {
-   "name": "device simulator bar height",
-   "group": "device simulator",
-   "value": 27,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, 1:1 capture of the simulator bar"
-  },
-  {
-   "name": "device simulator pill height",
-   "group": "device simulator",
-   "value": 22,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, 1:1 capture"
-  },
-  {
-   "name": "device simulator bar icon size",
-   "group": "device simulator",
-   "value": 13,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, measured: 12-14 px glyphs"
-  },
-  {
-   "name": "device simulator bar button step",
-   "group": "device simulator",
-   "value": 20,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, measured: 19-20 px from one bar button to the next"
-  },
-  {
-   "name": "device simulator bar text size",
-   "group": "device simulator",
-   "value": 12.5,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, the pills' cap height",
-   "estimated": true
-  },
-  {
-   "name": "device simulator scroll bar",
-   "group": "device simulator",
-   "value": 8,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, measured: 12 screen px at 1.5x"
-  },
-  {
-   "name": "device simulator dropdown width",
-   "group": "device simulator",
-   "value": 168,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, measured: 250 screen px at 1.5x"
-  },
-  {
-   "name": "device simulator dropdown row",
-   "group": "device simulator",
-   "value": 17.5,
-   "unit": "px",
-   "source": "Roblox Studio 0.748, measured: 26 screen px at 1.5x"
-  },
-  {
-   "name": "device simulator calibrate card",
-   "group": "device simulator",
-   "value": [3.37, 2.125],
-   "unit": "in",
-   "source": "Studio's Calibrate text: an ID card, 8.56 cm or 3.37 in wide"
-  },
-  {
-   "name": "device simulator calibrate range",
-   "group": "device simulator",
-   "value": [
-    80,
-    250,
-    96
-   ],
-   "unit": "DPI",
-   "source": "Roblox Studio's Calibrate physical scaling: 80 at the slider's left end, 96 default; the top end from the slider position (+-5)"
-  },
-  {
-   "name": "device simulator custom device limits",
-   "group": "device simulator",
-   "value": {
-    "name": 200,
-    "width": [
-     1,
-     7680
-    ],
-    "height": [
-     1,
-     4320
-    ],
-    "ppi": [
-     72,
-     10000
-    ],
-    "keyboard": [
-     0,
-     4320
-    ],
-    "memory_min_gb": 0.5
-   },
-   "source": "Roblox Studio's StudioDeviceSimulatorService:CreateDeviceAsync errors and its Manage devices dialog"
-  },
-  {
-   "name": "touch long press",
-   "group": "device simulator",
-   "value": 0.5,
-   "unit": "s",
-   "source": "Roblox Studio's Device Simulator, measured: TouchLongPress Begin after 0.5 s"
-  },
-  {
-   "name": "touch rotate start",
-   "group": "device simulator",
-   "value": 0.1,
-   "unit": "rad",
-   "source": "Roblox Studio's Device Simulator, measured: TouchRotate begins past about 0.1"
-  },
-  {
-   "name": "touch tap slop",
-   "group": "device simulator",
-   "value": 8,
-   "unit": "points",
-   "estimated": true
-  },
-  {
-   "name": "touch swipe speed",
-   "group": "device simulator",
-   "value": 400,
-   "unit": "points/s",
-   "estimated": true
-  },
-  {
-   "name": "touch marker size",
-   "group": "device simulator",
-   "value": 46,
-   "unit": "points",
-   "source": "Roblox Studio's Device Simulator, measured: about 46 points across"
-  },
-  {
-   "name": "UseFixedSimulation Default is on",
-   "group": "server authority",
-   "value": false,
-   "unit": "bool",
-   "source": "Roblox's RolloutState docs and the Server Authority Full Release post: Default follows the rollout phase; fixed simulation is opt-in today"
-  },
-  {
-   "name": "NextGenerationReplication Default is on",
-   "group": "server authority",
-   "value": false,
-   "unit": "bool",
-   "source": "Roblox's RolloutState docs and the Server Authority Full Release post: Default follows the rollout phase; opt-in today"
-  },
-  {
-   "name": "simulation rate",
-   "group": "server authority",
-   "value": 60,
-   "unit": "frames/s",
-   "source": "Roblox docs, Enum.StepFrequency (the simulation pipeline runs at 60 Hz); Studio 0.749"
-  },
-  {
-   "name": "most simulation frames per rendered frame",
-   "group": "server authority",
-   "value": 4,
-   "unit": "frames",
-   "source": "measured, Studio 0.749: frames of 0.9-1.0 s ran 4 on the server, the rest dropped"
-  },
-  {
-   "name": "StepFrequency periods (Hz60, Hz30, Hz15, Hz10, Hz5, Hz1)",
-   "group": "server authority",
-   "value": [1, 2, 4, 6, 12, 60],
-   "unit": "simulation frames",
-   "source": "Roblox docs (each frequency divides the 60 Hz base rate); Studio 0.749: deltaTime = period / 60"
-  },
-  {
-   "name": "prediction radius growth",
-   "group": "server authority",
-   "value": 5.3,
-   "unit": "studs/s",
-   "source": "measured, Studio 0.749: ~10 studs at 8 s, ~39 at 14 s, ~202 at 46 s after spawn"
-  },
-  {
-   "name": "prediction radius cap",
-   "group": "server authority",
-   "value": 1024,
-   "unit": "studs",
-   "estimated": true
-  },
-  {
-   "name": "attributes per instance (server, NextGenerationReplication)",
-   "group": "server authority",
-   "value": 64,
-   "unit": "attributes",
-   "source": "measured, Studio 0.749"
-  },
-  {
-   "name": "attribute name / string value length (server, NextGenerationReplication)",
-   "group": "server authority",
-   "value": 50,
-   "unit": "UTF-8 bytes",
-   "source": "Studio binary RE"
-  },
-  {
-   "name": "attribute payload (server, NextGenerationReplication)",
-   "group": "server authority",
-   "value": 1024,
-   "unit": "bytes",
-   "source": "Studio binary RE: sum of name byte length + 6 + value bytes (bool 1, Vector2int16 2, Color3uint8 3, Int32/Float32/BrickColor/EnumItem 4, Vector3int16 6, Float64/Int64/Vector2/UDim/NumberRange 8, Vector3/Color3 12, UDim2/Rect 16, Font 21, CFrame 49, string 4 + len, ColorSequence 4 + 20n, NumberSequence 4 + 12n)"
-  },
-  {
-   "name": "Aurora physics misprediction position tolerance",
-   "group": "server authority",
-   "value": 0.1,
-   "unit": "studs",
-   "source": "Studio binary RE: 100 * 0.001f; linvel tol/dt (6.0), angvel tol/(2*dt) (3.0), rot (|q|+1)*tol*0.5"
-  },
-  {
-   "name": "throttled frame rate",
-   "group": "performance",
-   "value": 30,
-   "unit": "frames/s",
-   "estimated": true
-  },
-  {
-   "name": "particle fast forward dt",
-   "group": "effects",
-   "value": 0.01667,
-   "unit": "s/frame",
-   "source": "Roblox Studio 0.746 ParticleEmitter::fastForward"
-  },
-  {
-   "name": "fire size range",
-   "group": "effects",
-   "value": [2, 30],
-   "unit": "studs",
-   "source": "Roblox Studio 0.746 Fire::getSize / setSize"
-  },
-  {
-   "name": "fire heat range",
-   "group": "effects",
-   "value": [-25, 25],
-   "unit": "studs/s",
-   "source": "Roblox Studio 0.746 Fire::getHeat / setHeat"
-  },
-  {
-   "name": "smoke size range",
-   "group": "effects",
-   "value": [0.1, 100],
-   "unit": "studs",
-   "source": "Roblox Studio 0.746 Smoke::getSize / setSize"
-  },
-  {
-   "name": "smoke rise velocity range",
-   "group": "effects",
-   "value": [-25, 25],
-   "unit": "studs/s",
-   "source": "Roblox Studio 0.746 Smoke::getRiseVelocity / setRiseVelocity"
-  },
-  {
-   "name": "replication apply healthy share",
-   "group": "replication",
-   "value": 15,
-   "unit": "% of frame",
-   "source": "matches Roblox, DFInt ClientPacketHealthyAllocationPercent"
-  },
-  {
-   "name": "replication apply healthy minimum",
-   "group": "replication",
-   "value": 1.6,
-   "unit": "ms",
-   "source": "DFInt ClientPacketMinMicroseconds 1600"
-  },
-  {
-   "name": "replication apply frame cap",
-   "group": "replication",
-   "value": 48,
-   "unit": "ms",
-   "source": "DFInt ClientPacketMaxFrameMicroseconds 48000"
-  },
-  {
-   "name": "replication apply overrun",
-   "group": "replication",
-   "value": 0.5,
-   "unit": "ms",
-   "source": "DFInt ClientPacketExcessMicroseconds 500"
-  },
-  {
-   "name": "replication apply catch-up delay",
-   "group": "replication",
-   "value": 100,
-   "unit": "ms",
-   "source": "DFInt ClientPacketMaxDelayMs"
-  },
-  {
-   "name": "replication apply unhealthy limit",
-   "group": "replication",
-   "value": 300,
-   "unit": "ms/s",
-   "source": "DFInt ClientPacketHealthyMsPerSecondLimit (a 0.3 s bucket draining over 2 s)"
-  },
-  {
-   "name": "replication apply catch-up end",
-   "group": "replication",
-   "value": 750,
-   "unit": "ms/s",
-   "source": "DFInt ClientPacketUnhealthyContEscMsPerSecond (a 0.75 s bucket draining over 2 s)"
-  },
-  {
-   "name": "replication apply catch-up maximum",
-   "group": "replication",
-   "value": 83.3,
-   "unit": "ms",
-   "source": "min(min(waiting, 5) x max(steps, 1), DFInt MaxProcessPacketsJobScaling 10) x 1/120 s"
   }
  ]
 }

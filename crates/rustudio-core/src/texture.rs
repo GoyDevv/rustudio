@@ -1,6 +1,5 @@
-//! Texture decoding to RGBA8: PNG, JPEG, BMP and TGA through the `image`
-//! crate, DDS (BC1/BC2/BC3 and uncompressed RGB(A)) with a small built-in
-//! decoder.
+//! Texture decoding to RGBA8: PNG and JPEG through the `image` crate, DDS
+//! (BC1/BC2/BC3 and uncompressed RGB(A)) with a small built-in decoder.
 //!
 //! Only the top mip level / first array slice of a DDS is decoded. All reads
 //! are bounds-checked; malformed input yields `Err(String)`, never a panic.
@@ -14,174 +13,76 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-/// True when `bytes` begins with a valid BMP header (`BM` + known DIB header size).
-pub fn is_bmp(bytes: &[u8]) -> bool {
-    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
-        return false;
-    }
-    let dib = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    matches!(dib, 12 | 40 | 52 | 56 | 64 | 108 | 124)
-}
-
-/// True when `bytes` looks like a valid TGA image (checked after fixed-magic
-/// formats and Roblox XML/binary headers).
-pub fn is_tga(bytes: &[u8]) -> bool {
-    if bytes.len() < 18 {
-        return false;
-    }
-    // Never mistake text/XML, binary .rbxm, or other container headers for TGA.
-    if bytes.starts_with(b"<roblox")
-        || bytes.starts_with(b"<?xml")
-        || bytes.starts_with(b"GIF8")
-        || bytes.starts_with(b"RIFF")
-        || bytes.starts_with(b"\xabKTX")
-    {
-        return false;
-    }
-    let id_len = bytes[0] as usize;
-    let color_map_type = bytes[1];
-    let image_type = bytes[2];
-    let cm_len = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
-    let cm_depth = bytes[7];
-    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
-    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
-    let bpp = bytes[16];
-    let desc = bytes[17];
-    if color_map_type > 1 || !matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11) {
-        return false;
-    }
-    if width == 0 || height == 0 || !matches!(bpp, 8 | 15 | 16 | 24 | 32) {
-        return false;
-    }
-    if desc & 0xC0 != 0 {
-        return false;
-    }
-    if color_map_type == 0 {
-        if cm_len != 0 || cm_depth != 0 {
-            return false;
-        }
-    } else if cm_len == 0 || !matches!(cm_depth, 15 | 16 | 24 | 32) {
-        return false;
-    }
-    let palette_bytes = if color_map_type == 1 {
-        cm_len.saturating_mul((cm_depth as usize).div_ceil(8))
-    } else {
-        0
-    };
-    let header_end = 18usize.saturating_add(id_len).saturating_add(palette_bytes);
-    if bytes.len() <= header_end {
-        return false;
-    }
-    if bytes.ends_with(b"TRUEVISION-XFILE.\0") {
-        return true;
-    }
-    match image_type {
-        // Uncompressed: require full pixel payload to avoid matching arbitrary blobs.
-        1 | 2 | 3 => {
-            let need = width
-                .saturating_mul(height)
-                .saturating_mul((bpp as usize).div_ceil(8));
-            bytes.len() >= header_end.saturating_add(need)
-        }
-        // RLE: require valid origin/alpha bits and non-trivial payload.
-        9 | 10 | 11 => (desc & 0x0F) <= 8 && bytes.len() > header_end + 1,
-        _ => false,
-    }
-}
-
-/// True when `bytes` matches an image format [`decode_with_orig_size`] supports
-/// (PNG, JPEG, DDS, BMP or TGA).
-pub fn is_supported_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-        || bytes.starts_with(b"DDS ")
-        || is_bmp(bytes)
-        || is_tga(bytes)
-}
-
-/// Decodes PNG, JPEG, DDS, BMP or TGA bytes, detected by header, returning both
-/// the decoded RGBA pixels (possibly downsampled on mobile browsers to
-/// `mobile_max_dim`) and the original `[width, height]` of the source image
-/// before downsampling.
-pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba, [u32; 2]), String> {
-    let img = if bytes.starts_with(b"\x89PNG") {
-        decode_with_image(bytes, image::ImageFormat::Png)?
+/// Decodes PNG, JPEG, DDS, WebP, BMP, or TGA bytes, detected by magic number
+/// (with TGA header detection via the `image` crate).
+pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
+    if bytes.starts_with(b"\x89PNG") {
+        decode_with_image(bytes, image::ImageFormat::Png)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_with_image(bytes, image::ImageFormat::Jpeg)?
+        decode_with_image(bytes, image::ImageFormat::Jpeg)
     } else if bytes.starts_with(b"DDS ") {
-        decode_dds(bytes)?
-    } else if is_bmp(bytes) {
-        decode_with_image(bytes, image::ImageFormat::Bmp)?
-    } else if is_tga(bytes) {
-        decode_with_image(bytes, image::ImageFormat::Tga)?
+        decode_dds(bytes)
+    } else if (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+    {
+        decode_with_image_auto(bytes)
+    } else if looks_like_tga(bytes) {
+        decode_with_image(bytes, image::ImageFormat::Tga)
     } else {
         let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        return Err(format!(
+        Err(format!(
             "texture: unrecognised format (first bytes: {})",
             head.join(" ")
-        ));
-    };
-    let orig = [img.width, img.height];
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
-        downsample_max(img, mobile_max_dim)
+        ))
+    }
+}
+
+#[cfg(target_os = "android")]
+const MAX_DECODE_DIM: u32 = 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_DECODE_DIM: u32 = 4096;
+
+fn cap_decoded_image(img: image::DynamicImage) -> Rgba {
+    let img = if img.width() > MAX_DECODE_DIM || img.height() > MAX_DECODE_DIM {
+        img.resize(MAX_DECODE_DIM, MAX_DECODE_DIM, image::imageops::FilterType::Triangle)
     } else {
         img
     };
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    let _ = mobile_max_dim;
-    Ok((img, orig))
-}
-
-/// Decodes PNG, JPEG or DDS bytes, detected by magic number.
-pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    let max_dim = if cfg!(any(target_os = "ios", target_os = "android")) { 512 } else { 256 };
-    decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
-}
-
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
-    while img.width > max_dim || img.height > max_dim {
-        let nw = (img.width / 2).max(1);
-        let nh = (img.height / 2).max(1);
-        let mut out = vec![0u8; (nw * nh * 4) as usize];
-        let sw = img.width as usize;
-        let sh = img.height as usize;
-        let src = &img.pixels;
-        for y in 0..nh as usize {
-            let y0 = (y * 2).min(sh - 1);
-            let y1 = (y * 2 + 1).min(sh - 1);
-            for x in 0..nw as usize {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
-                let i00 = (y0 * sw + x0) * 4;
-                let i10 = (y0 * sw + x1) * 4;
-                let i01 = (y1 * sw + x0) * 4;
-                let i11 = (y1 * sw + x1) * 4;
-                let dst = (y * nw as usize + x) * 4;
-                for c in 0..4 {
-                    let sum = src[i00 + c] as u16
-                        + src[i10 + c] as u16
-                        + src[i01 + c] as u16
-                        + src[i11 + c] as u16;
-                    out[dst + c] = ((sum + 2) >> 2) as u8;
-                }
-            }
-        }
-        img = Rgba { width: nw, height: nh, pixels: out };
+    let rgba = img.into_rgba8();
+    Rgba {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
     }
-    img
 }
 
 fn decode_with_image(bytes: &[u8], format: image::ImageFormat) -> Result<Rgba, String> {
     let img = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("texture: {format:?} decode failed: {e}"))?
-        .into_rgba8();
-    Ok(Rgba {
-        width: img.width(),
-        height: img.height(),
-        pixels: img.into_raw(),
-    })
+        .map_err(|e| format!("texture: {format:?} decode failed: {e}"))?;
+    Ok(cap_decoded_image(img))
+}
+
+fn decode_with_image_auto(bytes: &[u8]) -> Result<Rgba, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("texture: image decode failed: {e}"))?;
+    Ok(cap_decoded_image(img))
+}
+
+/// Heuristic check for an 18-byte TGA header (TGA has no fixed magic bytes).
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let pixel_depth = bytes[16];
+    matches!(color_map_type, 0 | 1)
+        && matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11)
+        && width > 0
+        && height > 0
+        && matches!(pixel_depth, 8 | 15 | 16 | 24 | 32)
 }
 
 // ---------------------------------------------------------------------------
@@ -193,8 +94,7 @@ const DDPF_FOURCC: u32 = 0x4;
 const DDPF_RGB: u32 = 0x40;
 const DDPF_LUMINANCE: u32 = 0x20000;
 
-/// Pixel layout of a DDS surface.
-#[derive(Clone, Copy)]
+/// Pixel layout of the top mip level.
 enum DdsFormat {
     Bc1,
     Bc2,
@@ -207,23 +107,21 @@ enum DdsFormat {
     },
 }
 
-const DDSD_MIPMAPCOUNT: u32 = 0x20000;
-
 fn le32(b: &[u8], off: usize) -> Result<u32, String> {
     b.get(off..off + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| "dds: truncated header".to_string())
 }
 
-fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), String> {
+/// Parses the `DDS ` magic, 124-byte header and optional DX10 header, then
+/// decodes the first mip level.
+fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
     // Offsets below are relative to the file start (header begins at 4).
     if le32(bytes, 4)? != 124 {
         return Err("dds: bad header size".into());
     }
-    let flags = le32(bytes, 8)?;
     let height = le32(bytes, 12)?;
     let width = le32(bytes, 16)?;
-    let raw_mips = le32(bytes, 28)?;
     let pf_flags = le32(bytes, 80)?;
     let four_cc = bytes.get(84..88).ok_or("dds: truncated header")?;
     let bit_count = le32(bytes, 88)?;
@@ -299,35 +197,8 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
         return Err(format!("dds: unsupported pixel format flags {pf_flags:#x}"));
     };
 
-    let max_mips = 32 - width.max(height).leading_zeros();
-    let mip_count = if flags & DDSD_MIPMAPCOUNT != 0 && raw_mips > 1 {
-        raw_mips.min(max_mips)
-    } else {
-        1
-    };
-    Ok((width, height, mip_count, format, data_off))
-}
-
-fn dds_level_bytes(format: DdsFormat, w: usize, h: usize) -> Result<usize, String> {
-    match format {
-        DdsFormat::Bc1 => w
-            .div_ceil(4)
-            .checked_mul(h.div_ceil(4))
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(|| "dds: image too large".to_string()),
-        DdsFormat::Bc2 | DdsFormat::Bc3 => w
-            .div_ceil(4)
-            .checked_mul(h.div_ceil(4))
-            .and_then(|n| n.checked_mul(16))
-            .ok_or_else(|| "dds: image too large".to_string()),
-        DdsFormat::Masked { bytes: bpp, .. } => w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(bpp))
-            .ok_or_else(|| "dds: image too large".to_string()),
-    }
-}
-
-fn decode_dds_level(format: DdsFormat, data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    let data = &bytes[data_off.min(bytes.len())..];
+    let (w, h) = (width as usize, height as usize);
     match format {
         DdsFormat::Bc1 => decode_bc(data, w, h, 8, |b, out| decode_bc1_color(b, out, true)),
         DdsFormat::Bc2 => decode_bc(data, w, h, 16, |b, out| {
@@ -347,49 +218,30 @@ fn decode_dds_level(format: DdsFormat, data: &[u8], w: usize, h: usize) -> Resul
             luminance,
         } => decode_masked(data, w, h, bpp, masks, luminance),
     }
-}
-
-/// Parses the `DDS ` magic, 124-byte header and optional DX10 header, then
-/// decodes the first mip level.
-fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
-    let (width, height, _, format, data_off) = parse_dds_header(bytes)?;
-    let data = &bytes[data_off.min(bytes.len())..];
-    decode_dds_level(format, data, width as usize, height as usize).map(|pixels| Rgba {
+    .map(|pixels| Rgba {
         width,
         height,
         pixels,
     })
 }
 
-/// Decodes all pre-authored mip levels present in a DDS file (top level first).
-pub fn decode_dds_mips(bytes: &[u8]) -> Result<Vec<Rgba>, String> {
-    if !bytes.starts_with(b"DDS ") {
-        return Err("dds: missing magic".into());
+const MAX_DDS_DIM: usize = 8192;
+const MAX_DDS_RGBA_BYTES: usize = 64 << 20;
+
+fn checked_rgba_len(w: usize, h: usize) -> Result<usize, String> {
+    if w > MAX_DDS_DIM || h > MAX_DDS_DIM {
+        return Err(format!("dds: dimensions {w}x{h} exceed limit {MAX_DDS_DIM}"));
     }
-    let (mut w, mut h, mip_count, format, mut off) = parse_dds_header(bytes)?;
-    let mut out = Vec::with_capacity(mip_count as usize);
-    for level in 0..mip_count {
-        let need = dds_level_bytes(format, w as usize, h as usize)?;
-        let Some(slice) = bytes.get(off..off + need) else {
-            if level > 0 {
-                break;
-            }
-            return Err(format!(
-                "dds: truncated pixel data ({} of {need} bytes)",
-                bytes.len().saturating_sub(off)
-            ));
-        };
-        let pixels = decode_dds_level(format, slice, w as usize, h as usize)?;
-        out.push(Rgba {
-            width: w,
-            height: h,
-            pixels,
-        });
-        off += need;
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("dds: image too large")?;
+    if out_len > MAX_DDS_RGBA_BYTES {
+        return Err(format!(
+            "dds: decoded size {out_len} bytes exceeds limit {MAX_DDS_RGBA_BYTES}"
+        ));
     }
-    Ok(out)
+    Ok(out_len)
 }
 
 /// Decodes a block-compressed image: `block_bytes` per 4x4 block, rows of
@@ -401,6 +253,7 @@ fn decode_bc(
     block_bytes: usize,
     block: impl Fn(&[u8], &mut [[u8; 4]; 16]),
 ) -> Result<Vec<u8>, String> {
+    let out_len = checked_rgba_len(w, h)?;
     let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
     let need = bw
         .checked_mul(bh)
@@ -412,7 +265,7 @@ fn decode_bc(
             data.len()
         ));
     }
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; out_len];
     let mut texels = [[0u8; 4]; 16];
     for (bi, src) in data[..need].chunks_exact(block_bytes).enumerate() {
         let (bx, by) = (bi % bw * 4, bi / bw * 4);
@@ -514,6 +367,7 @@ fn decode_masked(
     masks: [u32; 4],
     luminance: bool,
 ) -> Result<Vec<u8>, String> {
+    let out_len = checked_rgba_len(w, h)?;
     let need = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(bpp))
@@ -524,7 +378,7 @@ fn decode_masked(
             data.len()
         ));
     }
-    let mut out = Vec::with_capacity(w * h * 4);
+    let mut out = Vec::with_capacity(out_len);
     for src in data[..need].chunks_exact(bpp) {
         let mut word = [0u8; 4];
         word[..bpp].copy_from_slice(src);
@@ -615,6 +469,29 @@ mod tests {
         let out = decode(&png).unwrap();
         assert_eq!((out.width, out.height), (3, 2));
         assert_eq!(out.pixels, img.into_raw());
+    }
+
+    #[test]
+    fn webp_bmp_tga_round_trip() {
+        let mut img = image::RgbaImage::new(3, 2);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([x as u8 * 80, y as u8 * 100, 42, 255]);
+        }
+        let expected = img.clone().into_raw();
+
+        for fmt in [
+            image::ImageFormat::WebP,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Tga,
+        ] {
+            let mut encoded = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut encoded), fmt)
+                .unwrap_or_else(|e| panic!("encode {fmt:?} failed: {e}"));
+            let out = decode(&encoded)
+                .unwrap_or_else(|e| panic!("decode {fmt:?} failed: {e}"));
+            assert_eq!((out.width, out.height), (3, 2), "dims mismatch for {fmt:?}");
+            assert_eq!(out.pixels, expected, "pixels mismatch for {fmt:?}");
+        }
     }
 
     #[test]
@@ -768,69 +645,6 @@ mod tests {
             let _ = decode(&data);
         }
     }
-
-    #[test]
-    fn decode_dds_mips_reads_all_preauthored_levels() {
-        // 8x8 -> 4x4 -> 2x2 -> 1x1 DXT1 with distinct solid RGB565 colors per mip:
-        // mip 0 = red (0xF800), mip 1 = green (0x07E0), mip 2 = blue (0x001F), mip 3 = grey (0x8410).
-        let solid_bc1 = |rgb565: u16| -> [u8; 8] {
-            let c = rgb565.to_le_bytes();
-            [c[0], c[1], c[0], c[1], 0, 0, 0, 0]
-        };
-        let mut data = Vec::new();
-        for _ in 0..4 {
-            data.extend_from_slice(&solid_bc1(0xF800)); // 8x8 = 2x2 blocks
-        }
-        data.extend_from_slice(&solid_bc1(0x07E0)); // 4x4 = 1x1 block
-        data.extend_from_slice(&solid_bc1(0x001F)); // 2x2 = 1x1 block
-        data.extend_from_slice(&solid_bc1(0x8410)); // 1x1 = 1x1 block
-
-        let mut bytes = fourcc(8, 8, b"DXT1", &data);
-        // Set DDSD_MIPMAPCOUNT flag (offset 8) and dwMipMapCount = 4 (offset 28).
-        let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) | DDSD_MIPMAPCOUNT;
-        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
-        bytes[28..32].copy_from_slice(&4u32.to_le_bytes());
-
-        let mips = decode_dds_mips(&bytes).expect("decode_dds_mips");
-        assert_eq!(mips.len(), 4);
-        assert_eq!((mips[0].width, mips[0].height), (8, 8));
-        assert_eq!((mips[1].width, mips[1].height), (4, 4));
-        assert_eq!((mips[2].width, mips[2].height), (2, 2));
-        assert_eq!((mips[3].width, mips[3].height), (1, 1));
-        // Pre-authored mip colors are preserved verbatim (not regenerated from mip 0).
-        assert_eq!(&mips[0].pixels[..3], &[255, 0, 0]);
-        assert_eq!(&mips[1].pixels[..3], &[0, 255, 0]);
-        assert_eq!(&mips[2].pixels[..3], &[0, 0, 255]);
-        assert!(mips[3].pixels[0] >= 120 && mips[3].pixels[0] <= 140);
-    }
-
-    #[test]
-    fn decodes_bmp_and_tga() {
-        let src = image::RgbaImage::from_fn(2, 2, |x, y| {
-            image::Rgba([(x * 100 + 20) as u8, (y * 100 + 40) as u8, 200, 255])
-        });
-        let dyn_img = image::DynamicImage::ImageRgba8(src.clone());
-        let mut bmp = Vec::new();
-        dyn_img.write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
-        assert!(is_bmp(&bmp));
-        assert!(is_supported_image(&bmp));
-        let dec_bmp = decode(&bmp).unwrap();
-        assert_eq!((dec_bmp.width, dec_bmp.height), (2, 2));
-        assert_eq!(&dec_bmp.pixels[..4], &[20, 40, 200, 255]);
-
-        let mut tga = Vec::new();
-        dyn_img.write_to(&mut std::io::Cursor::new(&mut tga), image::ImageFormat::Tga).unwrap();
-        assert!(is_tga(&tga));
-        assert!(is_supported_image(&tga));
-        let dec_tga = decode(&tga).unwrap();
-        assert_eq!((dec_tga.width, dec_tga.height), (2, 2));
-        assert_eq!(dec_tga.pixels, src.into_raw());
-
-        // Non-image headers must not be misidentified as BMP or TGA.
-        assert!(!is_supported_image(b"<roblox!binary>"));
-        assert!(!is_supported_image(b"<roblox version=\"4\"></roblox>"));
-        assert!(!is_supported_image(b"not an image"));
-    }
 }
 
 
@@ -845,7 +659,10 @@ pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WAITING_LIMIT: usize = if cfg!(any(target_os = "ios", target_os = "android")) { 16 << 20 } else { 192 << 20 };
+#[cfg(target_os = "android")]
+const WAITING_LIMIT: usize = 16 << 20;
+#[cfg(not(target_os = "android"))]
+const WAITING_LIMIT: usize = 192 << 20;
 
 /// A decoded image's share of WAITING_BYTES, given back when it is dropped
 /// (uploaded, or its cache gone).
@@ -865,89 +682,22 @@ impl Drop for Waiting {
 }
 
 pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-        type Job = (std::sync::Arc<Vec<u8>>, std::sync::mpsc::Sender<(String, Decoded)>, String);
-        thread_local! {
-            static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
-            static RUNNING: RefCell<bool> = const { RefCell::new(false) };
-        }
-        QUEUE.with(|q| q.borrow_mut().push_back((bytes, done, id)));
-        let should_start = RUNNING.with(|r| {
-            let mut b = r.borrow_mut();
-            if *b {
-                false
-            } else {
-                *b = true;
-                true
-            }
-        });
-        if should_start {
-            wasm_bindgen_futures::spawn_local(async {
-                let mobile = crate::rustudio_settings::mobile_ui();
-                let budget_ms: u128 = if mobile { 4 } else { 5 };
-                let yield_ms: u32 = if mobile { 16 } else { 16 };
-                let mut batch_start = crate::time::Instant::now();
-                let mut batch_count = 0usize;
-                loop {
-                    let limit = if mobile { 4 * 1024 * 1024 } else { WAITING_LIMIT };
-                    if WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > limit {
-                        rustudio_account::web::web_http::sleep_ms(32).await;
-                        batch_start = crate::time::Instant::now();
-                        batch_count = 0;
-                        continue;
-                    }
-                    let job = QUEUE.with(|q| q.borrow_mut().pop_front());
-                    let Some((bytes, done, id)) = job else {
-                        RUNNING.with(|r| *r.borrow_mut() = false);
-                        return;
-                    };
-                    let mut large = false;
-                    let r = decode(&bytes).map(|img| {
-                        large = img.width.max(img.height) > 256;
-                        let mips = mip_chain_for(&img);
-                        let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                        (img, mips, Some(waiting))
-                    });
-                    let _ = done.send((id, r));
-                    batch_count += 1;
-                    // Time-budget decodes (~4-6ms per slice) so small icons/decals
-                    // decode quickly while large textures still yield cleanly each frame.
-                    if large || batch_count >= 8 || batch_start.elapsed().as_millis() >= budget_ms {
-                        rustudio_account::web::web_http::sleep_ms(yield_ms).await;
-                        batch_start = crate::time::Instant::now();
-                        batch_count = 0;
-                    }
-                }
-            });
-        }
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     use std::sync::{mpsc, Mutex, OnceLock};
     type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
     static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        let n = if cfg!(any(target_os = "ios", target_os = "android")) {
-            // Single async decode worker on iOS avoids multi-thread 4K image
-            // spikes and extra libmalloc per-thread magazine arenas.
-            1
-        } else {
-            (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2).max(1)
-        };
-        for i in 0..n {
+        let max_workers = if cfg!(target_os = "android") { 2 } else { 4 };
+        let n = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, max_workers);
+        for i in 0..n.max(1) {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
                 let Some((bytes, done, id)) = job else { return };
                 // (at most 15 s: images nothing asks for again, their parts
                 // gone, must not stop the loading for good)
-                let t0 = crate::time::Instant::now();
+                let t0 = std::time::Instant::now();
                 while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
@@ -965,7 +715,6 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     if let Ok(tx) = pool.lock() {
         let _ = tx.send((bytes, done, id));
     }
-    }
 }
 
 thread_local! {
@@ -975,31 +724,9 @@ thread_local! {
 }
 
 /// The mip chain add_texture would make for `img` (None when it makes none).
-pub fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
+fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
     let (w, h) = (img.width.max(1), img.height.max(1));
     (img.pixels.len() == (w * h * 4) as usize).then(|| mip_chain(w, h, &img.pixels))
-}
-
-/// An RGBA8 data image (normal / roughness / metalness: no sRGB) followed
-/// by its mip levels, 2×2 texels averaged as stored.
-pub fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    let mut prev = rgba.to_vec();
-    while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0; (nw * nh * 4) as usize];
-        for y in 0..nh { for x in 0..nw { for c in 0..4 {
-            let mut sum = 0u16;
-            for (dx, dy) in [(0,0), (1,0), (0,1), (1,1)] {
-                sum += prev[(((y*2+dy).min(h-1)*w + (x*2+dx).min(w-1))*4) as usize + c] as u16;
-            }
-            next[((y*nw+x)*4) as usize+c] = ((sum+2)/4) as u8;
-        }}}
-        out.extend_from_slice(&next);
-        prev = next;
-        w = nw; h = nh;
-    }
-    out
 }
 
 /// Runs `upload` (which adds `pixels` as a texture) with `mips` already made
@@ -1046,10 +773,15 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(rgba);
     let (mut cw, mut ch) = (w, h);
-    let mut prev = rgba.to_vec();
+    let mut prev_off: usize = 0;
+    let mut prev_len: usize = rgba.len();
     while cw > 1 || ch > 1 {
         let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        let next_off = prev_off + prev_len;
+        let next_len = (nw * nh * 4) as usize;
+        out.resize(next_off + next_len, 0);
+        let (before, next) = out.split_at_mut(next_off);
+        let prev = &before[prev_off..prev_off + prev_len];
         for y in 0..nh {
             for x in 0..nw {
                 let mut acc = [0f32; 4];
@@ -1069,8 +801,8 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
                 next[o + 3] = (acc[3] * 0.25 + 0.5) as u8;
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_off = next_off;
+        prev_len = next_len;
         cw = nw;
         ch = nh;
     }

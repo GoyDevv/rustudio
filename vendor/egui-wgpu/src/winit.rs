@@ -17,11 +17,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // (false when the surface lacked Mailbox and fell back to Fifo, e.g. Metal
 // or OpenGL, so native_loop.rs doesn't double-pace Fifo with a software timer).
 static ROOT_SURFACE_MAILBOX: AtomicBool = AtomicBool::new(false);
+static RUNTIME_PRESENT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// rustudio: returns whether the root window's configured surface is actually
 /// presenting in `PresentMode::Mailbox` (as opposed to falling back to `Fifo`).
 pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
+}
+
+pub fn set_runtime_present_mode(mode: wgpu::PresentMode) {
+    let encoded = match mode {
+        wgpu::PresentMode::AutoVsync => 1,
+        wgpu::PresentMode::AutoNoVsync => 2,
+        wgpu::PresentMode::Fifo => 3,
+        wgpu::PresentMode::FifoRelaxed => 4,
+        wgpu::PresentMode::Immediate => 5,
+        wgpu::PresentMode::Mailbox => 6,
+    };
+    RUNTIME_PRESENT_MODE.store(encoded, Ordering::Relaxed);
+}
+
+fn runtime_present_mode() -> Option<wgpu::PresentMode> {
+    match RUNTIME_PRESENT_MODE.load(Ordering::Relaxed) {
+        1 => Some(wgpu::PresentMode::AutoVsync),
+        2 => Some(wgpu::PresentMode::AutoNoVsync),
+        3 => Some(wgpu::PresentMode::Fifo),
+        4 => Some(wgpu::PresentMode::FifoRelaxed),
+        5 => Some(wgpu::PresentMode::Immediate),
+        6 => Some(wgpu::PresentMode::Mailbox),
+        _ => None,
+    }
 }
 
 struct SurfaceState {
@@ -37,7 +62,6 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
-    painted_frames: u32,
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -112,7 +136,7 @@ impl Painter {
     }
 
     fn configure_surface(
-        surface_state: &mut SurfaceState,
+        surface_state: &SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
     ) {
@@ -134,22 +158,24 @@ impl Painter {
 
         let width = surface_state.width;
         let height = surface_state.height;
+        if width == 0 || height == 0 {
+            return;
+        }
         // rustudio: Mailbox where the surface offers it, otherwise Fifo.
-        // Secondary OS viewports (multi-window Server & Clients) prefer
-        // non-blocking Mailbox/Immediate so they never serialize VSync waits
-        // against the root window on the event-loop thread.
-        let present_mode = if !surface_state.is_root {
-            if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else if surface_state.present_modes.contains(&wgpu::PresentMode::Immediate) {
-                wgpu::PresentMode::Immediate
-            } else {
-                present_mode
-            }
-        } else if present_mode == wgpu::PresentMode::Mailbox
+        let present_mode = if present_mode == wgpu::PresentMode::Mailbox
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
             wgpu::PresentMode::Fifo
+        } else if present_mode == wgpu::PresentMode::AutoNoVsync
+            && !surface_state.present_modes.contains(&wgpu::PresentMode::Immediate)
+        {
+            if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if surface_state.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+                wgpu::PresentMode::FifoRelaxed
+            } else {
+                wgpu::PresentMode::Fifo
+            }
         } else {
             present_mode
         };
@@ -172,11 +198,17 @@ impl Painter {
             format: render_state.target_format,
             present_mode,
             alpha_mode: surface_state.alpha_mode,
-            view_formats: vec![render_state.target_format],
-            ..surface_state
+            view_formats: vec![],
+            ..match surface_state
                 .surface
                 .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            {
+                Some(cfg) => cfg,
+                None => {
+                    log::warn!("egui-wgpu: surface not supported or invalidated ({width}x{height}); skipping configure");
+                    return;
+                }
+            }
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -186,7 +218,6 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
-        surface_state.painted_frames = 0;
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -201,26 +232,31 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        let Some(mut old_state) = self.surfaces.remove(&viewport_id) else {
+        let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
 
         let surface = match self.instance.create_surface(Arc::clone(window)) {
             Ok(surface) => surface,
             Err(err) => {
-                // Keep the surface entry registered with `needs_recreate = true`
-                // so a transient failure (e.g. Android ANativeWindow swap during
-                // resume/rotation) retries on the next frame instead of
-                // permanently dropping `ViewportId::ROOT` into a black screen.
+                let mut old_state = old_state;
                 old_state.needs_recreate = true;
                 self.surfaces.insert(viewport_id, old_state);
                 self.context.request_repaint_of(viewport_id);
                 return Err(err.into());
             }
         };
-        let size = window.inner_size();
-        let width = if size.width > 0 { size.width } else { old_state.width };
-        let height = if size.height > 0 { size.height } else { old_state.height };
+        let current_size = window.inner_size();
+        let width = if current_size.width > 0 {
+            current_size.width
+        } else {
+            old_state.width
+        };
+        let height = if current_size.height > 0 {
+            current_size.height
+        } else {
+            old_state.height
+        };
         self.install_surface(
             surface,
             viewport_id,
@@ -268,6 +304,8 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.depth_texture_view.clear();
+            self.msaa_texture_view.clear();
         }
         Ok(())
     }
@@ -297,6 +335,8 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.depth_texture_view.clear();
+            self.msaa_texture_view.clear();
         }
         Ok(())
     }
@@ -374,7 +414,6 @@ impl Painter {
                 resizing,
                 needs_reconfigure: width == 0 || height == 0,
                 needs_recreate: false,
-                painted_frames: 0,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -410,8 +449,12 @@ impl Painter {
         let width = width_in_pixels.get();
         let height = height_in_pixels.get();
 
-        let render_state = self.render_state.as_ref().unwrap();
-        let surface_state = self.surfaces.get_mut(&viewport_id).unwrap();
+        let Some(render_state) = self.render_state.as_ref() else {
+            return;
+        };
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
 
         surface_state.width = width;
         surface_state.height = height;
@@ -561,45 +604,6 @@ impl Painter {
         window: &Arc<winit::window::Window>,
     ) -> f32 {
         profiling::function_scope!();
-        let skip_present = crate::prewarm::take_skip_viewport_present(viewport_id);
-        let capture = !capture_data.is_empty();
-        if skip_present
-            && !capture
-            && let Some(render_state) = self.render_state.as_mut()
-            && render_state.surface_config == self.config.surface
-            && self.surfaces.get(&viewport_id).is_some_and(|s| {
-                !s.is_root
-                    && !s.needs_recreate
-                    && !s.needs_reconfigure
-                    && s.painted_frames >= 2
-            })
-        {
-            let mut uploaded = false;
-            if !textures_delta.set.is_empty() || !textures_delta.free.is_empty() {
-                let mut renderer = render_state.renderer.write();
-                #[expect(clippy::iter_over_hash_type)]
-                for (id, image_deltas) in textures_delta.set.drain() {
-                    for image_delta in image_deltas {
-                        renderer.update_texture(
-                            &render_state.device,
-                            &render_state.queue,
-                            id,
-                            &image_delta,
-                        );
-                        uploaded = true;
-                    }
-                }
-                #[expect(clippy::iter_over_hash_type)]
-                for id in textures_delta.free.drain() {
-                    renderer.free_texture(&id);
-                }
-            }
-            if uploaded {
-                render_state.queue.submit([]);
-            }
-            return 0.0;
-        }
-        crate::prewarm::before_paint();
 
         /// Guard to ensure that commands are always submitted to the renderer queue
         /// so that calls to [`write_buffer()`](https://docs.rs/wgpu/latest/wgpu/struct.Queue.html#method.write_buffer)
@@ -623,12 +627,9 @@ impl Painter {
             }
         }
 
+        let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
 
-        // On Android resume (`InitWindow`), `Painter::set_window` can fail
-        // transiently while SurfaceFlinger finishes rebinding the ANativeWindow,
-        // leaving `self.surfaces` without an entry for `viewport_id`. Recover
-        // here instead of permanently returning 0.0 into a black screen.
         if !self.surfaces.contains_key(&viewport_id) && self.render_state.is_some() {
             match self.instance.create_surface(Arc::clone(window)) {
                 Ok(surface) => {
@@ -646,9 +647,6 @@ impl Painter {
             }
         }
 
-        // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
-        // below set `needs_recreate`. Recreate the surface now, before re-borrowing
-        // `self.render_state` / `self.surfaces` for the rest of the paint.
         if self
             .surfaces
             .get(&viewport_id)
@@ -656,8 +654,6 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
-            // Retry shortly — on Android resume, ANativeWindow can briefly reject
-            // surface creation while SurfaceFlinger finishes rebinding.
             self.context
                 .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
             return vsync_sec;
@@ -677,6 +673,34 @@ impl Painter {
             }
         }
 
+        if let Some(mode) = runtime_present_mode()
+            && mode != self.config.surface.present_mode
+        {
+            self.config.surface.present_mode = mode;
+            if let Some(rs) = self.render_state.as_mut() {
+                rs.surface_config.present_mode = mode;
+            }
+            #[expect(clippy::iter_over_hash_type)]
+            for surface in self.surfaces.values_mut() {
+                surface.needs_reconfigure = true;
+            }
+        }
+
+        if self.render_state.is_some() {
+            let current_size = window.inner_size();
+            if let (Some(w), Some(h)) = (
+                NonZeroU32::new(current_size.width),
+                NonZeroU32::new(current_size.height),
+            ) {
+                let needs_resize = self.surfaces.get(&viewport_id).is_some_and(|s| {
+                    (current_size.width, current_size.height) != (s.width, s.height)
+                });
+                if needs_resize {
+                    self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, w, h);
+                }
+            }
+        }
+
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
@@ -689,7 +713,6 @@ impl Painter {
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
-
         if surface_state.width == 0 || surface_state.height == 0 {
             let size = window.inner_size();
             if size.width > 0 && size.height > 0 {
@@ -709,13 +732,13 @@ impl Painter {
                     label: Some("encoder"),
                 });
 
-        // Upload all resources for the GPU.
-        let screen_descriptor = renderer::ScreenDescriptor {
+        // Upload all texture resources before acquiring the frame so deltas are never dropped.
+        let mut screen_descriptor = renderer::ScreenDescriptor {
             size_in_pixels: [surface_state.width, surface_state.height],
             pixels_per_point,
         };
 
-        let user_cmd_bufs = {
+        {
             let mut renderer = render_state.renderer.write();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
@@ -728,15 +751,7 @@ impl Painter {
                     );
                 }
             }
-
-            renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            )
-        };
+        }
 
         if surface_state.needs_reconfigure {
             Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -755,7 +770,10 @@ impl Painter {
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
+                #[cfg(not(target_os = "android"))]
+                {
+                    surface_state.needs_reconfigure = true;
+                }
                 frame
             }
             other => {
@@ -779,9 +797,6 @@ impl Painter {
                                 self.context.request_repaint_of(viewport_id);
                             }
                             wgpu::CurrentSurfaceTexture::Occluded => {
-                                // On Android task-switcher / unlock transitions,
-                                // SurfaceFlinger can report Occluded for a frame or two
-                                // before becoming presentable again.
                                 self.context.request_repaint_after_for(
                                     std::time::Duration::from_millis(50),
                                     viewport_id,
@@ -791,8 +806,33 @@ impl Painter {
                         }
                     }
                 }
+                {
+                    let mut renderer = render_state.renderer.write();
+                    #[expect(clippy::iter_over_hash_type)]
+                    for id in textures_delta.free.drain() {
+                        renderer.free_texture(&id);
+                    }
+                }
                 return vsync_sec;
             }
+        };
+
+        // Sync screen_descriptor to the acquired swapchain texture size so a 1-frame
+        // Suboptimal swapchain image never renders stretched.
+        let tex_size = output_frame.texture.size();
+        if [tex_size.width, tex_size.height] != screen_descriptor.size_in_pixels {
+            screen_descriptor.size_in_pixels = [tex_size.width, tex_size.height];
+        }
+
+        let user_cmd_bufs = {
+            let mut renderer = render_state.renderer.write();
+            renderer.update_buffers(
+                &render_state.device,
+                &render_state.queue,
+                &mut encoder,
+                clipped_primitives,
+                &screen_descriptor,
+            )
         };
 
         let mut capture_buffer = None;
@@ -935,7 +975,6 @@ impl Painter {
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }
-        surface_state.painted_frames = surface_state.painted_frames.saturating_add(1);
 
         vsync_sec
     }
@@ -965,5 +1004,28 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_present_mode_round_trips_all_variants() {
+        RUNTIME_PRESENT_MODE.store(0, Ordering::Relaxed);
+        assert_eq!(runtime_present_mode(), None);
+        for mode in [
+            wgpu::PresentMode::AutoVsync,
+            wgpu::PresentMode::AutoNoVsync,
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+        ] {
+            set_runtime_present_mode(mode);
+            assert_eq!(runtime_present_mode(), Some(mode));
+        }
+        RUNTIME_PRESENT_MODE.store(0, Ordering::Relaxed);
     }
 }

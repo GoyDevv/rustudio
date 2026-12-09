@@ -3,7 +3,24 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use crate::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Whether section timing (`bench::scope` / `bench::add`) is active for an
+/// ongoing `Bench` measurement window.
+static SECTIONS_ON: AtomicBool = AtomicBool::new(false);
+/// Reference count of `Bench` instances currently in their measurement window.
+static BENCH_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sections_on() -> bool {
+    if SECTIONS_ON.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    *ENV_ON.get_or_init(|| totals_on() || instr_on())
+}
 
 thread_local! {
     static SECTIONS: RefCell<Vec<(&'static str, f64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -21,17 +38,15 @@ pub struct Scope {
 
 #[track_caller]
 pub fn scope(name: &'static str) -> Scope {
-    // On wasm32, skip performance.now() FFI + section accumulation unless
-    // ?perf=1 or the MicroProfiler is actively recording.
-    #[cfg(target_arch = "wasm32")]
-    let measure = crate::load_trace::web_perf() || crate::profiler::active();
-    #[cfg(not(target_arch = "wasm32"))]
-    let measure = true;
+    let _prof = crate::profiler::scope(name, crate::profiler::Cat::Auto);
+    if !sections_on() && name != "p3_physics_step" {
+        return Scope { name, t0: None, i0: 0, _prof };
+    }
     Scope {
         name,
-        t0: measure.then(Instant::now),
-        i0: if measure && instr_on() { instructions() } else { 0 },
-        _prof: crate::profiler::scope(name, crate::profiler::Cat::Auto),
+        t0: Some(Instant::now()),
+        i0: if instr_on() { instructions() } else { 0 },
+        _prof,
     }
 }
 
@@ -101,15 +116,22 @@ fn instr_note() -> Option<&'static str> {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        let Some(t0) = self.t0 else {
-            return;
-        };
+        let Some(t0) = self.t0 else { return };
         let ms = if instr_on() {
             instructions().saturating_sub(self.i0) as f64 / 1e6
         } else {
             t0.elapsed().as_secs_f64() * 1000.0
         };
-        add(self.name, ms, 1);
+        SECTIONS.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.iter_mut().find(|e| std::ptr::eq(e.0, self.name) || e.0 == self.name) {
+                Some(e) => {
+                    e.1 += ms;
+                    e.2 += 1;
+                }
+                None => s.push((self.name, ms, 1)),
+            }
+        });
     }
 }
 
@@ -137,11 +159,6 @@ pub fn lua_prof_on() -> bool {
 /// A Play worker follows the display thread's benchmark window.
 pub fn set_lua_profiling(on: bool) {
     LUA_ON.with(|c| c.set(on));
-}
-
-/// Whether `key` was timed already (its label is taken).
-pub fn lua_seen(key: usize) -> bool {
-    LUA.with(|m| m.borrow().contains_key(&key))
 }
 
 /// Times one resume of Lua code under `key`, labelled by `label` the first
@@ -304,9 +321,7 @@ pub fn record_site(key: String) {
     SITES.with(|m| *m.borrow_mut().entry(key).or_insert(0) += 1);
 }
 
-/// Writes this thread's RUSTUDIO_API_SITES counts (the Play worker's at the
-/// bench's end, as the display thread's are).
-pub fn write_sites(frames: usize) {
+fn write_sites(frames: usize) {
     let Some(base) = std::env::var_os("RUSTUDIO_API_SITES") else { return };
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut v: Vec<(String, u64)> = SITES.with(|m| std::mem::take(&mut *m.borrow_mut())).into_iter().collect();
@@ -320,8 +335,7 @@ pub fn write_sites(frames: usize) {
     let _ = std::fs::write(format!("{}.{n}", base.to_string_lossy()), text);
 }
 
-/// This thread's engine calls timed from Lua (slowest first), taken.
-pub fn take_api() -> Vec<(String, f64, u64)> {
+fn take_api() -> Vec<(String, f64, u64)> {
     let mut v: Vec<(String, f64, u64)> = API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     v
@@ -362,10 +376,6 @@ pub fn now() -> f64 {
 /// milliseconds, or millions of instructions under RUSTUDIO_BENCH_INSTR
 /// (work done on a helper thread, credited to the caller's section by `add`).
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
-    #[cfg(target_arch = "wasm32")]
-    if !crate::load_trace::web_perf() && !crate::profiler::active() {
-        return (f(), 0.0);
-    }
     let (t0, i0) = (Instant::now(), if instr_on() { instructions() } else { 0 });
     let r = f();
     let v = if instr_on() {
@@ -377,23 +387,15 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
 }
 
 pub fn add(name: &'static str, ms: f64, calls: u64) {
-    #[cfg(target_arch = "wasm32")]
-    if !crate::load_trace::web_perf() && !crate::profiler::active() {
+    if !sections_on() && name != "p3_physics_step" {
         return;
     }
     SECTIONS.with(|s| {
         let mut s = s.borrow_mut();
-        // By address first (each name is mostly one literal, so the text
-        // isn't compared against every section on each scope's drop), then
-        // by text, for a name written in two places.
-        let at = s
-            .iter()
-            .position(|e| std::ptr::eq(e.0, name))
-            .or_else(|| s.iter().position(|e| e.0 == name));
-        match at {
-            Some(i) => {
-                s[i].1 += ms;
-                s[i].2 += calls;
+        match s.iter_mut().find(|e| std::ptr::eq(e.0, name) || e.0 == name) {
+            Some(e) => {
+                e.1 += ms;
+                e.2 += calls;
             }
             None => s.push((name, ms, calls)),
         }
@@ -441,19 +443,6 @@ fn thread_cpu_ms() -> f64 {
     // (NaN: null in the report, "not supported on this platform")
     #[cfg(not(any(unix, windows)))]
     return f64::NAN;
-    0.0
-}
-
-/// CLOCK_MONOTONIC in seconds (perf's `-k CLOCK_MONOTONIC` timestamps).
-fn monotonic_s() -> f64 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-            return ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
-        }
-    }
     0.0
 }
 
@@ -507,6 +496,13 @@ pub struct Bench {
     /// bench's unit. Written beside the report as OUT.frames.json.
     per_frame: Vec<(f64, f32, Vec<(&'static str, f64)>)>,
     instr_last: u64,
+    sections_active: bool,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.stop_sections();
+    }
 }
 
 impl Bench {
@@ -536,6 +532,16 @@ impl Bench {
             cpu_ms: 0.0,
             per_frame: Vec::new(),
             instr_last: 0,
+            sections_active: false,
+        }
+    }
+
+    fn stop_sections(&mut self) {
+        if self.sections_active {
+            self.sections_active = false;
+            if BENCH_ACTIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
+                SECTIONS_ON.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -566,6 +572,11 @@ impl Bench {
             self.cpu0 = thread_cpu_ms();
             if let Some(note) = instr_note() {
                 eprintln!("RUSTUDIO_BENCH_INSTR: sections are in {note}");
+            }
+            if !self.sections_active {
+                self.sections_active = true;
+                BENCH_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                SECTIONS_ON.store(true, Ordering::Release);
             }
             self.measuring = Some(clock);
             self.last = Some(now);
@@ -606,13 +617,8 @@ impl Bench {
             let i = instructions();
             let mi = i.saturating_sub(self.instr_last) as f64 / 1e6;
             self.instr_last = i;
-            // (counts are not times: a frame's shadow ktris would outrank
-            // every section it spent time in)
-            let mut keep: Vec<(&'static str, f64)> = frame_sections
-                .iter()
-                .filter(|e| e.1 > 0.0 && !e.0.starts_with("count: "))
-                .map(|(n, t, _)| (*n, *t))
-                .collect();
+            let mut keep: Vec<(&'static str, f64)> =
+                frame_sections.iter().filter(|e| e.1 > 0.0).map(|(n, t, _)| (*n, *t)).collect();
             keep.sort_by(|a, b| b.1.total_cmp(&a.1));
             // (RUSTUDIO_BENCH_FRAME_SECTIONS=N keeps more per frame, to
             // take slow frames apart)
@@ -621,14 +627,6 @@ impl Bench {
                 std::env::var("RUSTUDIO_BENCH_FRAME_SECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
             }));
             self.per_frame.push((mi, ms, keep));
-            // (RUSTUDIO_BENCH_SLOW=MS prints each frame over MS with the
-            // CLOCK_MONOTONIC time it ended, to line `perf record -k
-            // CLOCK_MONOTONIC` samples up with the slow frames)
-            static SLOW: std::sync::LazyLock<Option<f32>> =
-                std::sync::LazyLock::new(|| std::env::var("RUSTUDIO_BENCH_SLOW").ok().and_then(|v| v.parse().ok()));
-            if SLOW.is_some_and(|slow| ms >= slow) {
-                eprintln!("BENCH_SLOW {:.6} {ms:.1} {work_ms:.1}", monotonic_s());
-            }
             for (n, t, c) in &frame_sections {
                 match self.totals.iter_mut().find(|e| e.0 == *n) {
                     Some(e) => {
@@ -650,6 +648,7 @@ impl Bench {
         self.last = Some(now);
         if clock.duration_since(self.measuring.unwrap()).as_secs_f32() >= self.seconds {
             self.done = true;
+            self.stop_sections();
             self.cpu_ms = thread_cpu_ms() - self.cpu0;
             LUA_ON.with(|c| c.set(false));
             self.lua = take_lua();
@@ -751,9 +750,9 @@ impl Bench {
                 .worst
                 .iter()
                 .map(|(ms, secs)| {
-                    let mut secs: Vec<(&str, f64)> = secs.iter().filter(|e| !e.0.starts_with("count: ")).copied().collect();
+                    let mut secs = secs.clone();
                     secs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let parts: Vec<String> = secs.iter().take(10).map(|(n, t)| format!("{n} {t:.1}")).collect();
+                    let parts: Vec<String> = secs.iter().take(6).map(|(n, t)| format!("{n} {t:.1}")).collect();
                     format!("{ms:.1} ms: {}", parts.join(", "))
                 })
                 .collect::<Vec<_>>(),

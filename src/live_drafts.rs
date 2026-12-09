@@ -1,10 +1,10 @@
-//! Local Team Create script drafts. Files are private and replaced atomically
-//! on native targets, and persisted in `localStorage` on `wasm32`.
-use rustudio_core::time::{Duration, Instant};
+//! Local Team Create script drafts. Files are private and replaced atomically.
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -17,12 +17,8 @@ pub struct Draft {
 }
 
 pub struct DraftStore {
-    #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
-    #[cfg(not(target_arch = "wasm32"))]
-    existing: Option<HashSet<String>>,
-    #[cfg(target_arch = "wasm32")]
-    place: u64,
+    existing_files: HashSet<String>,
     keys: HashMap<u64, String>,
     sources: HashMap<u64, String>,
     drafts: HashMap<u64, Draft>,
@@ -32,53 +28,31 @@ pub struct DraftStore {
 
 impl DraftStore {
     pub fn for_place(place: u64) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let base = rustudio_core::paths::state();
-            Self::new(base.join("rustudio/script-drafts").join(place.to_string()))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Self {
-                place,
-                keys: HashMap::new(),
-                sources: HashMap::new(),
-                drafts: HashMap::new(),
-                dirty: HashSet::new(),
-                flushed: Instant::now(),
-            }
-        }
+        let base = rustudio_core::paths::state();
+        Self::new(base.join("rustudio/script-drafts").join(place.to_string()))
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn new(root: PathBuf) -> Self {
-        let existing = match std::fs::read_dir(&root) {
-            Ok(entries) => {
-                let mut set = HashSet::new();
-                for entry in entries.flatten() {
-                    if let Some(stem) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".json")) {
-                        set.insert(stem.to_owned());
+        // Scan the draft directory once so register() skips synchronous flash I/O
+        // for the 99%+ of scripts that have no saved local draft on disk.
+        let mut existing_files = HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".json") {
+                        existing_files.insert(name.to_string());
                     }
                 }
-                Some(set)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
-            Err(_) => None,
-        };
+        }
         Self {
             root,
-            existing,
+            existing_files,
             keys: HashMap::new(),
             sources: HashMap::new(),
             drafts: HashMap::new(),
             dirty: HashSet::new(),
             flushed: Instant::now(),
         }
-    }
-    #[cfg(target_arch = "wasm32")]
-    fn storage_key(&self, id: u64) -> Option<String> {
-        self.keys
-            .get(&id)
-            .map(|key| format!("rustudio_tc_draft_{}_{}", self.place, key))
     }
     pub fn register(&mut self, id: u64, guid: Option<&str>, source: String) -> Result<(), String> {
         if self.keys.contains_key(&id) {
@@ -94,48 +68,28 @@ impl DraftStore {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("ref-{id}"));
-        self.keys.insert(id, key.clone());
+        let filename = format!("{key}.json");
+        self.keys.insert(id, key);
         self.sources.insert(id, source.clone());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let may_exist = self.existing.as_ref().is_none_or(|set| set.contains(&key));
-            if may_exist {
-                let path = self.path(id).unwrap();
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
-                            "A saved script draft could not be read; its recovery file was preserved"
-                        })?;
-                        if draft.text == source {
-                            self.dirty.insert(id);
-                        } else {
-                            // A sent draft can still need recovery after a disconnect.
-                            draft.submitted = false;
-                            self.drafts.insert(id, draft);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err("A saved script draft could not be opened".into()),
-                }
-            }
+        if !self.existing_files.contains(&filename) {
+            return Ok(());
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            if let (Some(storage), Some(skey)) = (
-                web_sys::window().and_then(|w| w.local_storage().ok().flatten()),
-                self.storage_key(id),
-            ) {
-                if let Ok(Some(raw)) = storage.get_item(&skey) {
-                    if let Ok(mut draft) = serde_json::from_str::<Draft>(&raw) {
-                        if draft.text == source {
-                            self.dirty.insert(id);
-                        } else {
-                            draft.submitted = false;
-                            self.drafts.insert(id, draft);
-                        }
-                    }
+        let path = self.path(id).unwrap();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
+                    "A saved script draft could not be read; its recovery file was preserved"
+                })?;
+                if draft.text == source {
+                    self.dirty.insert(id);
+                } else {
+                    // A sent draft can still need recovery after a disconnect.
+                    draft.submitted = false;
+                    self.drafts.insert(id, draft);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("A saved script draft could not be opened".into()),
         }
         Ok(())
     }
@@ -240,7 +194,20 @@ impl DraftStore {
         self.dirty.insert(id);
         self.sources.get(&id).cloned()
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    pub fn remove(&mut self, id: u64) {
+        self.drafts.remove(&id);
+        self.sources.remove(&id);
+        self.dirty.remove(&id);
+        if let Some(key) = self.keys.get(&id) {
+            let filename = format!("{key}.json");
+            if self.existing_files.remove(&filename) {
+                if let Some(path) = self.path(id) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        self.keys.remove(&id);
+    }
     fn path(&self, id: u64) -> Option<PathBuf> {
         self.keys
             .get(&id)
@@ -254,7 +221,6 @@ impl DraftStore {
             Ok(())
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn flush(&mut self) -> Result<(), String> {
         if self.dirty.is_empty() {
             return Ok(());
@@ -293,39 +259,11 @@ impl DraftStore {
                     .map_err(|_| "Could not finish writing a script draft")?;
                 std::fs::rename(temp, path)
                     .map_err(|_| "Could not replace a script draft recovery file")?;
-                if let (Some(set), Some(key)) = (self.existing.as_mut(), self.keys.get(&id)) {
-                    set.insert(key.clone());
-                }
             } else {
                 match std::fs::remove_file(path) {
-                    Ok(()) => {
-                        if let (Some(set), Some(key)) = (self.existing.as_mut(), self.keys.get(&id)) {
-                            set.remove(key);
-                        }
-                    }
+                    Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return Err("Could not remove the script draft recovery file".into()),
-                }
-            }
-            self.dirty.remove(&id);
-        }
-        self.flushed = Instant::now();
-        Ok(())
-    }
-    #[cfg(target_arch = "wasm32")]
-    pub fn flush(&mut self) -> Result<(), String> {
-        if self.dirty.is_empty() {
-            return Ok(());
-        }
-        let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
-        for id in self.dirty.iter().copied().collect::<Vec<_>>() {
-            if let (Some(storage), Some(skey)) = (storage.as_ref(), self.storage_key(id)) {
-                if let Some(draft) = self.drafts.get(&id) {
-                    if let Ok(json) = serde_json::to_string(draft) {
-                        let _ = storage.set_item(&skey, &json);
-                    }
-                } else {
-                    let _ = storage.remove_item(&skey);
                 }
             }
             self.dirty.remove(&id);

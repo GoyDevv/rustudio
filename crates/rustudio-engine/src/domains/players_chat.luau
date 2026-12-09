@@ -6,8 +6,7 @@ local M, R = ...
 -- R: Rust helpers (players_chat.rs `install`):
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
---   load_character(player), kick(player, message), pages(inst, rows, size),
---   text_source_of(channel, user_id), text_channels(root)
+--   load_character(player), kick(player, message), pages(inst, rows, size)
 
 -- Services are looked up when used (this loads before `game` exists).
 local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
@@ -151,6 +150,7 @@ local function load_character(self, desc)
 	local t0 = os.clock()
 	while not done do
 		task.wait()
+		if not done and self.Parent == nil then conn:Disconnect(); return end
 		-- A Run (F8) session has no character pipeline.
 		if side() == "Run" and os.clock() - t0 > 5 then conn:Disconnect(); return end
 	end
@@ -334,17 +334,8 @@ local function tcs_enabled()
 end
 
 local function ensure_ui()
-	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then
-		if UI ~= nil then
-			if UI.destroy then pcall(UI.destroy) end
-			UI = nil
-		end
-		return nil
-	end
-	-- Wait until LocalPlayer has joined before building the fallback chat UI so
-	-- we don't mount (and orphan) a duplicate ExperienceChat during the initial
-	-- join delay before Roblox's CoreScripts start.
-	if UI == nil and side() == "Client" and R.load_ui and svc.Players.LocalPlayer ~= nil then
+	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then return nil end
+	if UI == nil and side() == "Client" and R.load_ui then
 		UI = R.load_ui({
 			get_bubble_settings = function() return bubble_settings end,
 			send_legacy = function(text)
@@ -438,42 +429,15 @@ local function channel_ok(ch, what)
 	end
 end
 
--- The first child that IsA TextSource with this UserId (R.text_source_of:
--- the same walk without an Instance made for every child).
 local function source_of(ch, uid)
-	return R.text_source_of(ch, uid)
-end
-
--- The default PrefixText: the sender's DisplayName and a colon in its name
--- colour, rich text, as the Roblox client formats it (`<font
--- color="#%s">%s</font>`): its team's colour on a team, else the colour its
--- Name hashes to (Roblox's classic GetNameValue and palette, as
--- players_chat_ui.luau `name_color`). ExpChat draws PrefixText as it is.
-local NAME_COLORS = {
-	Color3.fromRGB(253, 41, 67),
-	Color3.fromRGB(1, 162, 255),
-	Color3.fromRGB(2, 184, 87),
-	Color3.fromRGB(107, 50, 124),
-	Color3.fromRGB(218, 133, 65),
-	Color3.fromRGB(245, 205, 48),
-	Color3.fromRGB(232, 186, 200),
-	Color3.fromRGB(215, 197, 154),
-}
-local function name_color(player)
-	if player.Team ~= nil then return player.TeamColor.Color end
-	local name, val = player.Name, 0
-	for i = 1, #name do
-		local rev = #name - i + 1
-		if #name % 2 == 1 then rev -= 1 end
-		local b = string.byte(name, i)
-		if rev % 4 >= 2 then val -= b else val += b end
+	for _, s in ch:GetChildren() do
+		if s:IsA("TextSource") and s.UserId == uid then return s end
 	end
-	return NAME_COLORS[val % 8 + 1]
 end
 
 local function prefix_for(channel, sender)
 	if not sender then return "" end
-	local base = string.format('<font color="#%s">%s:</font>', name_color(sender):ToHex(), sender.DisplayName)
+	local base = sender.DisplayName .. ":"
 	if channel then
 		local cn = channel.Name
 		if cn:sub(1, 7) == "RBXTeam" then
@@ -774,7 +738,6 @@ local function run_builtin_command(cmd_name, raw_text)
 				end
 			else
 				pending_whisper = { name = cname, body = body or "" }
-				if R.mark_dirty then R.mark_dirty() end
 				table.insert(__rs_pc_outbox, {
 					kind = "whisper_open",
 					channel = nil,
@@ -1254,7 +1217,7 @@ local function server_sources()
 
 		for _, p in players do
 			if not sourced[p] then
-				sourced[p] = p.UserId
+				sourced[p] = true
 				for _, n in { "RBXSystem", "RBXGeneral" } do
 					local ch = folder:FindFirstChild(n)
 					if ch then make_text_source(ch, p, n == "RBXGeneral") end
@@ -1276,31 +1239,25 @@ local function server_sources()
 		end
 	end
 
-	-- 2. Any TextChannel with AddPlayersOnJoin == true (R.text_channels:
-	-- the service's descendants that are TextChannels, in GetDescendants order)
-	for _, ch in R.text_channels(T) do
-		if ch.AddPlayersOnJoin then
+	-- 2. Any TextChannel with AddPlayersOnJoin == true
+	for _, ch in T:GetDescendants() do
+		if ch:IsA("TextChannel") and ch.AddPlayersOnJoin then
 			for _, p in players do
 				make_text_source(ch, p, true)
 			end
 		end
 	end
 
-	-- 3. Remove TextSources for departed players. A player who left is told
-	-- by its id missing from GetPlayers, never through its Player:
-	-- replication's delete removes that Player from this DataModel outright
-	-- (no Destroy), and touching it would raise every frame.
-	local present = {}
-	for _, p in players do
-		present[p.UserId] = true
-	end
-	for p, uid in sourced do
-		if not present[uid] then
+	-- 3. Remove TextSources for departed players
+	for p in sourced do
+		if p.Parent == nil then
 			sourced[p] = nil
 			player_team_channel[p] = nil
-			for _, ch in R.text_channels(T) do
-				local s = source_of(ch, uid)
-				if s then s:Destroy() end
+			for _, ch in T:GetDescendants() do
+				if ch:IsA("TextChannel") then
+					local s = source_of(ch, p.UserId)
+					if s then s:Destroy() end
+				end
 			end
 		end
 	end
@@ -1313,9 +1270,7 @@ local last_local_team = nil
 local function client_setup(dt)
 	local ui = ensure_ui()
 	if ui then ui.step(dt) end
-	if not tcs_enabled() then
-		return ui ~= nil or svc.Players.LocalPlayer == nil
-	end
+	if not tcs_enabled() then return end
 
 	local bar = svc.TextChatService:FindFirstChildOfClass("ChatInputBarConfiguration")
 	local tc = svc.TextChatService:FindFirstChild("TextChannels")
@@ -1323,6 +1278,9 @@ local function client_setup(dt)
 	if not client_ready and bar and general then
 		client_ready = true
 		if bar.TargetTextChannel == nil then bar.TargetTextChannel = general end
+		if ui and svc.TextChatService.ChatTranslationEnabled then
+			ui.show_translation_notice()
+		end
 	end
 	-- When ExpChat mounts after TargetTextChannel was already initialized on frame 1,
 	-- re-emit TargetTextChannel once so ExpChat's ChannelTabs store selects the active tab.
@@ -1368,10 +1326,6 @@ local function client_setup(dt)
 			end
 		end
 	end
-
-	-- Keep ticking every frame only while fallback UI animates, a whisper is
-	-- waiting for replication, or initial ExpChat/channel sync hasn't settled.
-	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
 -- The engine queues this after constructing an avatar. Assigning
@@ -1400,12 +1354,10 @@ function __rs_pc_step(dt)
 	if s ~= "Client" then
 		server_setup()
 		server_sources()
-		return false
 	end
 	if s == "Client" then
-		return client_setup(dt)
+		client_setup(dt)
 	end
-	return false
 end
 
 local core_layout = {

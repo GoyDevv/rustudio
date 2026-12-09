@@ -31,9 +31,9 @@
 pub mod api;
 pub mod builtin_lazy;
 pub mod builtin_suite;
+pub mod native;
 pub mod edit_sync;
 mod glue;
-pub mod native;
 pub mod widgets_ui;
 pub mod permissions;
 pub mod prompts;
@@ -168,6 +168,11 @@ struct EditVm {
     doc_id: u64,
     bound: bool,
     gc_t: f64,
+    has_frame_listeners: bool,
+    has_active_tweens: bool,
+    has_pending_work: bool,
+    next_timer: Option<std::time::Duration>,
+    mutated_since_gc: bool,
 }
 
 pub struct PluginHost {
@@ -175,6 +180,7 @@ pub struct PluginHost {
     specs: Vec<Spec>,
     next: u32,
     edit: Option<EditVm>,
+    vm_failed_doc_id: Option<u64>,
     repaint_context: Option<egui::Context>,
     sync: edit_sync::EditSync,
     cmds: Vec<Cmd>,
@@ -224,6 +230,7 @@ impl Default for PluginHost {
             specs: Vec::new(),
             next: 1,
             edit: None,
+            vm_failed_doc_id: None,
             repaint_context: None,
             sync: Default::default(),
             cmds: Vec::new(),
@@ -235,7 +242,7 @@ impl Default for PluginHost {
             play_ui: Default::default(),
             deferred_rev: 0,
             pending_triggers: Vec::new(),
-            native: Default::default(),
+            native: native::NativePluginHost::default(),
         }
     }
 }
@@ -254,8 +261,32 @@ impl PluginHost {
         self.repaint_context = Some(ctx);
     }
 
+    pub fn repaint_context(&self) -> Option<&egui::Context> {
+        self.repaint_context.as_ref()
+    }
+
     pub fn needs_idle_tick(&self) -> bool {
         !self.cmds.is_empty() || !self.pending_triggers.is_empty() || self.specs.iter().any(|s| s.running)
+    }
+
+    pub fn wants_active_frame(&self) -> bool {
+        if !self.cmds.is_empty() || !self.pending_triggers.is_empty() {
+            return true;
+        }
+        self.edit.as_ref().is_some_and(|e| {
+            e.has_frame_listeners || e.has_active_tweens || e.has_pending_work
+        })
+    }
+
+    pub fn next_idle_wake(&self) -> Option<std::time::Duration> {
+        if !self.cmds.is_empty() || !self.pending_triggers.is_empty() {
+            return Some(std::time::Duration::ZERO);
+        }
+        let e = self.edit.as_ref()?;
+        if e.has_frame_listeners || e.has_active_tweens || e.has_pending_work {
+            return Some(std::time::Duration::ZERO);
+        }
+        e.next_timer
     }
 
     pub fn deferred_rev(&self) -> u64 {
@@ -355,6 +386,18 @@ impl PluginHost {
         if !self.enabled {
             return Err("plugins are turned off (--no-plugins / RUSTUDIO_NO_PLUGINS)".into());
         }
+        // Drop any stale non-running/failed spec for the exact same source so
+        // dynamic retries or reinstalls never accumulate duplicate error entries.
+        let src_path = source.path().map(|p| p.to_path_buf());
+        let src_asset = source.asset_id();
+        self.specs.retain(|s| {
+            if s.running || s.deferred.is_some() {
+                return true;
+            }
+            let same_cloud = src_asset > 0 && s.source.asset_id() == src_asset;
+            let same_path = src_path.as_ref().is_some_and(|p| s.source.path() == Some(p.as_path()));
+            !(same_cloud || same_path)
+        });
         let id = PluginId(self.next);
         self.next += 1;
         let name = source.plugin_name();
@@ -364,6 +407,9 @@ impl PluginHost {
         };
         let err = errors.first().cloned();
         self.specs.push(Spec { id, source, name: name.clone(), model, errors, running: false, deferred: None });
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
         match err {
             Some(e) => {
                 self.log.push((Level::Error, format!("Plugin {name} failed to load: {e}")));
@@ -477,7 +523,7 @@ impl PluginHost {
         let builtin_ids: std::collections::HashSet<PluginId> = self
             .specs
             .iter()
-            .filter(|s| s.source.is_builtin())
+            .filter(|s| s.source.is_builtin() && !matches!(s.source, PluginSource::Bundled(_)))
             .map(|s| s.id)
             .collect();
         if !builtin_ids.is_empty() {
@@ -490,27 +536,29 @@ impl PluginHost {
             });
             self.deferred_rev = self.deferred_rev.wrapping_add(1);
         }
-        if self.enabled {
-            let _ = self.load_bundled_suite();
-            if choices.plugins_enabled {
-                let _ = self.load_builtins_with_choices(choices);
-            }
+        if self.enabled && choices.plugins_enabled {
+            let _ = self.load_builtins_with_choices(choices);
         }
     }
 
     /// Stops and removes a plugin (Unloading fires first, at the next frame).
     pub fn unload(&mut self, id: PluginId) {
         self.cmds.push(Cmd::Unload(id));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     /// Reads the plugin's source again and restarts it (unload, then load).
     pub fn reload(&mut self, id: PluginId) {
         self.cmds.push(Cmd::Reload(id));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     pub fn loaded(&self) -> Vec<PluginInfo> {
-        let mut out: Vec<PluginInfo> = self
-            .specs
+        self.specs
             .iter()
             .map(|s| PluginInfo {
                 id: s.id,
@@ -519,44 +567,31 @@ impl PluginHost {
                 running: s.running,
                 errors: s.errors.clone(),
             })
-            .collect();
-        out.extend(self.native.loaded_info());
-        out
+            .collect()
     }
 
     /// `--result`'s "plugins": each plugin's name, source, whether it runs,
-    /// and its load / script errors (covering both Luau and modular native
-    /// Rust plugins).
+    /// and its load / script errors.
     pub fn result_json(&self) -> serde_json::Value {
-        let mut out: Vec<serde_json::Value> = self
-            .specs
-            .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "id": s.id.0,
-                    "name": s.name,
-                    "source": s.source.path().map(|p| p.display().to_string()),
-                    "running": s.running,
-                    "deferred": s.deferred.is_some(),
-                    "errors": s.errors,
+        serde_json::Value::Array(
+            self.specs
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id.0,
+                        "name": s.name,
+                        "source": s.source.path().map(|p| p.display().to_string()),
+                        "running": s.running,
+                        "deferred": s.deferred.is_some(),
+                        "errors": s.errors,
+                    })
                 })
-            })
-            .collect();
-        for p in self.native.loaded() {
-            out.push(serde_json::json!({
-                "id": p.id.0,
-                "name": p.meta.id,
-                "source": format!("native:{}", p.meta.id),
-                "kind": "native",
-                "running": true,
-                "deferred": false,
-                "widget_open": p.widget_open,
-                "errors": serde_json::Value::Array(Vec::new()),
-            }));
-        }
-        serde_json::Value::Array(out)
+                .collect(),
+        )
     }
 
+    /// Edit-DataModel ribbon / shortcuts model combining running plugins with
+    /// deferred built-in stubs in load order.
     /// Loads every bundled Rustudio Luau plugin in `dir` that isn't disabled in
     /// the Built-in Suite preferences.
     pub fn load_bundled_dir(&mut self, dir: &std::path::Path) -> Vec<Result<PluginId, String>> {
@@ -590,7 +625,7 @@ impl PluginHost {
     }
 
     /// Snapshot of all discovered bundled Luau plugins in `rustudio_suite_plugins_dir()`,
-    /// paired with their live host state (used by Manage Plugins → Built-in Suite).
+    /// paired with their live host state (used by Manage Plugins -> Built-in Suite).
     pub fn bundled_suite_entries(&self) -> Vec<(String, String, std::path::PathBuf, bool, Vec<String>)> {
         let Some(dir) = source::rustudio_suite_plugins_dir() else {
             return Vec::new();
@@ -716,10 +751,12 @@ impl PluginHost {
         self.native.get_mut::<T>(native_id)
     }
 
-    /// Edit-DataModel ribbon / shortcuts model combining running plugins with
-    /// deferred built-in stubs in load order.
+    pub fn edit_lua_for_document(&self, doc: &Document) -> Option<&mlua::Lua> {
+        self.edit.as_ref().filter(|e| e.doc_id == doc.id).map(|e| &e.rt.lua)
+    }
+
     pub fn ui_model_for_edit(&self, doc: &Document) -> ui_ribbon::UiModel {
-        let mut live = match self.edit_lua_for_document(doc) {
+        let mut live = match self.edit_lua() {
             Some(lua) => ui_ribbon::snapshot(lua, doc),
             None => ui_ribbon::UiModel::default(),
         };
@@ -751,6 +788,9 @@ impl PluginHost {
     /// at the next frame (the harness's `--action plugin-button:…`).
     pub fn trigger(&mut self, t: Trigger) {
         self.cmds.push(Cmd::Trigger(t));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     /// Output lines from the host and the edit VM since the last call.
@@ -773,10 +813,6 @@ impl PluginHost {
     /// (no document entered: don't call into the runtime with it).
     pub fn edit_lua(&self) -> Option<&mlua::Lua> {
         self.edit.as_ref().map(|e| &e.rt.lua)
-    }
-
-    pub fn edit_lua_for_document(&self, doc: &Document) -> Option<&mlua::Lua> {
-        self.edit.as_ref().filter(|e| e.doc_id == doc.id).map(|e| &e.rt.lua)
     }
 
     /// Mirrors `EditAudio`'s loaded asset lengths into the edit VM's
@@ -876,16 +912,28 @@ impl PluginHost {
         e.rt.lua.app_data_ref::<vm::PluginVm>()?.active
     }
 
-    /// True when an activated non-builtin (user/cloud) plugin currently holds
-    /// the exclusive viewport mouse (`plugin:Activate(true)`).
-    pub fn has_exclusive_user_plugin(&self) -> bool {
-        let Some(e) = self.edit.as_ref() else { return false };
-        let Some(v) = e.rt.lua.app_data_ref::<vm::PluginVm>() else { return false };
-        let Some(active) = v.active else { return false };
+    /// True when an activated plugin in the edit DataModel requested exclusive mouse.
+    pub fn active_plugin_exclusive_mouse(&self) -> bool {
+        let Some(e) = self.edit.as_ref() else {
+            return false;
+        };
+        let Some(v) = e.rt.lua.app_data_ref::<vm::PluginVm>() else {
+            return false;
+        };
+        let Some(active) = v.active else {
+            return false;
+        };
         v.plugins
             .iter()
-            .find(|p| p.id == active)
-            .is_some_and(|p| p.activated && p.exclusive_mouse && !p.is_builtin)
+            .any(|p| p.id == active && p.activated && p.exclusive_mouse)
+    }
+
+    /// The edit VM's `Mouse.TargetFilter` / `PluginMouse.TargetFilter`, if set.
+    pub fn edit_mouse_target_filter(&self) -> Option<Ref> {
+        self.edit
+            .as_ref()
+            .and_then(|e| e.world.as_ref())
+            .and_then(|w| w.input.mouse_target_filter)
     }
 
     /// The edit VM's plugin UI objects (toolbars, buttons, actions, menus,
@@ -923,6 +971,8 @@ impl PluginHost {
         if e.doc_id != doc.id {
             return None;
         }
+        let was_clean = !doc.dirty();
+        let rev = doc.revision;
         let mut w = e.world.take()?;
         // Edits the editor made since the last frame reach the plugins
         // first (signals, deleted instances lent back): otherwise the
@@ -945,7 +995,10 @@ impl PluginHost {
         *doc = w.doc.take().expect("edit document returned");
         self.log.extend(std::mem::take(&mut w.output));
         e.world = Some(w);
-        self.sync.after_frame(doc);
+        let touched = self.sync.after_frame(doc);
+        if was_clean && doc.revision != rev && !touched {
+            doc.mark_saved_at(doc.revision);
+        }
         Some(r)
     }
 
@@ -961,7 +1014,18 @@ impl PluginHost {
             if let Some(ctx) = &self.repaint_context {
                 rt.lua.set_app_data(ctx.clone());
             }
-            self.edit = Some(EditVm { rt, world: Some(world), doc_id: doc.id, bound: false, gc_t: 0.0 });
+            self.edit = Some(EditVm {
+                rt,
+                world: Some(world),
+                doc_id: doc.id,
+                bound: false,
+                gc_t: 0.0,
+                has_frame_listeners: false,
+                has_active_tweens: false,
+                has_pending_work: false,
+                next_timer: None,
+                mutated_since_gc: true,
+            });
         }
         if self.edit.as_ref().is_some_and(|e| !e.bound) {
             studio_place_name(doc);
@@ -1035,20 +1099,7 @@ impl PluginHost {
             for s in &mut self.specs {
                 s.running = false;
             }
-            // A plugin already queued (a place open re-registers the
-            // built-ins with their own Load) starts once, not twice: a second
-            // start under the same id finds its toolbar and fails with
-            // "Cannot create more than one button".
-            let queued: std::collections::HashSet<PluginId> = self
-                .cmds
-                .iter()
-                .filter_map(|c| match c {
-                    Cmd::Load(id) | Cmd::Wake(id) | Cmd::Reload(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            let ids: Vec<PluginId> =
-                self.specs.iter().filter(|s| s.deferred.is_none() && !queued.contains(&s.id)).map(|s| s.id).collect();
+            let ids: Vec<PluginId> = self.specs.iter().filter(|s| s.deferred.is_none()).map(|s| s.id).collect();
             let mut cmds: Vec<Cmd> = ids.into_iter().map(Cmd::Load).collect();
             cmds.append(&mut self.cmds);
             self.cmds = cmds;
@@ -1057,18 +1108,52 @@ impl PluginHost {
             }
         }
         if self.edit.is_none() {
-            if self.specs.is_empty() {
+            // Drain unload commands directly if no VM exists yet so unloading
+            // a never-started or failed plugin doesn't spin up a wasted VM.
+            if self.cmds.iter().any(|c| matches!(c, Cmd::Unload(_))) {
+                let mut rest = Vec::with_capacity(self.cmds.len());
+                for c in std::mem::take(&mut self.cmds) {
+                    if let Cmd::Unload(id) = c {
+                        if self.specs.iter().any(|s| s.id == id && s.deferred.is_some()) {
+                            self.deferred_rev = self.deferred_rev.wrapping_add(1);
+                        }
+                        self.pending_triggers.retain(|p| p.plugin() != id);
+                        self.specs.retain(|s| s.id != id);
+                    } else {
+                        rest.push(c);
+                    }
+                }
+                self.cmds = rest;
+            }
+            if self.specs.is_empty() || (self.cmds.is_empty() && self.specs.iter().all(|s| s.deferred.is_some())) {
+                self.cmds.clear();
+                return;
+            }
+            if self.vm_failed_doc_id == Some(doc.id) {
                 self.cmds.clear();
                 return;
             }
             match new_vm(RunMode::Edit) {
                 Ok((rt, world)) => {
+                    self.vm_failed_doc_id = None;
                     if let Some(ctx) = &self.repaint_context {
                         rt.lua.set_app_data(ctx.clone());
                     }
-                    self.edit = Some(EditVm { rt, world: Some(world), doc_id: doc.id, bound: false, gc_t: 0.0 })
+                    self.edit = Some(EditVm {
+                        rt,
+                        world: Some(world),
+                        doc_id: doc.id,
+                        bound: false,
+                        gc_t: 0.0,
+                        has_frame_listeners: false,
+                        has_active_tweens: false,
+                        has_pending_work: false,
+                        next_timer: None,
+                        mutated_since_gc: true,
+                    })
                 }
                 Err(e) => {
+                    self.vm_failed_doc_id = Some(doc.id);
                     self.log.push((Level::Error, format!("Could not start the plugin runtime: {e}")));
                     self.cmds.clear();
                     return;
@@ -1078,6 +1163,8 @@ impl PluginHost {
         studio_place_name(doc);
         let pending = self.sync.take(doc);
         let cmds = std::mem::take(&mut self.cmds);
+        #[cfg(target_os = "android")]
+        let _ = &self.cmds;
         let specs = &mut self.specs;
         let log = &mut self.log;
         let deferred_rev = &mut self.deferred_rev;
@@ -1176,6 +1263,7 @@ impl PluginHost {
         }
         if loaded_any {
             vm::start_later(&e.rt);
+            e.rt.dispatch_unbounded();
         }
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
@@ -1187,14 +1275,29 @@ impl PluginHost {
                 let rs = d.find_child(d.dom.root_ref(), "RunService")?;
                 w.listening.contains(&rs).then_some(rs)
             });
+        let mut frame_listeners = false;
         if let Some(rs) = rs_listening {
-            e.rt.fire(rs, "Heartbeat", vec![Value::Number(dt)]);
+            if e.rt.has_signal_listener(rs, "Heartbeat") {
+                frame_listeners = true;
+                e.rt.fire_bare(rs, "Heartbeat", vec![Value::Number(dt)]);
+            }
             if rendering {
-                e.rt.fire(rs, "RenderStepped", vec![Value::Number(dt)]);
-                e.rt.fire(rs, "PreRender", vec![Value::Number(dt)]);
+                if e.rt.has_signal_listener(rs, "RenderStepped") {
+                    frame_listeners = true;
+                    e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
+                }
+                if e.rt.has_signal_listener(rs, "PreRender") {
+                    frame_listeners = true;
+                    e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
+                }
             }
         }
         e.rt.step(dt);
+        e.has_frame_listeners = frame_listeners;
+        e.has_active_tweens = rustudio_engine::runtime::domains::anim::anim_tween::has_active(&e.rt.lua);
+        e.has_pending_work = e.rt.has_pending_work();
+        let sim_now = rustudio_engine::runtime::world(&e.rt.lua).map(|w| w.time).unwrap_or(0.0);
+        e.next_timer = e.rt.next_timer_wait(sim_now);
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
         }
@@ -1207,14 +1310,13 @@ impl PluginHost {
             let keep: Vec<_> = d.selection.iter().copied().filter(|r| d.is_ancestor(root, *r)).collect();
             if keep.len() != d.selection.len() {
                 w.dm().selection = keep;
-                let seq = w.conn_seq();
                 drop(w);
+                let seq = rustudio_engine::runtime::world(&e.rt.lua).map(|w| w.conn_seq()).unwrap_or(0);
                 if let Some(mut v) = vm::vm(&e.rt.lua) {
                     v.selection_fires.push(seq);
                 }
             }
         }
-        // Selection:Set / Add / Remove of this frame, after the callers yielded.
         let fires = vm::vm(&e.rt.lua).map(|mut v| std::mem::take(&mut v.selection_fires)).unwrap_or_default();
         if !fires.is_empty() {
             let sel = rustudio_engine::runtime::world(&e.rt.lua).ok().and_then(|w| {
@@ -1223,8 +1325,8 @@ impl PluginHost {
             });
             if let Some(sel) = sel {
                 for seq in fires {
-                    e.rt.fire_at_seq(sel, "SelectionChanged", vec![], seq);
-                    e.rt.fire_at_seq(sel, "SelectionChangedThisFrame", vec![], seq);
+                    e.rt.fire_bare_at_seq(sel, "SelectionChanged", vec![], seq);
+                    e.rt.fire_bare_at_seq(sel, "SelectionChangedThisFrame", vec![], seq);
                 }
                 e.rt.dispatch();
             }
@@ -1266,12 +1368,15 @@ impl PluginHost {
                 w.orphans.remove(&r);
             }
         }
+        if loaded_any || e.has_active_tweens || e.has_pending_work || e.has_frame_listeners {
+            e.mutated_since_gc = true;
+        }
         e.gc_t += dt;
-        let gc_due = e.gc_t > 2.0;
+        let gc_due = e.gc_t > 2.0 && e.mutated_since_gc;
         if gc_due {
             e.gc_t = 0.0;
+            e.mutated_since_gc = false;
             let mut pins = vm::pinned(&e.rt.lua);
-            // (What the change history can still bring back stays.)
             if let Ok(w) = rustudio_engine::runtime::world(&e.rt.lua) {
                 pins.extend(w.d().history_refs());
             }
@@ -1545,7 +1650,6 @@ fn attribute_errors(specs: &mut [Spec], out: &[(Level, String)]) {
     let mut pending: Option<String> = None;
     for (level, text) in out {
         let t = text.trim_start_matches(STACK_MARK);
-        let t = t.strip_prefix("PluginDebugService.").unwrap_or(t);
         let msg = t.split("  —").next().unwrap_or(t).to_string();
         if *level == Level::Error {
             pending = None;
@@ -1555,7 +1659,6 @@ fn attribute_errors(specs: &mut [Spec], out: &[(Level, String)]) {
             }
         } else if let Some(rest) = t.strip_prefix("Script '") {
             if let Some(m) = pending.take() {
-                let rest = rest.strip_prefix("PluginDebugService.").unwrap_or(rest);
                 if let Some(i) = specs.iter().position(|s| rest.starts_with(&format!("{}.", s.name))) {
                     specs[i].errors.push(m);
                 }

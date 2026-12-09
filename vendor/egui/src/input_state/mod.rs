@@ -441,12 +441,12 @@ impl InputState {
                     // Example: pressing `Cmd+S` brings up a save-dialog (e.g. using rfd),
                     // but we get no key-up event for the `S` key (in winit).
                     // This leads to `S` being mistakenly marked as down when we switch back to the app.
-                    // So we take the safe route and just clear all the keys, modifiers, and active
-                    // touches when the app loses focus.
+                    // So we take the safe route and just clear all the keys and modifiers when
+                    // the app loses focus.
                     keys_down.clear();
                     modifiers = Modifiers::default();
-                    for touch_state in self.touch_states.values_mut() {
-                        touch_state.clear();
+                    for (device_id, touch_state) in &mut self.touch_states {
+                        *touch_state = TouchState::new(*device_id);
                     }
                 }
                 _ => {}
@@ -1214,8 +1214,6 @@ impl PointerState {
                     clear_history_after_velocity_calculation = true;
                 }
                 Event::WindowFocused(false) => {
-                    // Focus loss (e.g. Android notification shade or app switcher) can drop
-                    // pointer/touch release events; clear held buttons so primary_down never sticks.
                     self.down = Default::default();
                     self.press_origin = None;
                     self.press_start_time = None;

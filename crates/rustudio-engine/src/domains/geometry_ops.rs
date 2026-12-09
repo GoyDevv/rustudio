@@ -74,23 +74,9 @@ fn color_of(doc: &Document, r: Ref) -> [f32; 3] {
     }
 }
 
-/// Returns true if `r` is a `BasePart` that participates in Solid Modeling
-/// (everything inheriting `BasePart` except `Terrain`).
-pub fn is_csg_part(doc: &Document, r: Ref) -> bool {
-    doc.class_of(r)
-        .is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
-}
-
-/// Returns true if `r` is a `PartOperation` (`UnionOperation`,
-/// `IntersectOperation`, `NegateOperation`, or `PartOperation`).
-pub fn is_part_operation(doc: &Document, r: Ref) -> bool {
-    doc.class_of(r)
-        .is_some_and(|c| doc::is_a(&c, "PartOperation"))
-}
-
 /// A part's CSG shape (Studio's error for anything else).
-fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
-    let class = doc.class_of(r).ok_or_else(|| UNKNOWN.to_string())?;
+fn shape_of(doc: &Document, r: Ref) -> mlua::Result<Shape> {
+    let class = doc.class_of(r).ok_or_else(|| rt_err(UNKNOWN))?;
     let class = class.as_str();
     if class == "WedgePart" {
         return Ok(Shape::Wedge);
@@ -110,21 +96,12 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
     if class == "TrussPart" {
         return Ok(Shape::Block);
     }
-    if doc::is_a(class, "PartOperation") {
-        let Some(id) = rustudio_core::mesh::union_mesh(doc, r).map(|m| m.id) else {
-            return Ok(Shape::Block);
-        };
-        let off = rustudio_core::mesh_bvh::union_offset(&id);
-        return match rustudio_core::assets::mesh_colored_triangles(&id) {
-            Some(t) => Ok(Shape::ColoredMesh(t, off)),
-            None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
-        };
-    }
     let mesh_id = if class == "MeshPart" {
-        rustudio_render::scene::content_string(doc.prop(r, "MeshId"))
-            .or_else(|| rustudio_render::scene::content_string(doc.prop(r, "MeshContent")))
+        rustudio_render::scene::content_string(doc.prop(r, "MeshId")).or_else(|| rustudio_render::scene::content_string(doc.prop(r, "MeshContent")))
+    } else if doc::is_a(class, "PartOperation") {
+        rustudio_core::mesh::union_mesh(doc, r).map(|m| m.id)
     } else {
-        return Err(UNKNOWN.to_string());
+        return Err(rt_err(UNKNOWN));
     };
     let Some(id) = mesh_id else {
         // An empty MeshPart is its box.
@@ -133,28 +110,24 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
     let off = rustudio_core::mesh_bvh::union_offset(&id);
     match rustudio_core::assets::mesh_triangles(&id) {
         Some(t) => Ok(Shape::Mesh(t, off)),
-        None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
+        None => Err(rt_err("CSG: Improperly formed or stored Union. Missing child data. (error -6)")),
     }
-}
-
-fn polys_of_str(doc: &Document, r: Ref) -> Result<(Vec<Poly>, Xform), String> {
-    let class = doc.class_of(r).ok_or_else(|| UNKNOWN.to_string())?;
-    if !doc::is_a(&class, "BasePart") || class == "Terrain" {
-        return Err(UNKNOWN.to_string());
-    }
-    let xf = rustudio_render::scene::xform_of(doc, r).ok_or_else(|| UNKNOWN.to_string())?;
-    let size = rustudio_render::scene::vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::ONE);
-    let shape = shape_of_str(doc, r)?;
-    Ok((csg::part_polys(&shape, &xf, size, color_of(doc, r)), xf))
 }
 
 fn polys_of(doc: &Document, r: Ref) -> mlua::Result<(Vec<Poly>, Xform)> {
-    polys_of_str(doc, r).map_err(rt_err)
+    let class = doc.class_of(r).ok_or_else(|| rt_err(UNKNOWN))?;
+    if !doc::is_a(&class, "BasePart") || class == "Terrain" {
+        return Err(rt_err(UNKNOWN));
+    }
+    let xf = rustudio_render::scene::xform_of(doc, r).ok_or_else(|| rt_err(UNKNOWN))?;
+    let size = rustudio_render::scene::vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::ONE);
+    let shape = shape_of(doc, r)?;
+    Ok((csg::part_polys(&shape, &xf, size, color_of(doc, r)), xf))
 }
 
 /// Properties a result takes from the main part.
 const COPIED: &[&str] = &[
-    "Anchored", "Archivable", "BrickColor", "CanCollide", "CanQuery", "CanTouch", "CastShadow", "CollisionGroup",
+    "Anchored", "Archivable", "CanCollide", "CanQuery", "CanTouch", "CastShadow", "CollisionGroup",
     "CollisionGroupId", "Color", "CustomPhysicalProperties", "EnableFluidForces", "Locked", "Massless",
     "Material", "MaterialVariant", "MaterialVariantSerialized", "Reflectance", "RootPriority", "Transparency",
     "BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface",
@@ -167,7 +140,11 @@ pub struct Piece {
     pub tris: usize,
 }
 
-fn piece_in_str(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> Result<Piece, String> {
+/// Lays a result's world triangles out in a frame with `rot`: its centre,
+/// size and CSGMDL blob.
+/// With `centred` false the result keeps `frame` (its CFrame) and the
+/// geometry stays where it is in it (GeometryService).
+pub fn piece_in(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> mlua::Result<Piece> {
     let rot = frame.rot;
     let inv = rot.transpose().as_dmat3();
     let origin = if centred { DVec3::ZERO } else { frame.pos.as_dvec3() };
@@ -183,23 +160,15 @@ fn piece_in_str(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) ->
     let center = if centred { (lo + hi) * 0.5 } else { DVec3::ZERO };
     let out: Vec<([Vec3; 3], [f32; 3])> = local.iter().map(|(t, c)| (t.map(|p| (p - center).as_vec3()), *c)).collect();
     if out.len() > MAX_TRIS {
-        return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
+        return Err(rt_err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)"));
     }
-    let blob = csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let blob = csg::csgmdl(&out).map_err(|_| rt_err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)"))?;
     Ok(Piece {
         xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
         size: (hi - lo).as_vec3().max(Vec3::splat(0.001)),
         blob,
         tris: out.len(),
     })
-}
-
-/// Lays a result's world triangles out in a frame with `rot`: its centre,
-/// size and CSGMDL blob.
-/// With `centred` false the result keeps `frame` (its CFrame) and the
-/// geometry stays where it is in it (GeometryService).
-pub fn piece_in(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> mlua::Result<Piece> {
-    piece_in_str(tris, frame, centred).map_err(rt_err)
 }
 
 /// A result centred on its geometry, with rotation `rot`.
@@ -212,17 +181,12 @@ pub struct Fid {
     pub render: u32,
 }
 
-fn build_result(
-    doc: &Document,
-    main: Ref,
-    class: &str,
-    name: &str,
-    p: &Piece,
-    fid: &Fid,
-    child_data: Option<Vec<u8>>,
-) -> InstanceBuilder {
+/// Makes the result instance (unparented) from the main part.
+fn make_result(lua: &Lua, main: Ref, class: &str, name: &str, p: &Piece, fid: &Fid) -> mlua::Result<Ref> {
+    let mut w = world(lua)?;
+    let d = w.dm();
     let mut b = InstanceBuilder::new(class).with_name(name);
-    if let Some(inst) = doc.dom.get_by_ref(main) {
+    if let Some(inst) = d.dom.get_by_ref(main) {
         for k in COPIED {
             if let Some(v) = inst.properties.get(&ustr(k)) {
                 b = b.with_property(*k, v.clone());
@@ -236,55 +200,29 @@ fn build_result(
         .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
         .with_property("UsePartColor", Variant::Bool(false))
-        .with_property("SmoothingAngle", Variant::Float32(0.0))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)));
-    if let Some(child) = child_data {
-        b = b.with_property("ChildData2", Variant::SharedString(SharedString::new(child)));
-    }
-    b
-}
-
-/// Makes the result instance (unparented) from the main part.
-fn make_result(lua: &Lua, main: Ref, class: &str, name: &str, p: &Piece, fid: &Fid) -> mlua::Result<Ref> {
-    let mut w = world(lua)?;
-    let d = w.dm();
-    let b = build_result(d, main, class, name, p, fid, None);
     Ok(d.dom.insert(Ref::none(), b))
 }
 
 /// Runs `op` of `main` with `others`: the result's world triangles, or
-/// empty when nothing remains. Positive parts are combined first so
-/// `NegateOperation`s always carve out regardless of selection order.
-fn run_op_str(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> Result<(Vec<([DVec3; 3], [f32; 3])>, Xform), String> {
-    let (mut acc, xf) = polys_of_str(doc, main)?;
-    let mut negatives = Vec::new();
-    for &r in others {
-        if r == main {
+/// None when it's empty.
+fn run_op(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> mlua::Result<(Vec<([DVec3; 3], [f32; 3])>, Xform)> {
+    let (mut acc, xf) = polys_of(doc, main)?;
+    for r in others {
+        if *r == main {
             continue;
         }
-        let negate = doc.class_of(r).is_some_and(|c| c == "NegateOperation");
-        if negate && op != Op::Subtract {
-            negatives.push(r);
-            continue;
-        }
-        let (p, _) = polys_of_str(doc, r)?;
-        acc = match op {
-            Op::Union => csg::union(acc, p),
-            Op::Subtract => csg::subtract(acc, p),
-            Op::Intersect => csg::intersect(acc, p),
+        let (p, _) = polys_of(doc, *r)?;
+        let negate = doc.class_of(*r).is_some_and(|c| c == "NegateOperation");
+        acc = match (op, negate) {
+            (Op::Union, false) => csg::union(acc, p),
+            (Op::Union, true) | (Op::Subtract, _) => csg::subtract(acc, p),
+            (Op::Intersect, _) => csg::intersect(acc, p),
         };
     }
-    for r in negatives {
-        let (p, _) = polys_of_str(doc, r)?;
-        acc = csg::subtract(acc, p);
-    }
     Ok((csg::triangles(&acc), xf))
-}
-
-fn run_op(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> mlua::Result<(Vec<([DVec3; 3], [f32; 3])>, Xform)> {
-    run_op_str(doc, op, main, others).map_err(rt_err)
 }
 
 fn instances(v: &Value) -> mlua::Result<Vec<Ref>> {
@@ -426,7 +364,7 @@ fn v3(v: &Value) -> Option<Vec3> {
 fn rand01() -> f32 {
     use std::cell::Cell;
     thread_local! {
-        static SEED: Cell<u64> = Cell::new(rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1);
+        static SEED: Cell<u64> = Cell::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1);
     }
     SEED.with(|s| {
         let mut x = s.get();
@@ -983,40 +921,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
                     return Err(rt_err("ApplyMesh requires an MeshPart object"));
                 }
-                let mut list: Vec<(&str, Variant)> = [
-                    "MeshContent",
-                    "InitialSize",
-                    "CollisionFidelity",
-                    "PhysicalConfigData",
-                    "PhysicsData",
-                    "UnscaledVolume",
-                    "UnscaledCofm",
-                    "UnscaledVolInertiaDiags",
-                    "UnscaledVolInertiaOffDiags",
-                    "HasSkinnedMesh",
-                    "HasJointOffset",
-                    "JointOffset",
-                ]
+                ["MeshId", "MeshContent", "InitialSize", "PhysicalConfigData", "PhysicsData", "HasSkinnedMesh", "HasJointOffset", "JointOffset"]
                     .into_iter()
                     .filter_map(|k| d.prop(src, k).map(|v| (k, v)))
-                    .collect();
-                // Keep MeshId populated alongside MeshContent for URI meshes
-                // (storing MeshContent alone clears legacy MeshId in store_prop),
-                // without clobbering an EditableMesh Object MeshContent.
-                let is_object_content = list.iter().any(|(k, v)| {
-                    *k == "MeshContent"
-                        && matches!(v, Variant::Content(c) if c.as_object().is_some())
-                });
-                if !is_object_content {
-                    if let Some(v) = d.prop(src, "MeshId") {
-                        if rustudio_core::doc::content_string(Some(v.clone()))
-                            .is_some_and(|s| !s.is_empty())
-                        {
-                            list.push(("MeshId", v));
-                        }
-                    }
-                }
-                list
+                    .collect()
             };
             for (k, v) in props {
                 store_prop(lua, this, k, v)?;
@@ -1080,331 +988,59 @@ end
 
 // ------------------------------------------------- the editor's CSG tools
 
-/// Encodes `parts` (and their subtrees) as a binary RBXM for `ChildData2`,
-/// converting every `BasePart`'s `CFrame` into `union_xf`-local space — matching
-/// Roblox Studio so moving, rotating, or scaling the union before `Separate`
-/// restores parts in their exact transformed world positions.
-pub fn encode_child_data(doc: &Document, parts: &[Ref], union_xf: Xform) -> Vec<u8> {
-    let mut tmp = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
-    let roots = doc.dom.clone_multiple_into_external(parts, &mut tmp);
-    let inv_rot = union_xf.rot.transpose();
-    // Walk original and cloned trees together so `xform_of(doc, orig)` is used
-    // (handles both `CFrame` and legacy `Position`/`Orientation` properties).
-    let mut stack: Vec<(Ref, Ref)> = parts.iter().copied().zip(roots.iter().copied()).collect();
-    while let Some((orig_r, clone_r)) = stack.pop() {
-        let orig_kids = doc
-            .dom
-            .get_by_ref(orig_r)
-            .map(|i| i.children().to_vec())
-            .unwrap_or_default();
-        let clone_kids = tmp
-            .get_by_ref(clone_r)
-            .map(|i| i.children().to_vec())
-            .unwrap_or_default();
-        if let Some(inst) = tmp.get_by_ref(clone_r) {
-            if doc::is_a(inst.class.as_str(), "BasePart") {
-                let world_xf = rustudio_render::scene::xform_of(doc, orig_r)
-                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                let local_xf = Xform {
-                    pos: inv_rot * (world_xf.pos - union_xf.pos),
-                    rot: inv_rot * world_xf.rot,
-                };
-                if let Some(inst_mut) = tmp.get_by_ref_mut(clone_r) {
-                    inst_mut.properties.insert(ustr("CFrame"), Variant::CFrame(local_xf.to_cframe()));
-                    inst_mut.properties.remove(&ustr("Position"));
-                    inst_mut.properties.remove(&ustr("Orientation"));
-                    inst_mut.properties.remove(&ustr("Rotation"));
-                }
-            }
-        }
-        for (ok, ck) in orig_kids.into_iter().zip(clone_kids.into_iter()) {
-            stack.push((ok, ck));
-        }
-    }
-    let mut out = Vec::new();
-    let _ = rustudio_core::doc::binary_to_writer(&mut out, &tmp, &roots);
-    out
-}
-
-/// Decodes a `PartOperation`'s `ChildData2` / `ChildData` into a `WeakDom` and
-/// transforms every restored `BasePart` from operation-local space back to
-/// world space, applying the operation's current `CFrame` and `Size / InitialSize`
-/// scale (matching Roblox Studio's `Separate` behavior).
-pub fn decode_separate_dom(doc: &Document, op: Ref) -> Result<rbx_dom_weak::WeakDom, String> {
-    if !is_part_operation(doc, op) {
-        return Err("Separate failed: instance is not a PartOperation".into());
-    }
-    let bytes = rustudio_core::mesh::csg_child_data(doc, op)
-        .ok_or_else(|| "Separate failed: the union has no part data".to_string())?;
-    let mut sub = Document::decode(&bytes)
-        .map_err(|_| "Separate failed: the union has no part data".to_string())?;
-    let roots = sub.root().children().to_vec();
-    if roots.is_empty() {
-        return Err("Separate failed: the union has no part data".into());
-    }
-    let op_xf = rustudio_render::scene::xform_of(doc, op)
-        .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-    let op_size = rustudio_render::scene::vec3_of(doc.prop(op, "Size")).unwrap_or(Vec3::ONE);
-    let init_size = rustudio_render::scene::vec3_of(doc.prop(op, "InitialSize")).unwrap_or(op_size);
-    let scale = Vec3::new(
-        if init_size.x.abs() > 1e-5 { op_size.x / init_size.x } else { 1.0 },
-        if init_size.y.abs() > 1e-5 { op_size.y / init_size.y } else { 1.0 },
-        if init_size.z.abs() > 1e-5 { op_size.z / init_size.z } else { 1.0 },
-    );
-    let scaled = (scale - Vec3::ONE).abs().max_element() > 1e-4;
-
-    let mut stack = roots;
-    while let Some(r) = stack.pop() {
-        let Some(inst) = sub.get_by_ref(r) else { continue };
-        let kids = inst.children().to_vec();
-        let is_bp = doc::is_a(inst.class.as_str(), "BasePart");
-        if is_bp {
-            let local_xf = match inst.properties.get(&ustr("CFrame")) {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(cf),
-                _ => match inst.properties.get(&ustr("Position")) {
-                    Some(Variant::Vector3(v)) => Xform { pos: Vec3::new(v.x, v.y, v.z), rot: Mat3::IDENTITY },
-                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                },
-            };
-            let world_pos = op_xf.pos + op_xf.rot * (local_xf.pos * scale);
-            let world_rot = op_xf.rot * local_xf.rot;
-            let mut size_ratio = Vec3::ONE;
-            let new_size = if scaled {
-                let old_size = inst
-                    .properties
-                    .get(&ustr("Size"))
-                    .or_else(|| inst.properties.get(&ustr("size")))
-                    .and_then(|v| match v {
-                        Variant::Vector3(v) => Some(Vec3::new(v.x, v.y, v.z)),
-                        _ => None,
-                    });
-                old_size.map(|os| {
-                    let ax = Vec3::new(
-                        (scale * local_xf.rot.x_axis).length(),
-                        (scale * local_xf.rot.y_axis).length(),
-                        (scale * local_xf.rot.z_axis).length(),
-                    );
-                    let ns = (os * ax).max(Vec3::splat(0.001));
-                    size_ratio = Vec3::new(
-                        if os.x.abs() > 1e-5 { ns.x / os.x } else { 1.0 },
-                        if os.y.abs() > 1e-5 { ns.y / os.y } else { 1.0 },
-                        if os.z.abs() > 1e-5 { ns.z / os.z } else { 1.0 },
-                    );
-                    ns
-                })
-            } else {
-                None
-            };
-            if let Some(inst_mut) = sub.get_by_ref_mut(r) {
-                inst_mut.properties.insert(
-                    ustr("CFrame"),
-                    Variant::CFrame(Xform { pos: world_pos, rot: world_rot }.to_cframe()),
-                );
-                inst_mut.properties.remove(&ustr("Position"));
-                inst_mut.properties.remove(&ustr("Orientation"));
-                inst_mut.properties.remove(&ustr("Rotation"));
-                if let Some(ns) = new_size {
-                    inst_mut.properties.insert(
-                        ustr("Size"),
-                        Variant::Vector3(rbx_dom_weak::types::Vector3::new(ns.x, ns.y, ns.z)),
-                    );
-                    inst_mut.properties.remove(&ustr("size"));
-                }
-            }
-            // Keep direct child Attachments positioned proportionally on scaled parts.
-            if scaled && (size_ratio - Vec3::ONE).abs().max_element() > 1e-4 {
-                for &ck in &kids {
-                    if let Some(ci) = sub.get_by_ref_mut(ck) {
-                        if doc::is_a(ci.class.as_str(), "Attachment") {
-                            if let Some(Variant::CFrame(cf)) = ci.properties.get(&ustr("CFrame")).cloned() {
-                                let mut axf = Xform::from_cframe(&cf);
-                                axf.pos *= size_ratio;
-                                ci.properties.insert(ustr("CFrame"), Variant::CFrame(axf.to_cframe()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        stack.extend(kids);
-    }
-    Ok(sub)
-}
-
-fn dedup_refs(parts: &[Ref]) -> Vec<Ref> {
-    let mut out = Vec::with_capacity(parts.len());
-    for &r in parts {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    }
-    out
-}
-
-fn build_editor_csg(doc: &Document, op: &str, raw_parts: &[Ref]) -> Result<(Ref, InstanceBuilder), String> {
-    let unsupported = || {
-        format!("{op} failed: Part type not supported in CSG. Only blocks, spheres, cylinders, wedges and corner-wedges are currently supported.")
-    };
-    let parts = dedup_refs(raw_parts);
-    if parts.is_empty() {
-        return Err(unsupported());
-    }
-    for &r in &parts {
-        if !is_csg_part(doc, r) {
-            return Err(unsupported());
-        }
-    }
-    let positives: Vec<Ref> = parts
-        .iter()
-        .copied()
-        .filter(|&r| doc.class_of(r).as_deref() != Some("NegateOperation"))
-        .collect();
-    let negatives: Vec<Ref> = parts
-        .iter()
-        .copied()
-        .filter(|&r| doc.class_of(r).as_deref() == Some("NegateOperation"))
-        .collect();
-    let all_neg = positives.is_empty();
-    let main = if all_neg { negatives[0] } else { positives[0] };
-    let o = if op == "Intersect" { Op::Intersect } else { Op::Union };
-
-    let (tris, xf) = if all_neg {
-        // Union/Intersect of only NegateOperations produces a compound NegateOperation.
-        let (mut acc, xf) = polys_of_str(doc, main).map_err(|_| unsupported())?;
-        for &r in &negatives[1..] {
-            let (p, _) = polys_of_str(doc, r).map_err(|_| unsupported())?;
-            acc = match o {
-                Op::Intersect => csg::intersect(acc, p),
-                _ => csg::union(acc, p),
-            };
-        }
-        (csg::triangles(&acc), xf)
-    } else {
-        let mut others = Vec::with_capacity(parts.len().saturating_sub(1));
-        others.extend_from_slice(&positives[1..]);
-        others.extend_from_slice(&negatives);
-        run_op_str(doc, o, main, &others).map_err(|_| unsupported())?
-    };
-
-    if tris.is_empty() {
-        return Err(format!("{op} failed: the result is empty"));
-    }
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true)?;
-    let child = encode_child_data(doc, &parts, p.xf);
-    let (class, name) = if all_neg {
-        ("NegateOperation", "NegativePart")
-    } else if op == "Intersect" {
-        ("IntersectOperation", "Intersection")
-    } else {
-        ("UnionOperation", "Union")
-    };
-    let builder = build_result(doc, main, class, name, &p, &Fid { collision: 0, render: 0 }, Some(child));
-    Ok((main, builder))
-}
-
-fn build_editor_negate(doc: &Document, part: Ref) -> Result<InstanceBuilder, String> {
-    if !is_csg_part(doc, part) {
-        return Err("Negate failed: Part type not supported in CSG. Only blocks, spheres, cylinders, wedges and corner-wedges are currently supported.".into());
-    }
-    let (polys, xf) = polys_of_str(doc, part)?;
-    let tris = csg::triangles(&polys);
-    if tris.is_empty() {
-        return Err("Negate failed: the result is empty".into());
-    }
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true)?;
-    let child = encode_child_data(doc, &[part], p.xf);
-    Ok(build_result(doc, part, "NegateOperation", "NegativePart", &p, &Fid { collision: 0, render: 0 }, Some(child)))
-}
-
-fn parent_or_default(doc: &Document, r: Ref) -> Ref {
-    doc.dom
-        .get_by_ref(r)
-        .map(|i| i.parent())
-        .filter(|p| p.is_some() && doc.exists(*p))
-        .unwrap_or_else(|| doc.default_parent())
-}
-
-/// Editor Solid Modeling: Union `parts` in place as one undoable step.
-pub fn doc_union(doc: &mut Document, parts: &[Ref]) -> Result<Ref, String> {
-    let parts = dedup_refs(parts);
-    let (main, builder) = build_editor_csg(doc, "Union", &parts)?;
-    let parent = parent_or_default(doc, main);
-    let created = doc.replace_instances("Union", &parts, vec![(parent, builder)], Vec::new());
-    created
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Union failed: could not insert result".into())
-}
-
-/// Editor Solid Modeling: Intersect `parts` in place as one undoable step.
-pub fn doc_intersect(doc: &mut Document, parts: &[Ref]) -> Result<Ref, String> {
-    let parts = dedup_refs(parts);
-    let (main, builder) = build_editor_csg(doc, "Intersect", &parts)?;
-    let parent = parent_or_default(doc, main);
-    let created = doc.replace_instances("Intersect", &parts, vec![(parent, builder)], Vec::new());
-    created
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Intersect failed: could not insert result".into())
-}
-
-/// Editor Solid Modeling: Negate `parts` (or un-negate any already-negated
-/// `NegateOperation`s) in place as one undoable step.
-pub fn doc_negate(doc: &mut Document, parts: &[Ref]) -> Result<Vec<Ref>, String> {
-    let parts = dedup_refs(parts);
-    if parts.is_empty() {
-        return Err("Negate failed: no parts selected".into());
-    }
-    let mut builders = Vec::new();
-    let mut extra_doms = Vec::new();
-    for &r in &parts {
-        let parent = parent_or_default(doc, r);
-        if doc.class_of(r).as_deref() == Some("NegateOperation") {
-            extra_doms.push((parent, decode_separate_dom(doc, r)?));
-        } else {
-            builders.push((parent, build_editor_negate(doc, r)?));
-        }
-    }
-    Ok(doc.replace_instances("Negate", &parts, builders, extra_doms))
-}
-
-/// Editor Solid Modeling: Separate `PartOperation`s back into their source
-/// parts (transformed to each operation's current CFrame & Size) as one
-/// undoable step.
-pub fn doc_separate(doc: &mut Document, ops: &[Ref]) -> Result<Vec<Ref>, String> {
-    let ops = dedup_refs(ops);
-    if ops.is_empty() {
-        return Err("Separate failed: no unions selected".into());
-    }
-    let mut extra_doms = Vec::new();
-    for &op in &ops {
-        let parent = parent_or_default(doc, op);
-        extra_doms.push((parent, decode_separate_dom(doc, op)?));
-    }
-    Ok(doc.replace_instances("Separate", &ops, Vec::new(), extra_doms))
-}
-
 /// Studio's Model-tab CSG as plugins call it (plugin:Union / Intersect /
 /// Negate, src/plugin_host/api_studio.rs): the result, unparented, made
-/// from `parts` (the first positive part is the main part: its CFrame frame
-/// and properties), with the source parts kept in its ChildData2 (as a
-/// local-space rbxm) so Separate can bring them back. `op` is "Union" or
-/// "Intersect".
+/// from `parts` (the first is the main part: its CFrame frame and
+/// properties), with the source parts kept in its ChildData2 (as an rbxm)
+/// so Separate can bring them back. `op` is "Union" or "Intersect".
+/// Studio's error for a non-part: "<Op> failed: Part type not supported in
+/// CSG. Only blocks, spheres, cylinders, wedges and corner-wedges are
+/// currently supported."
 pub fn editor_csg(lua: &Lua, op: &str, parts: &[Ref]) -> mlua::Result<Ref> {
-    let builder = {
+    let unsupported = || rt_err(format!("{op} failed: Part type not supported in CSG. Only blocks, spheres, cylinders, wedges and corner-wedges are currently supported."));
+    let main = *parts.first().ok_or_else(unsupported)?;
+    let (tris, xf, child) = {
         let w = world(lua)?;
-        let (_, b) = build_editor_csg(w.d(), op, parts).map_err(rt_err)?;
-        b
+        let d = w.d();
+        for r in parts {
+            let ok = d.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
+            if !ok {
+                return Err(unsupported());
+            }
+        }
+        let o = if op == "Intersect" { Op::Intersect } else { Op::Union };
+        let (tris, xf) = run_op(d, o, main, &parts[1..]).map_err(|_| unsupported())?;
+        (tris, xf, d.encode(parts, false).unwrap_or_default())
     };
-    Ok(world(lua)?.dm().dom.insert(Ref::none(), builder))
+    if tris.is_empty() {
+        return Err(rt_err(format!("{op} failed: the result is empty")));
+    }
+    let p = piece(&tris, xf.rot)?;
+    let (class, name) = if op == "Intersect" { ("IntersectOperation", "Intersection") } else { ("UnionOperation", "Union") };
+    let r = make_result(lua, main, class, name, &p, &Fid { collision: 0, render: 0 })?;
+    if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
+        i.properties.insert(ustr("ChildData2"), Variant::SharedString(SharedString::new(child)));
+    }
+    Ok(r)
 }
 
 /// plugin:Negate of one part: a NegateOperation named "NegativePart" with
-/// the part's geometry (and the part in local-space ChildData2).
+/// the part's geometry (and the part in ChildData2).
 pub fn editor_negate(lua: &Lua, part: Ref) -> mlua::Result<Ref> {
-    let builder = {
+    let (tris, xf, child) = {
         let w = world(lua)?;
-        build_editor_negate(w.d(), part).map_err(rt_err)?
+        let d = w.d();
+        let ok = d.class_of(part).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
+        if !ok {
+            return Err(rt_err("Negate failed: Part type not supported in CSG. Only blocks, spheres, cylinders, wedges and corner-wedges are currently supported."));
+        }
+        let (polys, xf) = polys_of(d, part)?;
+        (csg::triangles(&polys), xf, d.encode(&[part], false).unwrap_or_default())
     };
-    Ok(world(lua)?.dm().dom.insert(Ref::none(), builder))
+    let p = piece(&tris, xf.rot)?;
+    let r = make_result(lua, part, "NegateOperation", "NegativePart", &p, &Fid { collision: 0, render: 0 })?;
+    if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
+        i.properties.insert(ustr("ChildData2"), Variant::SharedString(SharedString::new(child)));
+    }
+    Ok(r)
 }

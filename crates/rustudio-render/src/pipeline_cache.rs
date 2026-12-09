@@ -16,9 +16,9 @@
 //! costs one slow start, not a crash. `RUSTUDIO_NO_PIPELINE_CACHE=1`
 //! turns it off.
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use rustudio_core::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 use egui_wgpu::wgpu;
 
@@ -33,6 +33,31 @@ struct Cache {
 static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 /// Pipeline descriptors that asked for the cache ([`current`] calls).
 static MADE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+static CACHE_RW: RwLock<()> = RwLock::new(());
+static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// RAII guard for background pipeline compilation threads so `save()` never
+/// calls `VkPipelineCache::get_data()` concurrently on stock Adreno 6xx drivers.
+/// Holds a shared read lock on `CACHE_RW` so a build cannot start while `save()`
+/// is already inside `VkPipelineCache::get_data()`.
+pub struct BuildGuard {
+    _lock: RwLockReadGuard<'static, ()>,
+}
+
+impl BuildGuard {
+    pub fn enter() -> Self {
+        let lock = CACHE_RW.read().unwrap_or_else(|e| e.into_inner());
+        ACTIVE_BUILDS.fetch_add(1, Ordering::AcqRel);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        ACTIVE_BUILDS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// When the last one asked, as milliseconds since [`epoch`].
 static LAST_MADE_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -48,8 +73,13 @@ fn now_ms() -> u64 {
 /// The blob's file for this adapter under `dir` (None: a backend without a
 /// pipeline cache, OpenGL and the rest).
 fn file_for(dir: &std::path::Path, info: &wgpu::AdapterInfo) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
     let key = wgpu::util::pipeline_cache_key(info)?;
-    Some(dir.join("pipelines").join(format!("{key}.bin")))
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    info.driver_info.hash(&mut h);
+    let tag = h.finish();
+    Some(dir.join("pipelines").join(format!("{key}_{tag:016x}.bin")))
 }
 
 /// Makes the process's cache for `device`, primed with the blob a previous
@@ -106,6 +136,9 @@ pub fn current() -> Option<&'static wgpu::PipelineCache> {
 /// for the last two seconds (a set is built in a burst; one write covers
 /// it), or at once with `force`. Cheap otherwise: called once a frame.
 pub fn save(force: bool) {
+    if ACTIVE_BUILDS.load(Ordering::Acquire) > 0 {
+        return;
+    }
     let Some(c) = CACHE.get().and_then(|c| c.as_ref()) else { return };
     let made = MADE.load(Ordering::Relaxed);
     let Ok(mut saved) = c.saved.try_lock() else { return };
@@ -115,8 +148,13 @@ pub fn save(force: bool) {
     if !force && now_ms().saturating_sub(LAST_MADE_MS.load(Ordering::Relaxed)) < 2000 {
         return;
     }
+    let Ok(_write_guard) = CACHE_RW.try_write() else {
+        return;
+    };
     let t0 = Instant::now();
-    let Some(data) = c.cache.get_data() else {
+    let data = c.cache.get_data();
+    drop(_write_guard);
+    let Some(data) = data else {
         saved.0 = made;
         return;
     };
@@ -126,24 +164,43 @@ pub fn save(force: bool) {
         saved.0 = made;
         return;
     }
-    let write = || -> std::io::Result<()> {
-        if let Some(parent) = c.path.parent() {
-            std::fs::create_dir_all(parent)?;
+    let len = data.len();
+    let delta = made - saved.0;
+    *saved = (made, len);
+    let path = c.path.clone();
+    let write_sync = move || {
+        let write = || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            std::fs::write(&tmp, &data)?;
+            std::fs::rename(&tmp, &path)
+        };
+        match write() {
+            Ok(()) => log::info!(
+                "pipeline cache: {} KB written after {} pipeline(s) ({} ms)",
+                len / 1024,
+                delta,
+                t0.elapsed().as_millis()
+            ),
+            Err(e) => log::warn!("pipeline cache: writing {}: {e}", path.display()),
         }
-        let tmp = c.path.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::write(&tmp, &data)?;
-        std::fs::rename(&tmp, &c.path)
     };
-    match write() {
-        Ok(()) => log::info!(
-            "pipeline cache: {} KB written after {} pipeline(s) ({} ms)",
-            data.len() / 1024,
-            made - saved.0,
-            t0.elapsed().as_millis()
-        ),
-        Err(e) => log::warn!("pipeline cache: writing {}: {e}", c.path.display()),
+    if force {
+        write_sync();
+    } else if !SAVING.swap(true, Ordering::AcqRel) {
+        if std::thread::Builder::new()
+            .name("rustudio-pcache".into())
+            .spawn(move || {
+                write_sync();
+                SAVING.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            SAVING.store(false, Ordering::Release);
+        }
     }
-    *saved = (made, data.len());
 }
 
 #[cfg(test)]

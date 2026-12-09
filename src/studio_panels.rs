@@ -7,7 +7,7 @@
 //! install, like the other Studio files in CREDITS.md), searchable, with
 //! each class's icon. The Explorer also orders siblings by its ExplorerOrder.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use egui::{RichText, Sense, Vec2};
@@ -15,7 +15,12 @@ use rbx_dom_weak::types::{Enum, Ref, Variant};
 
 use crate::app::Editor;
 use crate::studio_ui::InsertPopup;
-use rustudio_engine::theme;
+
+#[path = "studio_tools_panels.rs"]
+pub mod studio_tools_panels;
+
+#[path = "anim_editor.rs"]
+pub mod anim_editor;
 
 #[derive(Default, Clone)]
 pub struct ClassMeta {
@@ -23,211 +28,176 @@ pub struct ClassMeta {
     pub explorer_order: Option<i32>,
     /// ServiceVisibility (Always 0, Off 1, WithChildren 2), when set.
     pub service_visibility: Option<i32>,
-    /// ReflectionMetadata `PreferredParent` / `PreferredParents`: the classes
-    /// Studio associates this one with. Insert Object recommends a class under
-    /// a parent that is one of these (or a subclass of one).
-    pub preferred_parents: Vec<String>,
 }
 
-/// Studio's ReflectionMetadata.xml, by class (empty when not found).
+/// Studio's ReflectionMetadata.xml, by class (empty until downloaded; never permanently latches empty).
 pub fn class_meta() -> &'static HashMap<String, ClassMeta> {
     static M: OnceLock<HashMap<String, ClassMeta>> = OnceLock::new();
-    static EMPTY: std::sync::LazyLock<HashMap<String, ClassMeta>> =
-        std::sync::LazyLock::new(HashMap::new);
+    static EMPTY: OnceLock<HashMap<String, ClassMeta>> = OnceLock::new();
+    static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     if let Some(m) = M.get() {
         return m;
     }
-    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
-        return &EMPTY;
-    };
+    let mut guard = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = M.get() {
+        return m;
+    }
+    if guard.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+        return EMPTY.get_or_init(HashMap::new);
+    }
+    *guard = Some(std::time::Instant::now());
     let mut out = HashMap::new();
-    let field = |chunk: &str, name: &str| -> Option<String> {
-        let key = format!("<string name=\"{name}\">");
-        let i = chunk.find(&key)? + key.len();
-        let j = chunk[i..].find("</string>")? + i;
-        Some(chunk[i..j].to_string())
-    };
-    let field_tok = |chunk: &str, name: &str| -> Option<String> {
-        let key = format!("<token name=\"{name}\">");
-        let i = chunk.find(&key)? + key.len();
-        let j = chunk[i..].find("</token>")? + i;
-        Some(chunk[i..j].to_string())
-    };
-    // PreferredParents is repeated once per parent.
-    let field_all = |chunk: &str, name: &str| -> Vec<String> {
-        let key = format!("<string name=\"{name}\">");
-        let mut out = Vec::new();
-        let mut rest = chunk;
-        while let Some(i) = rest.find(&key) {
-            rest = &rest[i + key.len()..];
-            let Some(j) = rest.find("</string>") else {
-                break;
+    if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("ReflectionMetadata.xml")) {
+            let field = |chunk: &str, name: &str| -> Option<String> {
+                let key = format!("<string name=\"{name}\">");
+                let i = chunk.find(&key)? + key.len();
+                let j = chunk[i..].find("</string>")? + i;
+                Some(chunk[i..j].to_string())
             };
-            out.push(rest[..j].to_string());
-            rest = &rest[j..];
+            let field_tok = |chunk: &str, name: &str| -> Option<String> {
+                let key = format!("<token name=\"{name}\">");
+                let i = chunk.find(&key)? + key.len();
+                let j = chunk[i..].find("</token>")? + i;
+                Some(chunk[i..j].to_string())
+            };
+            for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
+                let head = chunk.split("</Properties>").next().unwrap_or("");
+                let Some(name) = field(head, "Name") else {
+                    continue;
+                };
+                out.insert(
+                    name,
+                    ClassMeta {
+                        category: field(head, "ClassCategory").unwrap_or_default(),
+                        explorer_order: field(head, "ExplorerOrder").and_then(|v| v.trim().parse().ok()),
+                        service_visibility: field_tok(head, "ServiceVisibility").and_then(|v| v.trim().parse().ok()),
+                    },
+                );
+            }
         }
-        out
-    };
-    for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
-        let head = chunk.split("</Properties>").next().unwrap_or("");
-        let Some(name) = field(head, "Name") else {
-            continue;
-        };
-        // ReflectionMetadata has one misspelled `PrefferedParent`
-        // (PluginCapabilities, a class Insert Object cannot make).
-        let mut preferred_parents = Vec::new();
-        if let Some(p) = field(head, "PreferredParent").or_else(|| field(head, "PrefferedParent")) {
-            preferred_parents.push(p);
+    }
+    if !out.is_empty() {
+        let _ = M.set(out);
+        if let Some(m) = M.get() {
+            return m;
         }
-        preferred_parents.extend(field_all(head, "PreferredParents"));
-        preferred_parents.retain(|p| !p.is_empty());
-        out.insert(
-            name,
-            ClassMeta {
-                category: field(head, "ClassCategory").unwrap_or_default(),
-                explorer_order: field(head, "ExplorerOrder").and_then(|v| v.trim().parse().ok()),
-                service_visibility: field_tok(head, "ServiceVisibility").and_then(|v| v.trim().parse().ok()),
-                preferred_parents,
-            },
-        );
     }
-    if out.is_empty() {
-        return &EMPTY;
-    }
-    M.get_or_init(|| out)
+    EMPTY.get_or_init(HashMap::new)
 }
 
 /// Studio's Explorer order for a class (lower first; classes without one last).
 pub fn explorer_order(class: &str) -> i32 {
-    if let Some(order) = class_meta().get(class).and_then(|m| m.explorer_order) {
-        return order;
-    }
-    match class {
-        "Workspace" => 1,
-        "Players" => 2,
-        "Lighting" => 3,
-        "MaterialService" => 4,
-        "NetworkClient" => 5,
-        "ReplicatedFirst" => 6,
-        "ReplicatedStorage" => 7,
-        "ServerScriptService" => 8,
-        "ServerStorage" => 9,
-        "StarterGui" => 10,
-        "StarterPack" => 11,
-        "StarterPlayer" => 12,
-        "Teams" => 13,
-        "SoundService" => 14,
-        "TextChatService" => 15,
-        _ => i32::MAX,
-    }
-}
-
-/// Studio's Insert Object category for a class ("Other" when it has none).
-fn category_of(class: &str) -> String {
     class_meta()
         .get(class)
-        .map(|m| m.category.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Other".into())
-}
-
-/// The classes Studio recommends when inserting into `parent_class`: those
-/// whose ReflectionMetadata `PreferredParent` (or `PreferredParents`) is the
-/// parent's class or one of its superclasses. A ScreenGui gets Frame,
-/// TextLabel, … (they prefer GuiBase2d); a Part gets Decal, ParticleEmitter, …
-/// (they prefer BasePart); Lighting gets Sky and Atmosphere.
-///
-/// Classes that name the parent exactly come first, then Studio's class
-/// category and name. Only classes the Insert Object list can make are
-/// returned.
-pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
-    let mut exact = Vec::new();
-    let mut inherited = Vec::new();
-    for (class, meta) in class_meta() {
-        if meta.preferred_parents.is_empty() || !rustudio_core::doc::is_creatable(class) {
-            continue;
-        }
-        let mut rung = None;
-        for parent in &meta.preferred_parents {
-            if parent == parent_class {
-                rung = Some(0);
-                break;
-            }
-            if rung.is_none() && rustudio_core::doc::is_a(parent_class, parent) {
-                rung = Some(1);
-            }
-        }
-        match rung {
-            Some(0) => exact.push(class.as_str()),
-            Some(_) => inherited.push(class.as_str()),
-            None => {}
-        }
-    }
-    let key = |c: &&'static str| (category_of(c), c.to_string());
-    exact.sort_by_key(key);
-    inherited.sort_by_key(key);
-    exact.extend(inherited);
-    exact
-}
-
-/// One class row in the Insert Object list: icon, name, hover highlight.
-fn class_row(ui: &mut egui::Ui, class: &str) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 2.0, theme::hover_bg());
-    }
-    let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
-    crate::icons::paint_class_icon(ui.painter(), icon, class);
-    let col = if resp.hovered() && theme::is_dark() { theme::selection_text() } else { theme::text() };
-    ui.painter().text(
-        egui::pos2(r.min.x + 24.0, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        class,
-        egui::FontId::proportional(13.0),
-        col,
-    );
-    resp
+        .and_then(|m| m.explorer_order)
+        .or_else(|| crate::service_visibility::builtin_service_meta(class).and_then(|m| m.explorer_order))
+        .unwrap_or(i32::MAX)
 }
 
 /// Per-member ReflectionMetadata: (PropertyOrder, Browsable), by (class, member).
+/// Never permanently latches empty so Android picks up ReflectionMetadata.xml once unpacked/downloaded.
 pub fn member_meta() -> &'static HashMap<(String, String), (Option<i32>, bool)> {
     static M: OnceLock<HashMap<(String, String), (Option<i32>, bool)>> = OnceLock::new();
-    static EMPTY: std::sync::LazyLock<HashMap<(String, String), (Option<i32>, bool)>> =
-        std::sync::LazyLock::new(HashMap::new);
+    static EMPTY: OnceLock<HashMap<(String, String), (Option<i32>, bool)>> = OnceLock::new();
+    static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     if let Some(m) = M.get() {
         return m;
     }
-    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
-        return &EMPTY;
-    };
+    let mut guard = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = M.get() {
+        return m;
+    }
+    if guard.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+        return EMPTY.get_or_init(HashMap::new);
+    }
+    *guard = Some(std::time::Instant::now());
     let mut out = HashMap::new();
-    let field = |chunk: &str, tag: &str, name: &str| -> Option<String> {
-        let key = format!("<{tag} name=\"{name}\">");
-        let i = chunk.find(&key)? + key.len();
-        let j = chunk[i..].find('<')? + i;
-        Some(chunk[i..j].to_string())
-    };
-    for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
-        let head = chunk.split("</Properties>").next().unwrap_or("");
-        let Some(class) = field(head, "string", "Name") else {
-            continue;
-        };
-        for mem in chunk.split("<Item class=\"ReflectionMetadataMember\"").skip(1) {
-            let mh = mem.split("</Properties>").next().unwrap_or("");
-            let Some(name) = field(mh, "string", "Name") else {
-                continue;
+    if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("ReflectionMetadata.xml")) {
+            let field = |chunk: &str, tag: &str, name: &str| -> Option<String> {
+                let key = format!("<{tag} name=\"{name}\">");
+                let i = chunk.find(&key)? + key.len();
+                let j = chunk[i..].find('<')? + i;
+                Some(chunk[i..j].to_string())
             };
-            let order = field(mh, "string", "PropertyOrder").and_then(|v| v.trim().parse().ok());
-            let browsable = field(mh, "bool", "Browsable")
-                .or_else(|| field(mh, "string", "Browsable"))
-                .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
-            out.insert((class.clone(), name), (order, browsable));
+            for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
+                let head = chunk.split("</Properties>").next().unwrap_or("");
+                let Some(class) = field(head, "string", "Name") else {
+                    continue;
+                };
+                for mem in chunk.split("<Item class=\"ReflectionMetadataMember\"").skip(1) {
+                    let mh = mem.split("</Properties>").next().unwrap_or("");
+                    let Some(name) = field(mh, "string", "Name") else {
+                        continue;
+                    };
+                    let order = field(mh, "string", "PropertyOrder").and_then(|v| v.trim().parse().ok());
+                    let browsable = field(mh, "bool", "Browsable")
+                        .or_else(|| field(mh, "string", "Browsable"))
+                        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
+                    out.insert((class.clone(), name), (order, browsable));
+                }
+            }
         }
     }
-    if out.is_empty() {
-        return &EMPTY;
+    if !out.is_empty() {
+        let _ = M.set(out);
+        if let Some(m) = M.get() {
+            return m;
+        }
     }
-    M.get_or_init(|| out)
+    EMPTY.get_or_init(HashMap::new)
+}
+
+const PANEL_ANIM_SECS: f32 = 0.155;
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+#[inline]
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let lerp = |u: u8, v: u8| -> u8 { (u as f32 + (v as f32 - u as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack.len() >= needle.len()
+        && haystack.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let nb = needle.as_bytes();
+    haystack.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[derive(Default)]
+struct InsertClassCache {
+    query: String,
+    meta_len: usize,
+    api_ready: bool,
+    initialized: bool,
+    /// Cached `(class_name, category)` pairs already filtered and sorted for `query`.
+    entries: Vec<(&'static str, &'static str)>,
 }
 
 /// StarterPlayer.GameSettingsAvatar (Enum.GameAvatarType): R6 0, R15 1, PlayerChoice 2.
@@ -243,132 +213,179 @@ impl Editor {
         self.game.doc.find_child(root, "StarterPlayer")
     }
 
-    /// The place's avatar type (`StarterPlayer.GameSettingsAvatar` /
-    /// `AvatarSettings.DefaultAvatarRules.AvatarBodyRules.AvatarType`), Studio's default R15.
+    /// The place's avatar type (StarterPlayer.GameSettingsAvatar), Studio's default R15.
+    fn avatar_body_rules(&self) -> Option<Ref> {
+        self.game.doc.find_avatar_body_rules()
+    }
+
     pub fn avatar_type(&self) -> u32 {
-        self.game.doc.avatar_type()
+        self.starter_player()
+            .and_then(|sp| rustudio_render::scene::enum_u32(self.game.doc.prop(sp, "GameSettingsAvatar")))
+            .or_else(|| {
+                self.avatar_body_rules()
+                    .and_then(|b| rustudio_render::scene::enum_u32(self.game.doc.prop(b, "AvatarType")))
+            })
+            .unwrap_or(1)
     }
 
-    /// Sets the place's avatar type (undoable, saved with the place and synced
-    /// to Roblox's experience settings on Publish).
-    /// Updates both `StarterPlayer.GameSettingsAvatar` and any
-    /// `AvatarBodyRules.AvatarType` in the place in one undo step so both
-    /// legacy and modern Avatar Settings stay in sync.
+    /// Sets the place's avatar type (undoable, saved with the place).
+    /// Studio's setter (, on
+    /// StarterPlayer, category "Character", value at with
+    /// the component at) returns at once when the value
+    /// is unchanged: no change is recorded, so no undo step either.
     pub fn set_avatar_type(&mut self, v: u32) {
-        if v > 2 || (self.avatar_type() == v && self.game.doc.explicit_avatar_type() == Some(v)) {
+        if v > 2 {
             return;
         }
-        let val = Variant::Enum(Enum::from_u32(v));
-        let mut edits = Vec::new();
-        if let Some(sp) = self.starter_player() {
-            edits.push((sp, rbx_dom_weak::ustr("GameSettingsAvatar"), val.clone()));
-        }
-        for body in self.game.doc.avatar_body_rules_refs() {
-            edits.push((body, rbx_dom_weak::ustr("AvatarType"), val.clone()));
-        }
-        if !edits.is_empty() {
-            self.game.doc.set_props("Avatar Type", edits, None);
-        }
-    }
-
-    /// The Avatar Settings content (Studio: File > Avatar Settings).
-    pub fn avatar_settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Avatar").size(14.5).strong().color(theme::text()));
-        ui.label(
-            RichText::new("Saved with the place and synced to Roblox's experience settings on Publish.")
-                .color(theme::text_dim())
-                .small(),
-        );
-        ui.add_space(10.0);
-
-        let cur = self.avatar_type();
-        let has_sp = self.starter_player().is_some();
-        let editable = has_sp && self.game.play.is_none();
-
-        egui::Frame::new()
-            .fill(theme::faint_bg())
-            .stroke(egui::Stroke::new(1.0, theme::divider()))
-            .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Avatar Type").strong().color(theme::text()));
-                ui.add_space(6.0);
-                ui.add_enabled_ui(editable, |ui| {
-                    for (idx, (label, v, tip)) in AVATAR_TYPES.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(4.0);
-                        }
-                        let r = ui.radio(cur == *v, RichText::new(*label).strong()).on_hover_text(*tip);
-                        self.ui_rects.insert(avatar_type_key(*v), r.rect);
-                        if r.clicked() && (cur != *v || self.game.doc.explicit_avatar_type() != Some(*v)) {
-                            self.set_avatar_type(*v);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add_space(22.0);
-                            ui.label(RichText::new(*tip).small().color(theme::text_dim()));
-                        });
-                    }
-                });
+        let root = self.game.doc.dom.root_ref();
+        let sp = self.starter_player();
+        let sp_matches = sp.is_none_or(|sp| {
+            rustudio_render::scene::enum_u32(self.game.doc.prop(sp, "GameSettingsAvatar")) == Some(v)
+        });
+        let settings_existing = self.game.doc.find_child(root, "AvatarSettings");
+        let stray_direct = settings_existing.and_then(|s| self.game.doc.find_child(s, "AvatarBodyRules"));
+        let nested_rules = settings_existing
+            .and_then(|s| self.game.doc.find_child(s, "AvatarRules"))
+            .and_then(|r| self.game.doc.find_child(r, "AvatarBodyRules"));
+        let rules_matches = stray_direct.is_none()
+            && nested_rules.is_some_and(|b| {
+                rustudio_render::scene::enum_u32(self.game.doc.prop(b, "AvatarType")) == Some(v)
             });
-
-        if !has_sp {
-            ui.add_space(6.0);
-            ui.label(RichText::new("This place has no StarterPlayer.").small().color(theme::warn()));
-        } else if self.game.play.is_some() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Stop Play mode to change Avatar Type.")
-                    .small()
-                    .color(theme::text_dim()),
-            );
-        }
-    }
-
-    /// Compact centered floating window for `File > Avatar Settings`.
-    pub fn avatar_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.avatar_settings_open {
+        if sp_matches && rules_matches {
             return;
         }
-        let screen = ctx.content_rect();
-        let win_w = (screen.width() - 24.0).clamp(280.0, 420.0);
-        let est_h = 280.0_f32.min((screen.height() - 32.0).max(200.0));
-        let def_pos = egui::pos2(
-            (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
-            (screen.center().y - est_h * 0.5).max(screen.min.y + 8.0),
-        );
-        let mut open = true;
-        let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        egui::Window::new("Avatar Settings")
-            .id(egui::Id::new("avatar_settings_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(def_pos)
-            .default_width(win_w)
-            .max_width(win_w)
-            .frame(
-                egui::Frame::window(&ctx.global_style())
-                    .fill(theme::panel())
-                    .stroke(egui::Stroke::new(1.0, theme::divider()))
-                    .inner_margin(egui::Margin::same(14)),
+        let settings = settings_existing.unwrap_or_else(|| {
+            self.game.doc.insert(
+                root,
+                rbx_dom_weak::InstanceBuilder::new("AvatarSettings").with_name("AvatarSettings"),
             )
-            .show(ctx, |ui| {
-                ui.set_width((win_w - 28.0).max(220.0));
-                self.avatar_settings_ui(ui);
-                ui.add_space(10.0);
-                ui.separator();
+        });
+        // Remove any stray orphaned direct child AvatarSettings/AvatarBodyRules from earlier builds.
+        while let Some(stray) = self.game.doc.find_child(settings, "AvatarBodyRules") {
+            if self.game.doc.remove(&[stray]) == 0 {
+                break;
+            }
+        }
+        let avatar_rules = self.game.doc.find_child(settings, "AvatarRules").unwrap_or_else(|| {
+            self.game.doc.insert(
+                settings,
+                rbx_dom_weak::InstanceBuilder::new("AvatarRules").with_name("DefaultAvatarRules"),
+            )
+        });
+        let body_rules = self.game.doc.find_child(avatar_rules, "AvatarBodyRules").unwrap_or_else(|| {
+            self.game.doc.insert(
+                avatar_rules,
+                rbx_dom_weak::InstanceBuilder::new("AvatarBodyRules").with_name("AvatarBodyRules"),
+            )
+        });
+        let mut edit = Vec::with_capacity(2);
+        if let Some(sp) = sp {
+            edit.push((sp, rbx_dom_weak::ustr("GameSettingsAvatar"), Variant::Enum(Enum::from_u32(v))));
+        }
+        edit.push((body_rules, rbx_dom_weak::ustr("AvatarType"), Variant::Enum(Enum::from_u32(v))));
+        self.game.doc.set_props("Avatar Type", edit, None);
+    }
+
+    /// The Avatar Settings panel (Studio: File > Avatar Settings).
+    pub fn avatar_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = crate::studio_ui::theme::current();
+        ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(26.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new("Close").min_size(Vec2::new(76.0, 26.0)))
-                        .clicked()
-                    {
-                        close_clicked = true;
-                    }
-                });
+                ui.label(RichText::new("Avatar Settings").strong().size(14.5).color(pal.text));
+                ui.label(
+                    RichText::new(
+                        "Saved with the place (StarterPlayer.GameSettingsAvatar), so Play uses it here and in Roblox.",
+                    )
+                    .color(pal.text_muted)
+                    .small(),
+                );
+                ui.add_space(10.0);
+
+                // Section card: Avatar Type
+                let cur = self.avatar_type();
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Avatar Type").strong().color(pal.text));
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(self.game.play.is_none(), |ui| {
+                            for (idx, (label, v, tip)) in AVATAR_TYPES.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(6.0);
+                                }
+                                let selected = cur == *v;
+                                let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                                    ui.id().with(("avatar_sel", *v)),
+                                    selected,
+                                    0.15,
+                                ));
+                                let row_fill = lerp_color(pal.panel_alt, pal.selection, sel_t);
+                                let row_stroke = lerp_color(pal.border, pal.accent, sel_t);
+                                egui::Frame::new()
+                                    .fill(row_fill)
+                                    .stroke(egui::Stroke::new(1.0, row_stroke))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let r = ui
+                                            .radio(selected, RichText::new(*label).strong().color(if selected { pal.selection_text } else { pal.text }))
+                                            .on_hover_text(*tip);
+                                        self.ui_rects.insert(avatar_type_key(*v), r.rect);
+                                        if r.clicked() {
+                                            self.set_avatar_type(*v);
+                                        }
+                                        ui.label(RichText::new(*tip).color(pal.text_muted).small());
+                                    });
+                            }
+                        });
+                        if self.game.play.is_some() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Stop Play mode to change Avatar Type.")
+                                    .color(pal.warning)
+                                    .small(),
+                            );
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // Section card: Active Play Rig
+                let (rig, source) = self.game.rig_choice();
+                let name = if rig == rustudio_engine::rig::RigType::R15 { "R15" } else { "R6" };
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Next Play Rig:").strong().color(pal.text));
+                            egui::Frame::new()
+                                .fill(pal.accent)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(name).strong().color(pal.text_on_accent).small());
+                                });
+                            ui.label(
+                                RichText::new(format!("(from the {})", source.label()))
+                                    .color(pal.text_muted)
+                                    .small(),
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
             });
-        self.avatar_settings_open = open && !close_clicked;
     }
 
     /// Opens Insert Object for `parent` at `at` (Studio's popup).
@@ -384,119 +401,210 @@ impl Editor {
     /// The Insert Object popup: a search field, then the classes that can
     /// be made, by Studio's category; Enter or a click inserts into the parent.
     pub fn insert_popup_ui(&mut self, ctx: &egui::Context) {
+        self.studio_tools_windows_ui(ctx);
+        self.anim_and_avatar_windows_ui(ctx);
+        let anim_id = egui::Id::new("insert_object_popup_appear");
         let Some(mut pop) = self.ui.insert_popup.take() else {
+            // Reset to 0.0 with duration 0.0 (zero idle repaints).
+            let _ = ctx.animate_bool_with_time(anim_id, false, 0.0);
             return;
         };
+        let appear_ease = ease_out_cubic(ctx.animate_bool_with_time(anim_id, true, PANEL_ANIM_SECS));
         let mut chosen: Option<String> = None;
         let mut close = false;
-        let screen = ctx.content_rect();
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
-        let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
-        let top_min = screen.min.y + insets[1].max(6.0);
-        let avail_bottom = (screen.max.y - ime_h - insets[3].max(6.0)).max(top_min + 140.0);
-        let pop_w = 272.0;
-        let inner_w = pop_w - 16.0;
-        let max_list_h = if mobile {
-            (avail_bottom - top_min - 56.0).clamp(160.0, 380.0)
-        } else {
-            (avail_bottom - top_min - 64.0).clamp(240.0, 440.0)
-        };
-        let est_h = max_list_h + 44.0;
-        let px = pop.at.x.clamp(
-            screen.min.x + insets[0].max(6.0),
-            (screen.max.x - insets[2].max(6.0) - pop_w).max(screen.min.x + 6.0),
+        let screen = ctx.content_rect().shrink(8.0);
+        let popup_w = 240.0_f32.min(screen.width().max(180.0));
+        let max_list_h = (screen.height() - 48.0).clamp(120.0, 400.0);
+        let clamped_pos = egui::pos2(
+            pop.at.x.clamp(screen.min.x, (screen.max.x - popup_w - 16.0).max(screen.min.x)),
+            pop.at.y.clamp(screen.min.y, (screen.max.y - (max_list_h + 44.0).min(screen.height())).max(screen.min.y)),
         );
-        let py = pop
-            .at
-            .y
-            .clamp(top_min, (avail_bottom - est_h).max(top_min));
-        let pos = egui::pos2(px, py);
-        let area = egui::Area::new(egui::Id::new("insert_object_popup"))
-            .order(egui::Order::Tooltip)
-            .sense(Sense::click_and_drag())
-            .default_size(egui::vec2(pop_w, est_h))
-            .fixed_pos(pos)
+        let anim_pos = egui::pos2(clamped_pos.x, clamped_pos.y - (1.0 - appear_ease) * 6.0);
+        let full_screen = ctx.content_rect();
+        let backdrop = egui::Area::new(egui::Id::new("insert_object_popup_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full_screen.min)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).fill(theme::panel_dark()).show(ui, |ui| {
-                    ui.set_width(inner_w);
+                ui.allocate_exact_size(full_screen.size(), Sense::click_and_drag()).1
+            });
+        let backdrop_layer = backdrop.response.layer_id;
+        let area = egui::Area::new(egui::Id::new("insert_object_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anim_pos)
+            .show(ctx, |ui| {
+                let popup_layer = ui.layer_id();
+                ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, popup_layer));
+                if appear_ease < 0.999 {
+                    ui.multiply_opacity(0.25 + 0.75 * appear_ease);
+                }
+                let pal = crate::studio_ui::theme::current();
+                egui::Frame::popup(ui.style())
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
+                    .show(ui, |ui| {
+                    ui.set_width(popup_w);
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut pop.query)
                             .hint_text("Search object")
-                            .desired_width(inner_w - 8.0),
+                            .desired_width((popup_w - 10.0).max(120.0)),
                     );
                     self.ui_rects.insert("insert.search", r.rect);
+                    #[cfg(not(target_os = "android"))]
                     if pop.opened_frame + 1 >= self.game.frame_no {
                         r.request_focus();
-                        crate::android_bridge::show_keyboard_now();
-                    } else if r.clicked() || r.gained_focus() {
-                        crate::android_bridge::show_keyboard_now();
                     }
-                    let q = pop.query.to_lowercase();
-                    let parent_class = self
-                        .game
-                        .doc
-                        .class_of(pop.parent)
-                        .map(|c| c.to_string())
-                        .unwrap_or_default();
-                    // Empty search: Studio's recommendations for this parent
-                    // first, then the rest of the list.
-                    let recommended = if q.is_empty() { recommended_children(&parent_class) } else { Vec::new() };
-                    let recommended_set: HashSet<&str> = recommended.iter().copied().collect();
-                    let mut classes: Vec<&str> = rustudio_core::doc::db()
-                        .classes
-                        .keys()
-                        .copied()
-                        .filter(|c| rustudio_core::doc::is_creatable(c) && c.to_lowercase().contains(&q))
-                        .collect();
-                    if q.is_empty() {
-                        classes.sort_by_key(|c| (category_of(c), c.to_string()));
+                    let meta = class_meta();
+                    let api = rustudio_core::api::get();
+                    let q_empty = pop.query.is_empty();
+                    let suggested: &[&str] = if q_empty {
+                        match self.game.doc.class_of(pop.parent).as_deref() {
+                            Some("Lighting") => &[
+                                "Sky", "Atmosphere", "BloomEffect", "BlurEffect",
+                                "ColorCorrectionEffect", "DepthOfFieldEffect",
+                                "SunRaysEffect", "ColorGradingEffect", "Clouds",
+                            ],
+                            Some("Terrain") => &["Clouds"],
+                            Some("Attachment") => &[
+                                "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter",
+                                "BillboardGui", "Sound", "ProximityPrompt", "Beam", "Trail",
+                                "Fire", "Smoke", "Sparkles",
+                            ],
+                            Some(pc) if rustudio_core::doc::is_a(pc, "BasePart") => &[
+                                "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter",
+                                "Attachment", "Decal", "Texture", "SurfaceGui",
+                                "BillboardGui", "Sound", "ClickDetector", "ProximityPrompt",
+                            ],
+                            _ => &[],
+                        }
                     } else {
-                        classes.sort_by_key(|c| (!c.to_lowercase().starts_with(&q), c.len(), c.to_string()));
+                        &[]
+                    };
+                    thread_local! {
+                        static CACHE: std::cell::RefCell<InsertClassCache> =
+                            std::cell::RefCell::new(InsertClassCache::default());
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        chosen = recommended
-                            .first()
-                            .map(|s| s.to_string())
-                            .or_else(|| classes.first().map(|s| s.to_string()));
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("insert_object_scroll")
-                        .min_scrolled_height(max_list_h)
-                        .max_height(max_list_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                        if !recommended.is_empty() {
-                            ui.label(RichText::new("Recommended").color(theme::text_dim()));
-                            for c in &recommended {
-                                if class_row(ui, c).clicked() {
-                                    chosen = Some((*c).to_string());
+                    CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        let meta_len = meta.len();
+                        let api_ready = api.is_some();
+                        if !cache.initialized
+                            || cache.query != pop.query
+                            || cache.meta_len != meta_len
+                            || cache.api_ready != api_ready
+                        {
+                            cache.query.clear();
+                            cache.query.push_str(&pop.query);
+                            cache.meta_len = meta_len;
+                            cache.api_ready = api_ready;
+                            cache.initialized = true;
+                            cache.entries.clear();
+                            let cat_of = |c: &str| -> &'static str {
+                                meta.get(c)
+                                    .map(|m| m.category.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Other")
+                            };
+                            let mut seen: std::collections::HashSet<&'static str> =
+                                std::collections::HashSet::with_capacity(256);
+                            for &c in rustudio_core::doc::db().classes.keys() {
+                                if rustudio_core::doc::is_creatable(c)
+                                    && contains_ignore_ascii_case(c, &pop.query)
+                                    && seen.insert(c)
+                                {
+                                    cache.entries.push((c, cat_of(c)));
                                 }
                             }
-                        }
-                        let mut last = String::new();
-                        for c in classes.iter().take(400) {
-                            // Recommended classes are not repeated below.
-                            if recommended_set.contains(c) {
-                                continue;
+                            if let Some(api) = api {
+                                for c in api.classes.keys() {
+                                    let s: &'static str = c.as_str();
+                                    if rustudio_core::doc::is_creatable(s)
+                                        && contains_ignore_ascii_case(s, &pop.query)
+                                        && seen.insert(s)
+                                    {
+                                        cache.entries.push((s, cat_of(s)));
+                                    }
+                                }
                             }
-                            if q.is_empty() {
-                                let k = category_of(c);
-                                if k != last {
-                                    ui.label(RichText::new(&k).color(theme::text_dim()));
+                            if q_empty {
+                                cache.entries.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+                            } else {
+                                let q = pop.query.as_str();
+                                cache.entries.sort_unstable_by(|a, b| {
+                                    (!starts_with_ignore_ascii_case(a.0, q))
+                                        .cmp(&!starts_with_ignore_ascii_case(b.0, q))
+                                        .then_with(|| a.0.len().cmp(&b.0.len()))
+                                        .then_with(|| a.0.cmp(b.0))
+                                });
+                            }
+                        }
+
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            chosen = suggested
+                                .first()
+                                .copied()
+                                .or_else(|| cache.entries.first().map(|(c, _)| *c))
+                                .map(str::to_string);
+                        }
+                        egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
+                            if !suggested.is_empty() {
+                                ui.label(RichText::new("Suggested").color(pal.text_muted));
+                                for &c in suggested {
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(r, 4.0, pal.hover);
+                                    }
+                                    let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
+                                    crate::icons::paint_class_icon(ui.painter(), icon, c);
+                                    ui.painter().text(
+                                        egui::pos2(r.min.x + 24.0, r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        c,
+                                        egui::FontId::proportional(13.0),
+                                        pal.text,
+                                    );
+                                    if resp.clicked() {
+                                        chosen = Some(c.to_string());
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                            let mut last: &str = "";
+                            for &(c, k) in cache.entries.iter().take(400) {
+                                if !suggested.is_empty() && suggested.contains(&c) {
+                                    continue;
+                                }
+                                if q_empty && k != last {
+                                    ui.label(RichText::new(k).color(pal.text_muted));
                                     last = k;
                                 }
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(r, 4.0, pal.hover);
+                                }
+                                let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
+                                crate::icons::paint_class_icon(ui.painter(), icon, c);
+                                ui.painter().text(
+                                    egui::pos2(r.min.x + 24.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    c,
+                                    egui::FontId::proportional(13.0),
+                                    pal.text,
+                                );
+                                if resp.clicked() {
+                                    chosen = Some(c.to_string());
+                                }
                             }
-                            if class_row(ui, c).clicked() {
-                                chosen = Some((*c).to_string());
-                            }
-                        }
+                        });
                     });
                 });
             });
-        let outside = ctx.input(|i| i.pointer.any_pressed())
-            && !ctx.pointer_interact_pos().is_some_and(|p| area.response.rect.contains(p))
-            && pop.opened_frame + 1 < self.game.frame_no;
+        let can_dismiss = pop.opened_frame + 1 < self.game.frame_no;
+        let outside = can_dismiss
+            && (backdrop.inner.clicked()
+                || backdrop.inner.drag_started()
+                || (ctx.input(|i| i.pointer.any_pressed())
+                    && !ctx.pointer_interact_pos().is_some_and(|p| area.response.rect.contains(p))));
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside {
             close = true;
         }
@@ -549,122 +657,5 @@ mod tests {
         assert!(o("Workspace") < o("Players") && o("Players") < o("Lighting"));
         assert!(o("Camera") < o("Part"));
         assert_eq!(super::class_meta()["ClickDetector"].category, "3D Interfaces");
-    }
-
-    /// Insert Object's Recommended group comes from Studio's own
-    /// ReflectionMetadata PreferredParent(s), so it works without a table of
-    /// hand-picked classes per parent.
-    #[test]
-    fn recommended_children_from_studio() {
-        if super::class_meta().is_empty() {
-            return;
-        }
-        let gui = super::recommended_children("ScreenGui");
-        for class in ["Frame", "TextLabel", "TextButton", "ImageLabel", "ImageButton", "ScrollingFrame", "UIListLayout", "UICorner", "UIStroke"] {
-            assert!(gui.contains(&class), "a ScreenGui should recommend {class}: {gui:?}");
-        }
-        // The class that names ScreenGui as its preferred parent comes first.
-        let at = |c: &str| gui.iter().position(|x| *x == c).unwrap_or(usize::MAX);
-        assert!(at("TextChannelWindow") < at("Frame"));
-
-        let workspace = super::recommended_children("Workspace");
-        assert!(workspace.contains(&"Part"));
-        let lighting = super::recommended_children("Lighting");
-        assert!(lighting.contains(&"Sky"));
-        assert!(lighting.contains(&"Atmosphere"));
-
-        let part = super::recommended_children("Part");
-        for class in ["Decal", "ParticleEmitter", "SpecialMesh", "WeldConstraint"] {
-            assert!(part.contains(&class), "a Part should recommend {class}: {part:?}");
-        }
-
-        // No duplicates, and the list only names classes Insert Object can make.
-        for (parent, list) in [("ScreenGui", &gui), ("Workspace", &workspace)] {
-            let mut unique = list.clone();
-            unique.sort_unstable();
-            unique.dedup();
-            assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
-            for class in list {
-                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
-            }
-        }
-    }
-
-    #[test]
-    fn set_avatar_type_updates_starter_player_and_avatar_body_rules() {
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let root = doc.dom.root_ref();
-        let sp = doc.find_child(root, "StarterPlayer").unwrap();
-        let avs = doc.insert(root, rbx_dom_weak::InstanceBuilder::new("AvatarSettings").with_name("AvatarSettings"));
-        let rules = doc.insert(avs, rbx_dom_weak::InstanceBuilder::new("AvatarRules").with_name("DefaultAvatarRules"));
-        let body = doc.insert(rules, rbx_dom_weak::InstanceBuilder::new("AvatarBodyRules").with_name("AvatarBodyRules"));
-
-        assert_eq!(doc.explicit_avatar_type(), None);
-        assert_eq!(doc.avatar_type(), 1);
-
-        let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
-            &ctx,
-            None,
-            None,
-            None,
-            crate::app::Harness::test_empty(),
-            false,
-        );
-        app.ed.game.doc = doc;
-
-        app.ed.set_avatar_type(0);
-        assert_eq!(app.ed.avatar_type(), 0);
-        assert_eq!(app.ed.game.doc.explicit_avatar_type(), Some(0));
-        assert_eq!(app.ed.game.doc.explicit_enum_u32(sp, "GameSettingsAvatar"), Some(0));
-        assert_eq!(app.ed.game.doc.explicit_enum_u32(body, "AvatarType"), Some(0));
-
-        // Undo reverts both properties in one step.
-        app.ed.undo();
-        assert_eq!(app.ed.game.doc.explicit_avatar_type(), None);
-        assert_eq!(app.ed.game.doc.explicit_enum_u32(sp, "GameSettingsAvatar"), None);
-        assert_eq!(app.ed.game.doc.explicit_enum_u32(body, "AvatarType"), None);
-
-        // A place with only AvatarBodyRules.AvatarType = R6 (from modern Studio) is detected too.
-        app.ed.game.doc.set_prop_live(
-            body,
-            rbx_dom_weak::ustr("AvatarType"),
-            rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)),
-        );
-        assert_eq!(app.ed.game.doc.explicit_avatar_type(), Some(0));
-        assert_eq!(app.ed.avatar_type(), 0);
-    }
-
-    #[test]
-    fn avatar_settings_action_toggles_floating_window_instead_of_docking() {
-        let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
-            &ctx,
-            None,
-            None,
-            None,
-            crate::app::Harness::test_empty(),
-            false,
-        );
-        assert!(!app.ed.avatar_settings_open);
-        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(false)));
-
-        app.ed.ui_action(&ctx, "avatar_settings");
-        assert!(app.ed.avatar_settings_open);
-        assert!(app.ed.ui.panel_requests.is_empty());
-        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(true)));
-
-        // Rendering the floating window succeeds in both dark and light themes and records radio rects.
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.ed.avatar_settings_window(ui.ctx());
-        });
-        out.textures_delta.clear();
-        assert!(app.ed.ui_rects.contains_key("avatar.R15"));
-        assert!(app.ed.ui_rects.contains_key("avatar.R6"));
-        assert!(app.ed.ui_rects.contains_key("avatar.PlayerChoice"));
-
-        app.ed.ui_action(&ctx, "avatar_settings");
-        assert!(!app.ed.avatar_settings_open);
-        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(false)));
     }
 }

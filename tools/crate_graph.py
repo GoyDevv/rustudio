@@ -58,6 +58,8 @@ CRATE_MODULES = {
         'texture', 'texture_pack', 'game_settings', 'rustudio_settings', 'project_values',
         'assets', 'studio_content', 'terrain', 'terrain_region', 'terrain_mat',
         'grass_stream', 'default_scripts', 'rig_type',
+        # The Android app's folders (paths.rs and crash.rs read them).
+        'android_dirs',
         # Attachment frames are read by
         # physics and read/written by the renderer, so they live in core.
         'attachment',
@@ -89,11 +91,15 @@ CRATE_MODULES = {
         # The Lua-facing entry points moved out of core's telemetry/bench/
         # the engine clock interface (no mlua below engine).
         'lua_bridge',
+        # Fingers (touch screens) and the device's motion sensors behind
+        # UserInputService; the studio's Android modules only install them.
+        'touch_input', 'device_sensors',
     ),
     # Play sessions, game menu, character control and shared game drawing.
     'player': (
         'play', 'emote_wheel', 'game', 'game_view', 'account', 'asset_report',
         'keys', 'offscreen', 'run_harness', 'player_app', 'gamepad',
+        'touch_gestures',
     ),
     # ~73k lines: everything else - editor, panels, plugin host, toolbox,
     # terrain tools, project sync, self-test.

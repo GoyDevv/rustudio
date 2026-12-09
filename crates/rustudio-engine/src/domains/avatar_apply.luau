@@ -9,12 +9,11 @@
 -- ApplyDescriptionFinished fires.
 -- ApplyDescription changes only what differs from the description applied
 -- before (accessories a game added itself stay); ApplyDescriptionReset
--- removes everything the description doesn't list. Body parts (Head /
--- Torso / limbs, as properties or BodyPartDescription children) are put
--- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
--- See checks/parity/avatar.md.
+-- removes everything the description doesn't list. Body-part meshes
+-- (Head / Torso / limbs ids) and Proportion / BodyType scales aren't
+-- rebuilt (they swap the rig's MeshParts); see checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show = ...
+local is_client, fire, load_start, load_poll, wrap_rbf, wrap_show = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -256,27 +255,10 @@ local function apply_scales(char, h, d, fresh)
 	end
 end
 
--- A body part's asset id: its BodyPartDescription child's AssetId (how the
--- avatar editor sets them: BodyPart and AssetId, the property left 0; Studio's
--- description models carry all six), else the property.
-local function body_part_id(d, prop)
-	local want = Enum.BodyPart[prop]
-	for _, c in d:GetChildren() do
-		if c:IsA("BodyPartDescription") and c.BodyPart == want and c.AssetId ~= 0 then
-			return c.AssetId
-		end
-	end
-	return d[prop]
-end
-
 -- Body parts: a Torso / Left Arm … asset holds the R15 MeshParts in a
 -- folder (R15ArtistIntent, else R15Fixed, else R15); a head asset is fetched
 -- in Studio's MeshPart-head format. Each replaces its part through
 -- Humanoid:ReplaceBodyPartR15 (joints rebuilt on the rig attachments).
--- R6 takes the same packages' R6 forms, as a spawned character's do
--- (avatar.rs put_on_body): the R6 folder's CharacterMeshes replace those for
--- the same BodyPart; a head asset's root SpecialMesh replaces the Head's
--- mesh, and one tagged NoFace takes the face away.
 local BODY = {
 	{ "Torso", { "UpperTorso", "LowerTorso" } },
 	{ "LeftArm", { "LeftUpperArm", "LeftLowerArm", "LeftHand" } },
@@ -286,58 +268,14 @@ local BODY = {
 	{ "Head", { "Head" } },
 }
 
-local function apply_body_parts_r6(char, d, base, reset)
-	for _, b in BODY do
-		local prop = b[1]
-		local id = body_part_id(d, prop)
-		if id ~= 0 and (id ~= body_part_id(base, prop) or reset) then
-			local m = load(id)
-			if m then
-				if prop == "Head" then
-					local head = char:FindFirstChild("Head")
-					local sm = m:FindFirstChildOfClass("SpecialMesh")
-					if head and sm then
-						for _, c in head:GetChildren() do
-							if c:IsA("DataModelMesh") then
-								c:Destroy()
-							end
-						end
-						if game:GetService("CollectionService"):HasTag(sm, "NoFace") then
-							local face = head:FindFirstChild("face")
-							if face then
-								face:Destroy()
-							end
-						end
-						sm.Parent = head
-					end
-				else
-					local folder = m:FindFirstChild("R6")
-					for _, cm in folder and folder:GetChildren() or {} do
-						if cm:IsA("CharacterMesh") then
-							for _, old in char:GetChildren() do
-								if old:IsA("CharacterMesh") and old.BodyPart == cm.BodyPart then
-									old:Destroy()
-								end
-							end
-							cm.Parent = char
-						end
-					end
-				end
-				m:Destroy()
-			end
-		end
-	end
-end
-
 local function apply_body_parts(h, d, base, reset, fresh)
 	if h.RigType ~= Enum.HumanoidRigType.R15 then
-		apply_body_parts_r6(h.Parent, d, base, reset)
 		return
 	end
 	for _, b in BODY do
 		local prop, parts = b[1], b[2]
-		local id = body_part_id(d, prop)
-		if id ~= 0 and (id ~= body_part_id(base, prop) or reset) then
+		local id = d[prop]
+		if id ~= 0 and (id ~= base[prop] or reset) then
 			local m = load(id, prop == "Head" and "avatar_meshpart_head" or nil)
 			if m then
 				local folder = m:FindFirstChild("R15ArtistIntent") or m:FindFirstChild("R15Fixed") or m:FindFirstChild("R15") or m
@@ -423,36 +361,6 @@ local function attach(char, acc, a)
 	if handle and handle:IsA("BasePart") then
 		handle.Anchored = false
 		handle.CanCollide = false
-		if a and not a.IsLayered and typeof(a.Scale) == "Vector3" then
-			local sx = math.clamp(a.Scale.X, 0.1, 4.0)
-			local sy = math.clamp(a.Scale.Y, 0.1, 4.0)
-			local sz = math.clamp(a.Scale.Z, 0.1, 4.0)
-			if math.abs(sx - 1) > 1e-4 or math.abs(sy - 1) > 1e-4 or math.abs(sz - 1) > 1e-4 then
-				local f = Vector3.new(sx, sy, sz)
-				if not handle:FindFirstChild("OriginalSize") then
-					local orig = Instance.new("Vector3Value")
-					orig.Name = "OriginalSize"
-					orig.Value = handle.Size
-					orig.Parent = handle
-				end
-				handle.Size = handle.Size * f
-				for _, child in handle:GetChildren() do
-					if child:IsA("Attachment") then
-						if not child:FindFirstChild("OriginalPosition") then
-							local op = Instance.new("Vector3Value")
-							op.Name = "OriginalPosition"
-							op.Value = child.CFrame.Position
-							op.Parent = child
-						end
-						local p = child.CFrame.Position * f
-						child.CFrame = CFrame.new(p) * (child.CFrame - child.CFrame.Position)
-					elseif child:IsA("DataModelMesh") then
-						child.Scale = child.Scale * f
-						child.Offset = child.Offset * f
-					end
-				end
-			end
-		end
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do
@@ -475,22 +383,6 @@ local function attach(char, acc, a)
 				end
 			end
 		end
-		-- Legacy AttachmentPoint hat (no Attachment child): weld directly to Head.
-		local head = char:FindFirstChild("Head")
-		if head and head:IsA("BasePart") then
-			local w = Instance.new("Weld")
-			w.Name = "AccessoryWeld"
-			w.Part0 = handle
-			w.Part1 = head
-			local offset = CFrame.new()
-			if a and not a.IsLayered then
-				offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
-			end
-			local ok_ap, ap = pcall(function() return acc.AttachmentPoint end)
-			w.C0 = (ok_ap and typeof(ap) == "CFrame") and ap or CFrame.new()
-			w.C1 = CFrame.new(0, 0.5, 0) * offset
-			w.Parent = handle
-		end
 	end
 	acc.Parent = char
 end
@@ -506,13 +398,8 @@ local function apply(self, d, reset, name)
 	if typeof(d) ~= "Instance" or not d:IsA("HumanoidDescription") then
 		error("Unable to cast value to Object", 0)
 	end
-	-- A client applies descriptions to Humanoids it made; one the server
-	-- made is the server's (Studio's Humanoid::setupApplyDescription; its
-	-- message under FFlagHumanoidApplyDescriptionErrorMessage, which the
-	-- player ships off).
-	local refused = server_made(self)
-	if refused then
-		error(refused, 0)
+	if is_client() then
+		error("Humanoid::ApplyDescription() can only be called by the backend server", 0)
 	end
 	local ok, desc = pcall(function()
 		return d:Clone()
@@ -604,28 +491,6 @@ local function apply(self, d, reset, name)
 			end
 			if m then
 				m:Destroy()
-			end
-		elseif not a.IsLayered then
-			-- Re-apply Accessory Adjustment (Position/Rotation) when updated on an already-worn accessory.
-			local handle = acc:FindFirstChild("Handle")
-			local w = handle and handle:FindFirstChild("AccessoryWeld")
-			if w and w:IsA("Weld") and w.Part1 then
-				local offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
-				local matched_body = nil
-				for _, att in handle:GetChildren() do
-					if att:IsA("Attachment") then
-						local b = w.Part1:FindFirstChild(att.Name)
-						if b and b:IsA("Attachment") then
-							matched_body = b
-							break
-						end
-					end
-				end
-				if matched_body then
-					w.C1 = matched_body.CFrame * offset
-				else
-					w.C1 = CFrame.new(0, 0.5, 0) * offset
-				end
 			end
 		end
 		made[a.AssetId] = acc

@@ -15,102 +15,78 @@
 //! import that points up from one of those crates does not compile, which is
 //! the boundary this crate sits on top of.
 //!
-//! `src/main.rs` is the GUI entry point and calls [`run`].
+//! `src/main.rs` is the GUI entry point and calls [`run`]; the Android
+//! `cdylib` (crates/rustudio-android, the library `NativeActivity` loads)
+//! calls [`android::run`] from its `android_main` instead. What only one
+//! kind of system has is behind `#[cfg(target_os = "android")]` /
+//! `#[cfg(not(target_os = "android"))]`.
 
-pub mod addons;
-pub mod android_bridge;
-pub mod anim_editor;
-pub mod mobile_ui;
-pub mod virtual_keyboard;
-pub mod setup_screen;
-pub mod command_bar;
 pub mod asset_manager;
+pub mod asset_picker;
+pub mod autosave;
 pub mod plugin_store;
 pub mod toolbox;
 pub mod ui_pointer;
-#[cfg(not(target_arch = "wasm32"))]
+pub mod changelog_screen;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
-pub mod collaborate_ui;
-pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;
-mod viewport_fullscreen;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_os = "android"))]
 mod native_loop;
+#[cfg(target_os = "android")]
+pub mod android;
+pub mod editor_joystick;
+pub mod graphics_settings;
+pub mod mobile_windows;
+pub mod perf_overlay;
+pub mod browser;
 pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, keys, offscreen, run_harness, player_app, play};
-#[cfg(not(target_arch = "wasm32"))]
 pub mod frame_watchdog;
 pub mod class_icons;
-pub mod christmas;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod bin_dump;
 #[cfg(unix)]
 pub mod control;
-pub mod debug_report;
-pub mod device_sim;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod coverage;
+pub mod crash;
+pub mod crash_dialog;
 pub mod explorer;
+pub mod export_3d;
+pub mod import_studio;
+pub mod luau_intellisense;
 pub mod file_dialog;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
 pub mod studio_settings;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
-pub mod bytecode_panel;
-pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
-pub mod assistant;
-#[cfg(not(target_arch = "wasm32"))]
+pub mod smart_bones;
 pub mod file_sync;
 pub mod layout_store;
-pub mod camera_store;
-pub mod autosave;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
-pub mod part_comments;
 pub mod output_panel;
-pub mod os_clipboard;
-pub mod wayland_dnd;
 pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
-pub mod number_sequence_editor;
-pub mod color_sequence_editor;
+pub mod sequence_editors;
 pub mod plugin_host;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod project;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod project_config;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
-mod mesh_export;
-#[cfg(not(target_arch = "wasm32"))]
-mod export_progress;
-
-#[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod project_sync;
 pub mod properties;
-pub mod publish_toast;
-pub mod save_to_roblox;
 pub mod script_editor;
-pub mod shortcuts;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod selftest;
 pub mod terrain_editor;
 pub mod terrain_ui;
@@ -118,34 +94,19 @@ pub mod terrain_brush;
 pub mod terrain_gen;
 pub mod studio_ui;
 pub mod studio_actions;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod studio_hooks;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
-pub mod touch_scroll;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
-pub mod gui_gizmo;
 pub mod viewport_menu;
+pub mod virtual_mouse;
 
-#[cfg(target_arch = "wasm32")]
-mod wasm_stubs;
-#[cfg(target_arch = "wasm32")]
-pub use wasm_stubs::{
-    cloud_ui, file_sync, frame_watchdog,
-    hypr, native_loop, project,
-    project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
-    ui_shots, update,
-};
-
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-#[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
 rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 
@@ -181,11 +142,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
                        WxH and read back for shots; 60 frames a second (unpaced
-                       with --bench). Silent unless --audio. Hides Play Core UI
-                       (topbar, leaderboard, chat) by default unless --show-core-ui
-                       or RUSTUDIO_SHOW_CORE_UI=1. With --no-ui or --play-only only
-  --show-core-ui       show Play Core UI (topbar, leaderboard, chat, backpack)
-  --no-core-ui         hide Play Core UI while keeping game UI (PlayerGui) visible
+                       with --bench). Silent unless --audio. With --no-ui or
+                       --play-only only
   --no-render          --headless with no GPU at all: scripts, physics, sound
                        state and the harness run, nothing is drawn; --shots
                        write the log and frame times but no picture. The Output
@@ -204,9 +162,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
-  --rtt MS             simulate round-trip network latency in milliseconds
-                       (one-way lag = MS/2 on replication and remotes; also
-                       RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
   --shot-after S       with --screenshot: take it S seconds after start
@@ -219,9 +174,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --plugins-dir DIR    load every plugin file in DIR, in Studio's order (.lua, .luau,
                        .rbxm, .rbxmx, each by name)
   --no-plugins         no plugin loads at all (also RUSTUDIO_NO_PLUGINS=1)
-  --addon DIR          load a RusTudio addon directory for this run (repeatable)
-  --with-addons        load installed user addons even in harness/deterministic runs
-  --no-addons          disable user addons (safe mode; also RUSTUDIO_NO_ADDONS=1)
   --bench-vsync        keep the interactive presentation mode with --bench
   --installed-plugin ID:FILE  load FILE as the installed plugin ID (cloud_<ID>)
   --action plugin-button:TOOLBAR/BUTTON@S, --action plugin-action:ACTIONID@S,
@@ -235,11 +187,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --log FILE           with --screenshot: write the Output lines to FILE
   --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds)
   --shift S:HOLD       hold Shift from S seconds for HOLD seconds
-  --clients N          number of simulated clients in Play (1..=8, default 1;
-                       also RUSTUDIO_CLIENTS). Target clients with
-                       --luau client:2 FILE@S
-  --play-multi N       start Server & Clients with N players (0..=8)
-  --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
+  --luau server|client FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)
   --move X,Y@S         move the pointer to view position X,Y (hover)
@@ -255,9 +203,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        pixels X,Y S seconds after start (hover, press, release)
   --key NAME@S         press a key (egui name, e.g. Enter, B) S seconds after start
   --window WxH         window size for test runs
-  --device ID          show the Device Simulator on that device (Studio's ids:
-                       iphone_14, ipad_10th_generation, xbox, hd_1080, ...)
-  --portrait           with --device: a phone or tablet turned upright
   --camera X,Y,Z,YAW,PITCH  start the editor camera there (degrees)
   --bench FILE         measure frame times (after a 3 s warm-up) for N seconds
                        (default 10) at 1265x900 without vsync, write JSON, exit
@@ -472,7 +417,7 @@ fn rerun_headless() -> Option<i32> {
     Some(code)
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[cfg(not(target_os = "linux"))]
 fn rerun_headless() -> Option<i32> {
     None
 }
@@ -497,45 +442,281 @@ fn restore_parent_fds() {
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[cfg(not(target_os = "linux"))]
 fn restore_parent_fds() {}
 
 /// A harness run that ends by itself (pictures, a self-test, a benchmark,
 /// a CI result, or a --no-ui run with --seconds): no window on screen.
-#[cfg(not(target_arch = "wasm32"))]
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
         || ((has("--no-ui") || has("--play-only")) && has("--seconds"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     let i = argv.iter().position(|a| a == "--window")?;
     let (w, h) = argv.get(i + 1)?.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+/// Finishes eframe's wgpu setup (`offscreen::wgpu_options_with`): on a
+/// Snapdragon phone with the Turnip driver swapped in (android::turnip),
+/// the renderer's objects are made on Turnip's loader up front and handed
+/// over as they are; everywhere else wgpu makes them.
 #[cfg(target_os = "android")]
-static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp>> =
-    std::sync::Mutex::new(None);
+mod android_gpu_guard {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Android `NativeActivity` entry point called from `crates/rustudio-android`.
-#[cfg(target_os = "android")]
-pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
-    if let Ok(mut slot) = PENDING_ANDROID_APP.lock() {
-        *slot = Some(android_app);
+    const PROBE_FILE: &str = ".vulkan_boot_probe";
+    const FAILED_FILE: &str = ".vulkan_failed";
+
+    static BOOT_VERIFIED: AtomicBool = AtomicBool::new(false);
+
+    fn getprop(key: &str) -> String {
+        crate::android::system_property(key)
     }
-    let r = run();
-    if rustudio_core::android_ffi::is_test_loop() {
-        rustudio_core::android_ffi::finish_activity();
+
+    pub(crate) fn clear_failed_state() {
+        let dir = crate::crash::dir();
+        let _ = std::fs::remove_file(failed_path());
+        let _ = std::fs::remove_file(probe_path());
+        let _ = std::fs::remove_file(dir.join(".vulkan_3d_probe"));
+        let _ = std::fs::remove_file(dir.join(".vulkan_probe_fails"));
     }
-    r
+
+    fn probe_path() -> PathBuf {
+        crate::crash::dir().join(PROBE_FILE)
+    }
+
+    fn failed_path() -> PathBuf {
+        crate::crash::dir().join(FAILED_FILE)
+    }
+
+    /// Detects Android devices whose vendor Vulkan HAL crashes inside vkQueueSubmit
+    /// on the first rendered frame (e.g. MediaTek MT6765 / PowerVR Rogue GE8320
+    /// `vulkan.mt6765.so` null-pointer SIGSEGV) while native OpenGL ES 3 works cleanly.
+    fn known_broken_vulkan_reason() -> Option<String> {
+        const KNOWN_BROKEN_LIBS: &[&str] = &[
+            "/vendor/lib64/hw/vulkan.mt6765.so",
+            "/vendor/lib/hw/vulkan.mt6765.so",
+            "/vendor/lib64/hw/vulkan.mt6762.so",
+            "/vendor/lib64/hw/vulkan.mt6761.so",
+            "/vendor/lib64/hw/vulkan.mt6739.so",
+            "/vendor/lib64/hw/vulkan.mt8766.so",
+            "/vendor/lib64/hw/vulkan.mt8768.so",
+            "/vendor/lib64/hw/vulkan.powervr.so",
+            "/vendor/lib/hw/vulkan.powervr.so",
+            "/vendor/lib64/egl/libGLES_powervr.so",
+        ];
+        for path in KNOWN_BROKEN_LIBS {
+            if Path::new(path).exists() {
+                return Some(format!("detected {path}"));
+            }
+        }
+
+        const PROPS: &[&str] = &[
+            "ro.board.platform",
+            "ro.hardware.vulkan",
+            "ro.hardware.egl",
+            "ro.hardware",
+            "ro.soc.model",
+        ];
+        const TOKENS: &[&str] = &[
+            "mt6765",
+            "mt6762",
+            "mt6761",
+            "mt6739",
+            "mt8766",
+            "mt8768",
+            "powervr",
+            "rogue",
+            "ge8320",
+            "ge8300",
+            "ge8100",
+            "gm9446",
+            "bxm",
+            "dxt",
+            "imagination",
+            "imgtec",
+            "helio g36",
+            "helio g37",
+            "helio g35",
+            "helio g25",
+            "helio p35",
+            "helio p22",
+        ];
+        for prop in PROPS {
+            let val = getprop(prop);
+            let lower = val.to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            for tok in TOKENS {
+                if lower.contains(tok) {
+                    return Some(format!("{prop}={val}"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns true if Android should boot directly on native OpenGL ES 3 instead of Vulkan.
+    pub(crate) fn should_force_gles() -> bool {
+        // Respect explicit developer override (e.g. WGPU_BACKEND=vulkan or gl).
+        if std::env::var_os("WGPU_BACKEND").is_some() {
+            return false;
+        }
+
+        // Layer 1: Known-broken PowerVR / legacy MediaTek Vulkan HALs (zero-crash first boot).
+        if let Some(reason) = known_broken_vulkan_reason() {
+            log::warn!(
+                "rustudio: known-unstable Android Vulkan driver ({reason}); booting on native OpenGL ES 3"
+            );
+            return true;
+        }
+
+        // Layer 2: Self-healing Vulkan boot probe for any other device whose Vulkan driver
+        // crashes before completing initial rendered frames.
+        let dir = crate::crash::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let failed = failed_path();
+        let probe = probe_path();
+        let fails_path = dir.join(".vulkan_probe_fails");
+        let fingerprint = getprop("ro.build.fingerprint");
+        let marker = format!("{}|{}", env!("CARGO_PKG_VERSION"), fingerprint);
+
+        if let Ok(saved) = std::fs::read_to_string(&failed) {
+            if saved.trim() == marker {
+                log::warn!(
+                    "rustudio: repeated Vulkan startup crashes recorded for {marker}; booting on native OpenGL ES 3"
+                );
+                return true;
+            }
+            // App version or OS firmware changed — clear stale marker and re-probe Vulkan.
+            let _ = std::fs::remove_file(&failed);
+            let _ = std::fs::remove_file(&fails_path);
+        }
+
+        let render3d_probe = dir.join(".vulkan_3d_probe");
+        if probe.exists() || render3d_probe.exists() {
+            let prev_fails: u32 = std::fs::read_to_string(&fails_path)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let next_fails = prev_fails + 1;
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::remove_file(&render3d_probe);
+            if next_fails >= 2 {
+                log::warn!(
+                    "rustudio: Vulkan failed {next_fails} consecutive launches; switching to native OpenGL ES 3"
+                );
+                let _ = std::fs::write(&failed, &marker);
+                let _ = std::fs::remove_file(&fails_path);
+                return true;
+            }
+            log::warn!(
+                "rustudio: previous Vulkan launch ended before probe finished (strike {next_fails}/2); retrying Vulkan once"
+            );
+            let _ = std::fs::write(&fails_path, next_fails.to_string());
+        }
+
+        // Arm the boot probe; cleared after the first 4 frames submit & present cleanly.
+        let _ = std::fs::write(&probe, env!("CARGO_PKG_VERSION"));
+        false
+    }
+
+    static RENDER3D_ARMED: AtomicBool = AtomicBool::new(false);
+    static RENDER3D_VERIFIED: AtomicBool = AtomicBool::new(false);
+    static RENDER3D_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    fn render3d_probe_path() -> std::path::PathBuf {
+        crate::crash::dir().join(".vulkan_3d_probe")
+    }
+
+    /// Arms the second-stage 3D renderer Vulkan probe right before the first 3D viewport frame.
+    pub(crate) fn arm_3d_probe() {
+        if RENDER3D_VERIFIED.load(Ordering::Acquire) || RENDER3D_ARMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let p = render3d_probe_path();
+        let _ = std::fs::write(&p, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// Marks one completed 3D viewport frame; clears `.vulkan_3d_probe` after 4 clean frames.
+    pub(crate) fn note_3d_frame_ok() {
+        if RENDER3D_VERIFIED.load(Ordering::Acquire) {
+            return;
+        }
+        let n = RENDER3D_FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
+        if n >= 4 && !RENDER3D_VERIFIED.swap(true, Ordering::AcqRel) {
+            let p = render3d_probe_path();
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(crate::crash::dir().join(".vulkan_probe_fails"));
+                log::info!("rustudio: 3D viewport verified (4 frames); cleared Vulkan 3D probe");
+            }
+        }
+    }
+
+    /// Called once the app has cleanly rendered its initial frames on Android.
+    pub(crate) fn mark_boot_ok() {
+        if BOOT_VERIFIED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let probe = probe_path();
+        if probe.exists() {
+            let _ = std::fs::remove_file(&probe);
+            log::info!("rustudio: graphics startup verified; cleared Vulkan boot probe");
+        }
+    }
+}
+
+/// Marks the Android graphics backend boot probe as verified after initial frames render.
+pub(crate) fn mark_graphics_boot_ok() {
+    #[cfg(target_os = "android")]
+    android_gpu_guard::mark_boot_ok();
+}
+
+/// Arms the second-stage Android 3D viewport Vulkan probe before the first 3D frame.
+pub(crate) fn arm_3d_renderer_probe() {
+    #[cfg(target_os = "android")]
+    android_gpu_guard::arm_3d_probe();
+}
+
+/// Notes a completed 3D viewport frame for the second-stage Android Vulkan probe.
+pub(crate) fn note_3d_renderer_frame_ok() {
+    #[cfg(target_os = "android")]
+    android_gpu_guard::note_3d_frame_ok();
+}
+
+pub(crate) fn wgpu_setup(mut setup: egui_wgpu::WgpuSetupCreateNew) -> egui_wgpu::WgpuSetup {
+    // Native graphics driver only (Vulkan or OpenGL ES 3).
+    #[cfg(target_os = "android")]
+    {
+        match rustudio_core::rustudio_settings::graphics_api_choice() {
+            "gl" => {
+                log::info!("rustudio: user selected OpenGL ES 3 in Studio Settings");
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+            }
+            "vulkan" => {
+                log::info!("rustudio: user selected Vulkan in Studio Settings");
+                android_gpu_guard::clear_failed_state();
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::VULKAN;
+            }
+            _ => {
+                if android_gpu_guard::should_force_gles() {
+                    setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+                }
+            }
+        }
+    }
+    egui_wgpu::WgpuSetup::CreateNew(setup)
 }
 
 /// The whole program: parse the command line and run the editor, a tool
-/// command or a harness run (`src/main.rs` calls this).
-#[cfg(not(target_arch = "wasm32"))]
+/// command or a harness run (`src/main.rs` calls this; the Android app
+/// starts in `android::run` instead, with no command line).
 pub fn run() -> eframe::Result<()> {
     // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
@@ -566,24 +747,17 @@ pub fn run() -> eframe::Result<()> {
     }
     restore_parent_fds();
     rustudio_core::diagnostics::init();
-    rustudio_core::log::record_boot(
-        env!("CARGO_PKG_VERSION"),
-        option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
     log::info!(
-        "Rustudio {} ({}) on {}/{}",
+        "RusTudio {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),
-        option_env!("RUSTUDIO_GIT_SHA")
-            .or(option_env!("RUSTUDIO_GIT"))
-            .unwrap_or("unknown commit"),
+        option_env!("RUSTUDIO_GIT").unwrap_or("unknown commit"),
         std::env::consts::OS,
         std::env::consts::ARCH
     );
     rustudio_core::load_trace::init();
     // First: a panic or fatal signal from here on leaves a report.
     rustudio_core::crash::install();
+    crate::crash::install();
     // Studio's installations of the engine's start-up hooks (the plugin API
     // domain; see src/studio_hooks.rs). Before any command below makes a
     // runtime, so the engine's tables have the registered members.
@@ -632,19 +806,24 @@ pub fn run() -> eframe::Result<()> {
             }
         }
     }
-    // `--write-corpus DIR`: the fidelity corpus's place files, then exit.
-    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
-    let mut argv: Vec<String> = std::env::args().collect();
-    #[cfg(target_os = "android")]
-    if rustudio_core::android_ffi::is_test_loop() {
-        if argv.is_empty() {
-            argv.push("rustudio".into());
+    // `--network-check`: how Roblox's servers are reached from here, phase
+    // by phase (the line the Android build logs at every start), then exit.
+    if std::env::args().any(|a| a == "--network-check") {
+        let mut failed = false;
+        for url in [
+            "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64",
+            "https://assetdelivery.roblox.com/v1/asset/?id=1",
+            "https://setup.rbxcdn.com/version",
+        ] {
+            match rustudio_account::http::probe(url) {
+                Ok(s) => eprintln!("network check: {s}"),
+                Err(e) => { failed = true; eprintln!("network check: {e}"); }
+            }
         }
-        let out = rustudio_core::paths::home().join("test_loop_result.json");
-        argv.push("--demo".into());
-        argv.push("--self-test".into());
-        argv.push(out.to_string_lossy().into_owned());
+        std::process::exit(if failed { 1 } else { 0 });
     }
+    // `--write-corpus DIR`: the fidelity corpus's place files, then exit.
+    let argv: Vec<String> = std::env::args().collect();
     if let Some(i) = argv.iter().position(|a| a == "--write-corpus") {
         let dir = argv.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         match fidelity::write_corpus(&dir) {
@@ -778,7 +957,6 @@ pub fn run() -> eframe::Result<()> {
     let mut ui_shots: Option<PathBuf> = None;
     let mut demo = false;
     let mut start_play = false;
-    let mut start_play_multi: Option<usize> = None;
     let mut bench: Option<PathBuf> = None;
     let mut profile_capture: Option<PathBuf> = None;
     let mut profile_instr = false;
@@ -797,11 +975,8 @@ pub fn run() -> eframe::Result<()> {
     let mut local_copy = false;
     let mut no_ui = false;
     let mut overlays = false;
-    let mut device: Option<String> = None;
-    let mut portrait = false;
     let mut headless = false;
     let mut no_render = false;
-    let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
     let mut fail_on_error = false;
@@ -810,9 +985,6 @@ pub fn run() -> eframe::Result<()> {
     let mut installed_plugins: Vec<(u64, PathBuf)> = Vec::new();
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
     let mut no_plugins = false;
-    let mut addon_dirs: Vec<PathBuf> = Vec::new();
-    let mut with_addons = false;
-    let mut no_addons = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -944,47 +1116,23 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
                 }
             }
-            "--clients" => {
-                let v = args.next().unwrap_or_default();
-                match v.parse::<usize>() {
-                    Ok(n) if n >= 1 => rustudio_core::rustudio_settings::set_clients(n),
-                    _ => {
-                        eprintln!("--clients: expected integer >= 1, got {v:?}");
-                        std::process::exit(2);
-                    }
-                }
-            }
             "--luau" => {
-                // --luau server|client[:N] FILE@S
+                // --luau server|client|core FILE@S
                 let side = args.next().unwrap_or_default();
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(f, at)| {
                     Some((std::fs::read_to_string(f).ok()?, at.parse::<f32>().ok()?))
                 }) {
-                    Some((code, at)) => match app::HarnessAction::parse_luau(&side, code) {
-                        Ok(act) => actions.push((at, act)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            std::process::exit(2);
-                        }
-                    },
+                    Some((code, at)) if side == "core" => actions.push((at, app::HarnessAction::LuauCore(code))),
+                    Some((code, at)) => {
+                        actions.push((at, app::HarnessAction::Luau(side != "client", code)))
+                    }
                     None => eprintln!("--luau: can't read {v:?} (FILE@SECONDS)"),
                 }
             }
             "--window" => {
                 args.next();
             }
-            // The Device Simulator on that device (Studio's device ids).
-            "--device" => {
-                let id = args.next().unwrap_or_default();
-                if rustudio_core::devices::preset(&id).is_none() {
-                    let ids: Vec<&str> = rustudio_core::devices::presets().iter().map(|d| d.id.as_str()).collect();
-                    eprintln!("--device: no device {id:?}; one of: {}", ids.join(", "));
-                    std::process::exit(2);
-                }
-                device = Some(id);
-            }
-            "--portrait" => portrait = true,
             "--seconds" => {
                 seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(seconds);
                 seconds_given = true;
@@ -996,18 +1144,6 @@ pub fn run() -> eframe::Result<()> {
                     Some(dt) => fixed_dt = Some(dt),
                     None => {
                         eprintln!("--fixed-dt: can't read {v:?} (1/60, 0.0166 or 60hz)");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            "--rtt" => {
-                let v = args.next().unwrap_or_default();
-                match v.parse::<f64>() {
-                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
-                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
-                    }
-                    _ => {
-                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
                         std::process::exit(2);
                     }
                 }
@@ -1024,9 +1160,6 @@ pub fn run() -> eframe::Result<()> {
             }
             "--plugins-dir" => plugin_dirs.extend(args.next().map(PathBuf::from)),
             "--no-plugins" => no_plugins = true,
-            "--addon" => addon_dirs.extend(args.next().map(PathBuf::from)),
-            "--with-addons" => with_addons = true,
-            "--no-addons" => no_addons = true,
             "--self-test" => selftest = args.next().map(PathBuf::from),
             "--ui-shots" => ui_shots = args.next().map(PathBuf::from),
             "--stats" => {
@@ -1215,17 +1348,6 @@ pub fn run() -> eframe::Result<()> {
             }
             "--demo" => demo = true,
             "--play" => start_play = true,
-            "--play-multi" => {
-                let n: usize = args
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(|| {
-                        eprintln!("--play-multi requires a client count (0..=8)");
-                        std::process::exit(2);
-                    });
-                start_play = true;
-                start_play_multi = Some(n.min(8));
-            }
             "--no-ui" => no_ui = true,
             "--play-only" => {
                 no_ui = true;
@@ -1237,8 +1359,6 @@ pub fn run() -> eframe::Result<()> {
                 headless = true;
                 no_render = true;
             }
-            "--show-core-ui" => show_core_ui = Some(true),
-            "--hide-core-ui" | "--no-core-ui" => show_core_ui = Some(false),
             // (read at the start of main)
             "--audio" => {}
             "-h" | "--help" => {
@@ -1269,16 +1389,11 @@ pub fn run() -> eframe::Result<()> {
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
-    let (show_core_gui, show_core_gui_explicit) = run_harness::resolve_show_core_gui(
-        show_core_ui,
-        std::env::var("RUSTUDIO_SHOW_CORE_UI").ok().as_deref(),
-        headless,
-    );
     let harness = app::Harness {
         run: run_harness::RunHarness {
             shot_after,
             log_out,
-            input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
+            input: run_harness::HarnessInput { actions, pointer: None, shift: false },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,
@@ -1295,8 +1410,6 @@ pub fn run() -> eframe::Result<()> {
             last_frame: None,
             no_ui,
             no_render,
-            show_core_gui,
-            show_core_gui_explicit,
             end_after: (no_ui && seconds_given && bench.is_none() && profile_capture.is_none()).then_some(seconds),
             fail_on_error,
             result,
@@ -1327,11 +1440,6 @@ pub fn run() -> eframe::Result<()> {
         plugin_dirs,
         no_plugins,
         plugins_started: false,
-        addon_dirs,
-        with_addons,
-        no_addons,
-        device: device.map(|id| (id, portrait)),
-        start_play_multi,
     };
     // No vsync when measuring, so frame times show the real cost.
     // (--fixed-dt: as fast as the machine allows)
@@ -1350,9 +1458,6 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
-    // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
-    // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
-    addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
         rustudio_core::profiler::load_saved_config();
@@ -1367,14 +1472,10 @@ pub fn run() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("rustudio")
         .with_app_id("rustudio")
+        .with_inner_size(size)
         .with_icon(icon);
-    // On iOS/Android, leave inner_size unset so winit uses the full native screen
-    // bounds instead of a fixed desktop window size (which letterboxes the app).
-    if !cfg!(any(target_os = "ios", target_os = "android")) {
-        viewport = viewport.with_inner_size(size);
-    }
-    // (--no-ui: any size, the view is the whole window; mobile screens are smaller)
-    if !harness.run.no_ui && !cfg!(any(target_os = "android", target_os = "ios")) {
+    // (--no-ui: any size, the view is the whole window)
+    if !harness.run.no_ui {
         viewport = viewport.with_min_inner_size([900.0, 560.0]);
     }
     // A test run gets the size it asked for even on a smaller desktop
@@ -1384,10 +1485,8 @@ pub fn run() -> eframe::Result<()> {
     if cfg!(windows) && is_test_run(&argv) {
         viewport = viewport.with_clamp_size_to_monitor_size(false);
     }
-    if !cfg!(any(target_os = "ios", target_os = "android")) {
-        if let Some(l) = &saved_layout {
-            viewport = l.window_builder(viewport);
-        }
+    if let Some(l) = &saved_layout {
+        viewport = l.window_builder(viewport);
     }
     // Driven for comparison captures (src/control.rs): open without taking
     // focus and stay below other windows, so it never covers the person's
@@ -1395,21 +1494,26 @@ pub fn run() -> eframe::Result<()> {
     if std::env::var_os("RUSTUDIO_CONTROL").is_some() {
         viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
     }
-    let wgpu_options = offscreen::wgpu_options(bench_mode && !(bench_vsync && harness.run.bench.is_some()));
+    let no_vsync = bench_mode && !(bench_vsync && harness.run.bench.is_some());
+    let wgpu_options = offscreen::wgpu_options_with(no_vsync, wgpu_setup);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];
         let code = offscreen::run(
             wgpu_options,
-            // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: px, render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options { size: px, render: !no_render, paced: !bench_mode },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
         );
         rustudio_core::telemetry::flush();
-        drain_render_thread();
         std::process::exit(code.max(app::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));
     }
+    // Pre-warm api-dump.json off the main thread so frame 1 doesn't stall.
+    let _ = std::thread::Builder::new()
+        .name("api-dump-prewarm".into())
+        .spawn(|| {
+            let _ = rustudio_core::api::get();
+        });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport,
@@ -1420,32 +1524,31 @@ pub fn run() -> eframe::Result<()> {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             b.with_default_menu(false);
         })),
-        // Android: hand the NativeActivity AndroidApp to winit's event loop.
-        #[cfg(target_os = "android")]
-        event_loop_builder: Some(Box::new(|b| {
-            use winit::platform::android::EventLoopBuilderExtAndroid;
-            if let Some(app) = PENDING_ANDROID_APP.lock().ok().and_then(|mut s| s.take()) {
-                b.with_android_app(app);
-            }
-        })),
         ..Default::default()
     };
     // Files opened from Finder arrive as Apple Events, not argv.
     #[cfg(target_os = "macos")]
     macos::install_open_handler();
-    let r = native_loop::run(
+    type Created = Result<Box<app::RustudioApp>, Box<dyn std::error::Error + Send + Sync>>;
+    let create = move |cc: &eframe::CreationContext<'_>| -> Created {
+        #[cfg(target_os = "macos")]
+        {
+            macos::install_menu();
+            macos::set_wake(&cc.egui_ctx);
+        }
+        Ok(Box::new(app::RustudioApp::new(cc, open, harness, demo)))
+    };
+    // The desktop's own winit loop keeps plugins ticking while the window
+    // is hidden (src/native_loop.rs); the Android entry point runs eframe
+    // with its AndroidApp (src/android/mod.rs), never this function.
+    #[cfg(not(target_os = "android"))]
+    let r = native_loop::run("rustudio", options, create);
+    #[cfg(target_os = "android")]
+    let r = eframe::run_native(
         "rustudio",
         options,
-        Box::new(move |cc: &eframe::CreationContext<'_>| {
-            #[cfg(target_os = "macos")]
-            {
-                macos::install_menu();
-                macos::set_wake(&cc.egui_ctx);
-            }
-            Ok(Box::new(app::RustudioApp::new(cc, open, harness, demo)))
-        }),
+        Box::new(move |cc| create(cc).map(|a| a as Box<dyn eframe::App>)),
     );
-    drain_render_thread();
     // --fail-on-error (app::Editor::finish_run); a windowed test run's exit
     // status reaches the caller through the headless wrapper's status file.
     let code = app::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);
@@ -1453,14 +1556,4 @@ pub fn run() -> eframe::Result<()> {
         std::process::exit(code);
     }
     r
-}
-
-/// Wait for the render thread and background GPU workers to finish before
-/// process exit so driver teardown never races live GPU work.
-fn drain_render_thread() {
-    let _ = std::panic::catch_unwind(rustudio_render::render_thread::wait);
-    let limit = std::time::Duration::from_secs_f32(rustudio_core::mech::GPU_WORKER_EXIT_WAIT_S);
-    if !rustudio_render::render_thread::quiesce(limit) {
-        eprintln!("rustudio: a GPU worker was still busy at exit");
-    }
 }

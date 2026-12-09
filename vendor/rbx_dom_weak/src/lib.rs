@@ -100,7 +100,7 @@ pub use ustr::{ustr, Ustr, UstrMap, UstrSet};
 pub use crate::{
     dom::WeakDom,
     instance::{Instance, InstanceBuilder},
-    props::{same_variant, PropMap, PropTemplate},
+    props::PropMap,
     viewer::{DomViewer, ViewedInstance},
 };
 

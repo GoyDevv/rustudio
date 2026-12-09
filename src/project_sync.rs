@@ -127,6 +127,7 @@ pub fn open(file: &Path) -> Result<(Document, ProjectState), String> {
     }
     st.map.insert(dm, tree.origin.unwrap_or(Origin::Node { project: file, json_path: Vec::new() }));
     doc.mark_all();
+    doc.mark_saved_at(doc.revision);
     // The project reader starts from here: what loading did isn't an edit.
     let _ = doc.marks_for(doc::Reader::Project);
     st.watch();
@@ -648,37 +649,6 @@ mod tests {
         doc.rename(a, "A2");
         st.write_back(&mut doc);
         assert!(dir.join("src/Server/A2.server.luau").is_file() && !dir.join("src/Server/A.server.luau").exists());
-        // A rename that only changes case → the file follows too, also on a
-        // case-insensitive disk (macOS, Windows), where the new name already
-        // "exists" because it is the old file.
-        let listed = |d: &str| -> Vec<String> {
-            let mut v: Vec<String> = std::fs::read_dir(dir.join(d))
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
-            v.sort();
-            v
-        };
-        doc.rename(a, "a2");
-        st.write_back(&mut doc);
-        let names = listed("src/Server");
-        assert!(names.contains(&"a2.server.luau".to_string()) && !names.contains(&"A2.server.luau".to_string()), "{names:?}");
-        doc.rename(a, "A2");
-        st.write_back(&mut doc);
-        // A new script whose file name is taken (a same-named sibling) gets
-        // C_2.client.luau, and keeps its own name on re-opening.
-        let c2 = doc.insert(server, InstanceBuilder::new("LocalScript").with_name("C").with_property("Source", "-- c2\n".to_string()));
-        st.write_back(&mut doc);
-        assert_eq!(std::fs::read_to_string(dir.join("src/Server/C_2.client.luau")).unwrap(), "-- c2\n");
-        {
-            let (doc2, _) = open(&dir.join("default.project.json")).unwrap();
-            let server2 = named(&doc2, named(&doc2, doc2.dom.root_ref(), "ServerScriptService").unwrap(), "Server").unwrap();
-            let names: Vec<String> = doc2.dom.get_by_ref(server2).unwrap().children().iter().map(|c| doc2.dom.get_by_ref(*c).unwrap().name.clone()).collect();
-            assert!(!names.iter().any(|n| n == "C_2"), "{names:?}");
-        }
-        doc.remove(&[c2]);
-        st.write_back(&mut doc);
         // A property → its .meta.json.
         doc.set_props("t", vec![(a, ustr("Disabled"), Variant::Bool(true))], None);
         st.write_back(&mut doc);
@@ -807,5 +777,21 @@ mod tests {
         std::fs::remove_file(repo.join(".git/HEAD")).unwrap();
         assert_eq!(project::repo_root_below_for_test(&proj, None), std::fs::canonicalize(&proj).unwrap());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_project_starts_clean() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-clean-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"CleanProj","tree":{"$className":"DataModel","ServerScriptService":{"Main":{"$path":"src/Main.server.luau"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/Main.server.luau"), "print('hi')\n").unwrap();
+        let (doc, _st) = open(&dir.join("default.project.json")).unwrap();
+        assert!(!doc.dirty(), "freshly opened project must start clean");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

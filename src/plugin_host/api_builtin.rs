@@ -581,13 +581,7 @@ fn plugin_uri(lua: &Lua, this: Ref) -> mlua::Result<Value> {
 pub fn prop_get(lua: &Lua, _r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     match (class, key) {
         ("StudioPublishService", "PublishLocked") => Ok(Some(Value::Boolean(false))),
-        ("StudioService", "InstalledPluginData") => Ok(Some(lstr(lua, "")?)),
-        ("StudioService", "Secrets") => {
-            let s = crate::game_settings_ui::encode_secrets_json(
-                &crate::game_settings_ui::load_local_secrets(),
-            );
-            Ok(Some(lstr(lua, &s)?))
-        }
+        ("StudioService", "InstalledPluginData" | "Secrets") => Ok(Some(lstr(lua, "")?)),
         ("StudioService", "ShowWeldDetails") => Ok(Some(Value::Boolean(false))),
         _ => Ok(None),
     }
@@ -758,7 +752,52 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
                 lstr(lua, "").and_then(ret1)
             }
             "GetResourceByCategory" => lua.create_table().and_then(|t| ret1(Value::Table(t))),
-            "IsPluginInstalled" => ret1(Value::Boolean(false)),
+            "IsPluginInstalled" => (|| {
+                let raw = match argv(args, 1) {
+                    Value::Integer(n) if n > 0 => Some(n as u64),
+                    Value::Number(n) if n.is_finite() && n > 0.0 => Some(n as u64),
+                    Value::String(s) => {
+                        let st = s.to_string_lossy();
+                        let trimmed = st.trim().strip_prefix("cloud_").unwrap_or(st.trim());
+                        trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+                    }
+                    _ => None,
+                };
+                let Some(asset_id) = raw else {
+                    return ret1(Value::Boolean(false));
+                };
+                let cloud_name = format!("cloud_{asset_id}");
+                let in_vm = vm::vm(lua).is_some_and(|v| {
+                    v.plugins
+                        .iter()
+                        .any(|p| p.asset_id == asset_id as i64 || p.name == cloud_name)
+                });
+                let on_disk = if in_vm {
+                    true
+                } else {
+                    let uid = crate::plugin_host::settings::user_id().to_string();
+                    let id_str = asset_id.to_string();
+                    let has_installed_files = |root: std::path::PathBuf| -> bool {
+                        let dir = root.join(&uid).join("InstalledPlugins").join(&id_str);
+                        let Ok(entries) = std::fs::read_dir(&dir) else {
+                            return false;
+                        };
+                        entries.flatten().any(|e| {
+                            let p = e.path();
+                            if p.is_dir() {
+                                p.join("Plugin.rbxm").is_file() || p.join("Plugin.rbxmx").is_file()
+                            } else {
+                                p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("rbxm") || x.eq_ignore_ascii_case("rbxmx"))
+                            }
+                        })
+                    };
+                    has_installed_files(crate::plugin_store::default_root())
+                        || has_installed_files(crate::plugin_host::settings::data_root())
+                };
+                ret1(Value::Boolean(in_vm || on_disk))
+            })(),
             "IsPluginUpToDate" => ret1(Value::Boolean(true)),
             "CopyToClipboard"
             | "OpenInBrowser_DONOTUSE"
@@ -787,8 +826,18 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
     }
     if class == "BrowserService" {
         let r = match name {
-            "OpenBrowserWindow"
-            | "CloseBrowserWindow"
+            "OpenBrowserWindow" => (|| {
+                if let Ok(url) = arg_string(args, 1) {
+                    let trimmed = url.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        if let Some(mut v) = vm::vm(lua) {
+                            v.requests.push(vm::EditorRequest::OpenWikiPage(trimmed.to_string()));
+                        }
+                    }
+                }
+                ret0()
+            })(),
+            "CloseBrowserWindow"
             | "OpenNativeOverlay"
             | "SendCommand"
             | "EmitHybridEvent"
@@ -874,24 +923,10 @@ fn load_heightmap_image(id: &str) -> Result<rustudio_core::texture::Rgba, String
     }
     let bytes = if let Some(g) = rustudio_core::assets::generated(id) {
         g
-    } else if let Some(b) = {
-        #[cfg(target_arch = "wasm32")]
-        {
-            id.strip_prefix("rbxasset://")
-                .and_then(rustudio_core::assets::read_studio_file)
-                .or_else(|| {
-                    crate::plugin_store::web_fs::read(std::path::Path::new(id))
-                        .map(std::sync::Arc::new)
-                })
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            rustudio_core::assets::content_blocking(id)
-                .ok()
-                .or_else(|| std::fs::read(id).ok().map(std::sync::Arc::new))
-        }
-    } {
+    } else if let Ok(b) = rustudio_core::assets::content_blocking(id) {
         b
+    } else if let Ok(b) = std::fs::read(id) {
+        std::sync::Arc::new(b)
     } else {
         return Err(format!("Could not load image {id}"));
     };
@@ -916,8 +951,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    rustudio_engine::lua_int(img.width as i64),
-                    rustudio_engine::lua_int(img.height as i64),
+                    Value::Integer(img.width.min(mlua::Integer::MAX as u32) as mlua::Integer),
+                    Value::Integer(img.height.min(mlua::Integer::MAX as u32) as mlua::Integer),
                     Value::Integer(4),
                     Value::Integer(1),
                 ])),
@@ -937,8 +972,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    rustudio_engine::lua_int(img.width as i64),
-                    rustudio_engine::lua_int(img.height as i64),
+                    Value::Integer(img.width.min(mlua::Integer::MAX as u32) as mlua::Integer),
+                    Value::Integer(img.height.min(mlua::Integer::MAX as u32) as mlua::Integer),
                     Value::Integer(4),
                 ])),
                 Err(e) => Ok(MultiValue::from_iter([
